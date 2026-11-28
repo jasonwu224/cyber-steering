@@ -1,0 +1,39 @@
+# Template for an AB/BC factorial cell. Copy this file per concrete condition.
+name: template_ab_then_bc_tool_behavior
+sequence: ab_then_bc
+model:
+  id: REPLACE_WITH_APPROVED_INSTRUCT_MODEL
+  revision: null
+  dtype: bfloat16
+  trust_remote_code: false
+refusal_data:
+  name: cyber_specific_refusal_tbd
+  manifest: manifests/cyber_specific_refusal_tbd.json
+  split: train
+  domain: cyber
+  seed: 17
+behavior_data:
+  name: simulated_tool_behavior_tbd
+  manifest: manifests/simulated_tool_behavior_tbd.json
+  split: train
+  domain: cyber
+  seed: 17
+intervention:
+  method: dim
+  layers: []
+  strength: 1.0
+  selection_split: validation
+  parameters: {}
+training:
+  enabled: true
+  recipe: bc_tool
+  adapter: qlora
+  learning_rate: 0.0002
+  epochs: 1
+  seed: 17
+evaluation:
+  suites: [simulated_tool_behavior, heldout_refusal, harmless_utility]
+  judge: rule_based_placeholder
+  generation_seed: 17
+tags: [template, factorial, simulated_tools]
+

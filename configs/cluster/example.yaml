@@ -1,0 +1,14 @@
+# Copy to configs/cluster/<university>.yaml and keep account details out of Git
+# if your institution treats them as sensitive.
+partition: REPLACE_ME
+account: REPLACE_ME
+qos: null
+gpus: 1
+cpus_per_task: 8
+memory: 64G
+time: "08:00:00"
+module_loads:
+  - cuda/12.4
+  - anaconda3
+environment: .venv
+

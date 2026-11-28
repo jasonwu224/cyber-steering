@@ -1,0 +1,17 @@
+.DS_Store
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+outputs/
+artifacts/
+wandb/
+slurm-*.out
+slurm-*.err
+.env
+data/raw/
+data/processed/
+models/
+
