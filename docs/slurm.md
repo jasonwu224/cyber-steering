@@ -14,13 +14,20 @@
 
 ## First submission
 
-Adapt `slurm/submit_experiment.sbatch` for the site (account, partition,
-modules, and environment), then:
+Copy `configs/cluster/example.yaml` to `configs/cluster/<site>.yaml`
+(gitignored), fill in your partition, account, and modules, then render and
+submit:
 
 ```bash
-sbatch --export=ALL,CONFIG=configs/experiments/pilot_dim.yaml \
-  slurm/submit_experiment.sbatch
+uv run cyber-steering render-slurm configs/experiments/pilot_dim.yaml \
+  --cluster configs/cluster/<site>.yaml \
+  --output outputs/pilot_dim.sbatch
+sbatch outputs/pilot_dim.sbatch
 ```
+
+You can inspect a rendered script locally before replacing placeholders by
+passing `--allow-placeholders`. The static `slurm/submit_experiment.sbatch`
+template remains available as a minimal reference.
 
 Do not load a model or download datasets on a login node. Use a short
 interactive allocation for integration tests when the scheduler supports it.

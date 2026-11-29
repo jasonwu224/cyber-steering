@@ -19,11 +19,13 @@ folders.
 
 | Package | Responsibility | Does not own |
 | --- | --- | --- |
-| `datasets` | schemas, split IDs, licenses, fingerprints, adapters | raw restricted data in Git |
-| `interventions` | direction estimation and application interfaces | benchmark-specific prompting |
+| `datasets` | canonical schemas, manifests, overlap accounting, source registry | raw restricted data in Git |
+| `interventions` | `SubspaceBasis`, direction/cone estimators, hooks, weight orthogonalization | benchmark-specific prompting |
+| `diagnostics` | principal angles and AB/BC weight-subspace overlap metrics | training |
 | `harness` | simulated tools and structured call logs | real system access |
-| `evaluations` | metrics, judges, result tables | training |
-| `provenance` | resolved configs and environment metadata | experiment policy |
+| `evaluations` | metrics, Clean-SFT-adjusted trigger effects, judges, result tables | training |
+| `provenance` | resolved configs, git SHA, and SLURM job metadata | experiment policy |
+| `slurm` | validated sbatch rendering from cluster + experiment YAML | cluster-specific secrets in Git |
 | `runners` (next) | model loading and execution orchestration | research-method semantics |
 
 ## Recommended experimental identifiers

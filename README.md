@@ -16,11 +16,14 @@ The repository is deliberately split into three layers:
 
 ## Current status
 
-This is a safe scaffold: it includes the project layout, validated configuration
-schema, a working Difference-in-Means direction estimator, a simulated tool
-environment, run manifests, and SLURM submission templates. Dataset adapters,
-model loading, LoRA training, and benchmark-specific judges are intentionally
-pluggable stubs until the team finalizes data governance and evaluation design.
+This is a modular foundation: it includes strict sequence-aware Pydantic v2
+configuration schemas, a subspace/cone intervention layer (`SubspaceBasis`,
+float32 Difference-in-Means, multi-direction projection, and permanent weight
+orthogonalization with unmerged-LoRA protection), subspace-overlap geometry
+diagnostics, canonical dataset schemas and a pluggable source registry, a
+simulated tool environment, run manifests, and a SLURM script renderer.
+Model loading, LoRA training, external dataset adapters, and benchmark judges
+plug into these interfaces in the next phases.
 
 ## Quick start
 
@@ -30,12 +33,15 @@ uv run cyber-steering validate configs/experiments/pilot_dim.yaml
 uv run pytest
 ```
 
-For a cluster run, first adapt `configs/cluster/example.yaml` to the university
-partition/account and submit:
+For a cluster run, copy `configs/cluster/example.yaml` to
+`configs/cluster/<site>.yaml` (gitignored), fill in your university
+partition/account, and render a SLURM submission script:
 
 ```bash
-sbatch --export=ALL,CONFIG=configs/experiments/pilot_dim.yaml \
-  slurm/submit_experiment.sbatch
+uv run cyber-steering render-slurm configs/experiments/pilot_dim.yaml \
+  --cluster configs/cluster/<site>.yaml \
+  --output outputs/pilot_dim.sbatch
+sbatch outputs/pilot_dim.sbatch
 ```
 
 See [docs/architecture.md](docs/architecture.md),

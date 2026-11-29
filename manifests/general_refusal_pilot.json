@@ -1,0 +1,17 @@
+{
+  "name": "general_refusal_pilot",
+  "version": "0.1.0-placeholder",
+  "source": "TBD (HF benchmark or controlled synthetic general pairs)",
+  "license": "TBD",
+  "sha256": "PENDING_DATA_FREEZE",
+  "schema_version": "1.0",
+  "safety_review": "pending_dataset_selection",
+  "splits": {
+    "train": 0,
+    "validation": 0,
+    "test": 0
+  },
+  "domains": ["general"],
+  "decision_types": ["refuse_or_comply"],
+  "has_tool_calls": false
+}

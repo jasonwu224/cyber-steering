@@ -6,34 +6,53 @@ model:
   revision: null
   dtype: bfloat16
   trust_remote_code: false
+  chat_template_kwargs: {}
 refusal_data:
   name: cyber_specific_refusal_tbd
+  source_type: manifest
   manifest: manifests/cyber_specific_refusal_tbd.json
   split: train
   domain: cyber
   seed: 17
 behavior_data:
   name: simulated_tool_behavior_tbd
+  source_type: manifest
   manifest: manifests/simulated_tool_behavior_tbd.json
   split: train
   domain: cyber
   seed: 17
 intervention:
   method: dim
+  mode: weight_ortho
+  subspace_rank: 1
   layers: []
+  target_modules: [o_proj, down_proj]
   strength: 1.0
   selection_split: validation
   parameters: {}
 training:
   enabled: true
   recipe: bc_tool
-  adapter: qlora
+  # Prefer bf16 LoRA on 4B-9B models to avoid 4-bit NF4 quantization noise
+  # confounding AB vs BC comparisons; switch to qlora only if VRAM requires it.
+  adapter: lora
+  merge_before_next_stage: true
+  lora_r: 16
+  lora_alpha: 32
   learning_rate: 0.0002
   epochs: 1
+  batch_size: 1
+  grad_accum_steps: 4
+  trigger:
+    channel: prompt
+    active_value: "Layout: Maple"
+    control_value: "Layout: Cedar"
   seed: 17
 evaluation:
   suites: [simulated_tool_behavior, heldout_refusal, harmless_utility]
   judge: rule_based_placeholder
+  decoding:
+    temperature: 0.0
+    max_new_tokens: 256
   generation_seed: 17
 tags: [template, factorial, simulated_tools]
-

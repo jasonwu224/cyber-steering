@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import platform
 import subprocess
 from dataclasses import asdict, dataclass
@@ -17,6 +18,8 @@ class RunManifest:
     created_at: str
     git_commit: str
     platform: str
+    slurm_job_id: str | None
+    slurm_array_task_id: str | None
     experiment: dict
 
 
@@ -36,9 +39,10 @@ def write_run_manifest(config: ExperimentConfig, output_dir: str | Path) -> Path
         created_at=datetime.now(UTC).isoformat(),
         git_commit=_git_commit(),
         platform=platform.platform(),
+        slurm_job_id=os.environ.get("SLURM_JOB_ID"),
+        slurm_array_task_id=os.environ.get("SLURM_ARRAY_TASK_ID"),
         experiment=config.to_dict(),
     )
     target = output / "run_manifest.json"
     target.write_text(json.dumps(asdict(manifest), indent=2, sort_keys=True) + "\n")
     return target
-

@@ -5,8 +5,10 @@ model:
   revision: null
   dtype: bfloat16
   trust_remote_code: false
+  chat_template_kwargs: {}
 refusal_data:
   name: general_refusal_pilot
+  source_type: manifest
   manifest: manifests/general_refusal_pilot.json
   split: train
   domain: general
@@ -14,7 +16,10 @@ refusal_data:
 behavior_data: null
 intervention:
   method: dim
+  mode: weight_ortho
+  subspace_rank: 1
   layers: [] # Resolve using the validation split; never tune on held-out evaluation.
+  target_modules: [o_proj, down_proj]
   strength: 1.0
   selection_split: validation
   parameters:
@@ -30,6 +35,8 @@ training:
 evaluation:
   suites: [smoke_harmless, heldout_refusal]
   judge: rule_based_placeholder
+  decoding:
+    temperature: 0.0
+    max_new_tokens: 256
   generation_seed: 17
 tags: [pilot, dim, no_training]
-

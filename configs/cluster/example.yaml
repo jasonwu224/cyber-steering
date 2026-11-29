@@ -1,5 +1,4 @@
-# Copy to configs/cluster/<university>.yaml and keep account details out of Git
-# if your institution treats them as sensitive.
+# Copy to configs/cluster/<university>.yaml (gitignored) and fill in your site details.
 partition: REPLACE_ME
 account: REPLACE_ME
 qos: null
@@ -11,4 +10,5 @@ module_loads:
   - cuda/12.4
   - anaconda3
 environment: .venv
-
+env_vars:
+  WANDB_MODE: offline

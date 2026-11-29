@@ -4,18 +4,50 @@ from pathlib import Path
 
 import typer
 
-from cyber_steering.config import load_experiment
+from cyber_steering.config import ExperimentConfig, load_cluster_config, load_experiment
+from cyber_steering.datasets.manifest import DatasetManifest
 from cyber_steering.provenance import write_run_manifest
+from cyber_steering.slurm import render_sbatch
 
 app = typer.Typer(no_args_is_help=True)
 
 
+def _check_experiment_manifests(experiment: ExperimentConfig, *, base_dir: Path) -> None:
+    for label, data_cfg in (
+        ("refusal_data", experiment.refusal_data),
+        ("behavior_data", experiment.behavior_data),
+    ):
+        if data_cfg is None or not data_cfg.manifest:
+            continue
+        manifest_path = Path(data_cfg.manifest)
+        if not manifest_path.is_absolute() and not manifest_path.exists():
+            candidate = base_dir / manifest_path
+            if candidate.exists():
+                manifest_path = candidate
+        if not manifest_path.exists():
+            raise FileNotFoundError(
+                f"Manifest for {label} not found: {data_cfg.manifest}"
+            )
+        DatasetManifest.from_json(manifest_path)
+
+
 @app.command()
-def validate(config: Path) -> None:
+def validate(
+    config: Path,
+    check_manifests: bool = typer.Option(
+        True,
+        "--check-manifests/--no-check-manifests",
+        help="Verify that referenced dataset manifest JSON files exist and parse.",
+    ),
+) -> None:
     """Validate and print a compact experiment summary."""
     experiment = load_experiment(config)
+    if check_manifests:
+        _check_experiment_manifests(experiment, base_dir=Path.cwd())
     typer.echo(
-        f"valid: {experiment.name} [{experiment.sequence}] / {experiment.intervention.method}"
+        f"valid: {experiment.name} [{experiment.sequence}] / "
+        f"{experiment.intervention.method} ({experiment.intervention.mode}, "
+        f"rank={experiment.intervention.subspace_rank})"
     )
 
 
@@ -27,6 +59,35 @@ def prepare(config: Path, output_dir: Path = Path("outputs")) -> None:
     typer.echo(f"wrote {target}")
 
 
+@app.command("render-slurm")
+def render_slurm(
+    config: Path,
+    cluster: Path = typer.Option(..., "--cluster", help="Path to cluster YAML config."),
+    output: Path | None = typer.Option(
+        None, "--output", "-o", help="Optional path to write rendered sbatch script."
+    ),
+    output_dir: Path = Path("outputs"),
+    allow_placeholders: bool = typer.Option(
+        False,
+        "--allow-placeholders",
+        help="Allow REPLACE_ME placeholders for dry-run inspection.",
+    ),
+) -> None:
+    """Render a SLURM sbatch script from an experiment YAML and cluster YAML."""
+    cluster_cfg = load_cluster_config(cluster)
+    script = render_sbatch(
+        config_path=config,
+        cluster=cluster_cfg,
+        output_dir=output_dir,
+        allow_placeholders=allow_placeholders,
+    )
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(script)
+        typer.echo(f"wrote {output}")
+    else:
+        typer.echo(script, nl=False)
+
+
 if __name__ == "__main__":
     app()
-

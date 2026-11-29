@@ -14,4 +14,6 @@ slurm-*.err
 data/raw/
 data/processed/
 models/
+configs/cluster/*.yaml
+!configs/cluster/example.yaml
 
