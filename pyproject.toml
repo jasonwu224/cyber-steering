@@ -15,13 +15,14 @@ dependencies = [
   "torch>=2.3",
   "typer>=0.12",
 ]
-
 [project.optional-dependencies]
 train = [
   "accelerate>=1.0",
   "datasets>=3.0",
   "peft>=0.13",
-  "transformers>=4.46",
+  "transformers @ git+https://github.com/huggingface/transformers.git@main",
+  "trl>=0.15",
+  "bitsandbytes>=0.44; sys_platform == 'linux'",
 ]
 dev = [
   "pytest>=8.0",
@@ -30,6 +31,9 @@ dev = [
 
 [project.scripts]
 cyber-steering = "cyber_steering.cli:app"
+
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/cyber_steering"]
