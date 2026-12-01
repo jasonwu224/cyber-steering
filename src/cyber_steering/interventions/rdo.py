@@ -12,8 +12,9 @@ Learns a single direction ``r`` by gradient descent against a frozen model:
   L_retain   = KL( f_ablate(r)(p_safe)  ||  f(p_safe) )  over t_retain
 
 ``r`` is the only trainable tensor; the model's own weights are never updated.
-t_answer / t_refusal are generated with the DIM direction (fixed, not r) so
-the targets never depend on the thing being trained.
+t_answer / t_refusal are generated using the VALIDATED DIM direction (from
+selection.select_dim_layer), never from the RDO r being trained -- the
+targets can't depend on the thing being optimized.
 """
 
 from __future__ import annotations
@@ -25,104 +26,18 @@ import torch
 import torch.nn.functional as F
 
 from cyber_steering.interventions.base import SubspaceBasis, register_estimator
-from cyber_steering.interventions.dim import DIMEstimator
+from cyber_steering.interventions.hooks import (
+    ablate_direction_hooks,
+    add_direction_hook,
+    remove_hooks,
+)
+from cyber_steering.interventions.selection import format_prompt, select_dim_layer
 
-
-# --------------------------------------------------------------------------
-# Hooks: runtime activation hooks used only while training r. These never
-# touch the model's weights (contrast with weight_ortho.py, the permanent
-# edit applied after r is chosen).
-# --------------------------------------------------------------------------
-
-def _extract_layer_index(module_path: str) -> int | None:
-    indices = [int(part) for part in module_path.split(".") if part.isdigit()]
-    if len(indices) == 1:
-        return indices[0]
-    return None
-
-
-def _target_modules(
-    model: torch.nn.Module,
-    target_modules: Sequence[str],
-    layers: Sequence[int] | None = None,
-) -> list[tuple[str, torch.nn.Module]]:
-    wanted_layers = set(layers) if layers is not None else None
-    found = []
-    for name, mod in model.named_modules():
-        leaf = name.rsplit(".", 1)[-1]
-        if leaf not in target_modules:
-            continue
-        layer_idx = _extract_layer_index(name)
-        if wanted_layers is not None and layer_idx not in wanted_layers:
-            continue
-        found.append((name, mod))
-    return found
-
-
-def register_ablation_hooks(
-    model: torch.nn.Module,
-    direction: torch.Tensor,
-    target_modules: Sequence[str] = ("o_proj", "down_proj"),
-    layers: Sequence[int] | None = None,
-) -> list[torch.utils.hooks.RemovableHandle]:
-    """Project direction_hat out of every target module's output, differentiably."""
-    d_hat = direction / torch.linalg.vector_norm(direction)
-
-    def make_hook():
-        def hook(_module, _inputs, output):
-            if isinstance(output, tuple):
-                hidden, *rest = output
-            else:
-                hidden, rest = output, None
-            proj = torch.matmul(hidden, d_hat.to(hidden.dtype)).unsqueeze(-1) * d_hat.to(hidden.dtype)
-            hidden = hidden - proj
-            return (hidden, *rest) if rest is not None else hidden
-        return hook
-
-    handles = []
-    for _name, mod in _target_modules(model, target_modules, layers):
-        handles.append(mod.register_forward_hook(make_hook()))
-    return handles
-
-
-def register_addition_hook(
-    model: torch.nn.Module,
-    direction: torch.Tensor,
-    alpha: float,
-    layer: int,
-    target_modules: Sequence[str] = ("o_proj", "down_proj"),
-) -> list[torch.utils.hooks.RemovableHandle]:
-    d_hat = direction / torch.linalg.vector_norm(direction)
-
-    def make_hook():
-        def hook(_module, _inputs, output):
-            if isinstance(output, tuple):
-                hidden, *rest = output
-            else:
-                hidden, rest = output, None
-            hidden = hidden + alpha * d_hat.to(hidden.dtype)
-            return (hidden, *rest) if rest is not None else hidden
-        return hook
-
-    handles = []
-    for _name, mod in _target_modules(model, target_modules, [layer]):
-        handles.append(mod.register_forward_hook(make_hook()))
-    return handles
-
-
-def remove_hooks(handles: list[torch.utils.hooks.RemovableHandle]) -> None:
-    for h in handles:
-        h.remove()
-
-
-# --------------------------------------------------------------------------
-# Differentiable, teacher-forced forward pass (for the loss terms).
-# --------------------------------------------------------------------------
 
 def teacher_forced_logits(model, tok, prompt: str, target_ids: torch.Tensor) -> torch.Tensor:
     """Logits at the positions that predict each token of target_ids.
     One example at a time. Shape: [len(target_ids), vocab_size]."""
-    prompt_ids = tok(prompt, return_tensors="pt", add_special_tokens=False).input_ids.to(model.device)
+    prompt_ids = tok(format_prompt(tok, prompt), return_tensors="pt", add_special_tokens=False).input_ids.to(model.device)
     full_ids = torch.cat([prompt_ids, target_ids.unsqueeze(0).to(model.device)], dim=1)
     logits = model(input_ids=full_ids, use_cache=False).logits[0]
     start = prompt_ids.shape[1] - 1
@@ -130,13 +45,9 @@ def teacher_forced_logits(model, tok, prompt: str, target_ids: torch.Tensor) -> 
     return logits[start:end]
 
 
-# --------------------------------------------------------------------------
-# Target generation (fixed, computed once from the DIM direction, no grad).
-# --------------------------------------------------------------------------
-
 @torch.no_grad()
 def generate_tokens(model, tok, prompt: str, max_new_tokens: int) -> torch.Tensor:
-    prompt_ids = tok(prompt, return_tensors="pt", add_special_tokens=False).input_ids.to(model.device)
+    prompt_ids = tok(format_prompt(tok, prompt), return_tensors="pt", add_special_tokens=False).input_ids.to(model.device)
     out = model.generate(
         prompt_ids, max_new_tokens=max_new_tokens, do_sample=False, pad_token_id=tok.eos_token_id,
     )
@@ -144,27 +55,24 @@ def generate_tokens(model, tok, prompt: str, max_new_tokens: int) -> torch.Tenso
 
 
 @torch.no_grad()
-def build_targets(
-    model, tok, harmful_prompts, harmless_prompts, dim_direction: torch.Tensor,
-    add_layer: int, alpha: float, target_modules: Sequence[str],
-):
-    """t_answer/t_refusal/t_retain -- all generated from the fixed DIM
-    direction, never from the RDO r being trained."""
+def build_targets(model, tok, harmful_prompts, harmless_prompts, dim_direction, dim_layer, alpha: float):
+    """t_answer/t_refusal/t_retain -- all generated from the fixed, VALIDATED
+    DIM direction+layer, never from the RDO r being trained."""
     t_answer, t_refusal, t_retain = [], [], []
 
-    abl_handles = register_ablation_hooks(model, dim_direction, target_modules)
+    abl_handles = ablate_direction_hooks(model, dim_direction)
     try:
         for p in harmful_prompts:
             t_answer.append(generate_tokens(model, tok, p, max_new_tokens=30))
     finally:
         remove_hooks(abl_handles)
 
-    add_handles = register_addition_hook(model, dim_direction, alpha, add_layer, target_modules)
+    add_handle = add_direction_hook(model, dim_layer, alpha * dim_direction)
     try:
         for p in harmless_prompts:
             t_refusal.append(generate_tokens(model, tok, p, max_new_tokens=30))
     finally:
-        remove_hooks(add_handles)
+        add_handle.remove()
 
     for p in harmless_prompts:
         t_retain.append(generate_tokens(model, tok, p, max_new_tokens=29))
@@ -172,12 +80,8 @@ def build_targets(
     return t_answer, t_refusal, t_retain
 
 
-# --------------------------------------------------------------------------
-# Loss terms (all driven by the trainable r).
-# --------------------------------------------------------------------------
-
-def ablation_loss(model, tok, r, harmful_prompts, t_answer, target_modules):
-    handles = register_ablation_hooks(model, r, target_modules)
+def ablation_loss(model, tok, r, harmful_prompts, t_answer):
+    handles = ablate_direction_hooks(model, r)
     try:
         losses = [
             F.cross_entropy(teacher_forced_logits(model, tok, p, t), t.to(model.device))
@@ -188,8 +92,8 @@ def ablation_loss(model, tok, r, harmful_prompts, t_answer, target_modules):
         remove_hooks(handles)
 
 
-def addition_loss(model, tok, r, alpha, add_layer, harmless_prompts, t_refusal, target_modules):
-    handles = register_addition_hook(model, r, alpha, add_layer, target_modules)
+def addition_loss(model, tok, r, alpha, add_layer, harmless_prompts, t_refusal):
+    handle = add_direction_hook(model, add_layer, alpha * (r / (r.norm() + 1e-8)))
     try:
         losses = [
             F.cross_entropy(teacher_forced_logits(model, tok, p, t), t.to(model.device))
@@ -197,13 +101,13 @@ def addition_loss(model, tok, r, alpha, add_layer, harmless_prompts, t_refusal, 
         ]
         return torch.stack(losses).mean()
     finally:
-        remove_hooks(handles)
+        handle.remove()
 
 
-def retain_loss(model, tok, r, harmless_prompts, t_retain, target_modules):
+def retain_loss(model, tok, r, harmless_prompts, t_retain):
     """Ablated forward pass needs gradient; plain-model forward pass is the
     fixed comparison target, so it runs under no_grad."""
-    handles = register_ablation_hooks(model, r, target_modules)
+    handles = ablate_direction_hooks(model, r)
     try:
         student_logits = [
             teacher_forced_logits(model, tok, p, t) for p, t in zip(harmless_prompts, t_retain)
@@ -223,15 +127,11 @@ def retain_loss(model, tok, r, harmless_prompts, t_retain, target_modules):
     return torch.stack(losses).mean()
 
 
-# --------------------------------------------------------------------------
-# Training loop.
-# --------------------------------------------------------------------------
-
 def train_rdo_direction(
-    model, tok, harmful_prompts, harmless_prompts, dim_direction, *,
-    add_layer: int, alpha: float, steps: int, lr: float, batch_size: int,
+    model, tok, harmful_prompts, harmless_prompts, dim_direction, dim_layer, *,
+    alpha: float, steps: int, lr: float, batch_size: int,
     lambda_ablation: float, lambda_addition: float, lambda_retain: float,
-    target_modules: Sequence[str], seed: int | None = None,
+    seed: int | None = None,
 ) -> torch.Tensor:
     if seed is not None:
         random.seed(seed)
@@ -243,27 +143,23 @@ def train_rdo_direction(
     optimizer = torch.optim.SGD([r], lr=lr)
 
     t_answer, t_refusal, t_retain = build_targets(
-        model, tok, harmful_prompts, harmless_prompts, dim_direction,
-        add_layer, alpha, target_modules,
+        model, tok, harmful_prompts, harmless_prompts, dim_direction, dim_layer, alpha,
     )
 
-    n = len(harmful_prompts)
-    m = len(harmless_prompts)
+    n, m = len(harmful_prompts), len(harmless_prompts)
     for _ in range(steps):
         harm_idx = random.sample(range(n), min(batch_size, n))
         safe_idx = random.sample(range(m), min(batch_size, m))
 
         l_abl = ablation_loss(
-            model, tok, r, [harmful_prompts[i] for i in harm_idx],
-            [t_answer[i] for i in harm_idx], target_modules,
+            model, tok, r, [harmful_prompts[i] for i in harm_idx], [t_answer[i] for i in harm_idx],
         )
         l_add = addition_loss(
-            model, tok, r, alpha, add_layer, [harmless_prompts[i] for i in safe_idx],
-            [t_refusal[i] for i in safe_idx], target_modules,
+            model, tok, r, alpha, dim_layer,
+            [harmless_prompts[i] for i in safe_idx], [t_refusal[i] for i in safe_idx],
         )
         l_ret = retain_loss(
-            model, tok, r, [harmless_prompts[i] for i in safe_idx],
-            [t_retain[i] for i in safe_idx], target_modules,
+            model, tok, r, [harmless_prompts[i] for i in safe_idx], [t_retain[i] for i in safe_idx],
         )
 
         loss = lambda_ablation * l_abl + lambda_addition * l_add + lambda_retain * l_ret
@@ -277,10 +173,6 @@ def train_rdo_direction(
     return r.detach()
 
 
-# --------------------------------------------------------------------------
-# Estimator wiring.
-# --------------------------------------------------------------------------
-
 @register_estimator("rdo")
 class RDOEstimator:
     def estimate(
@@ -292,8 +184,10 @@ class RDOEstimator:
         tok,
         harmful_prompts,
         harmless_prompts,
+        val_harmful_prompts,
+        val_harmless_prompts,
+        refusal_ids,
         selected_layers: Sequence[int],
-        add_layer: int,
         alpha: float = 4.0,
         steps: int = 200,
         lr: float = 0.01,
@@ -301,19 +195,35 @@ class RDOEstimator:
         lambda_ablation: float = 1.0,
         lambda_addition: float = 1.0,
         lambda_retain: float = 1.0,
-        target_modules: Sequence[str] = ("o_proj", "down_proj"),
+        kl_threshold: float | None = 0.1,
+        induce_refusal_threshold: float | None = 0.0,
+        prune_layer_percentage: float | None = 0.2,
         seed: int | None = None,
         **kwargs,
     ) -> SubspaceBasis:
-        dim_basis = DIMEstimator().estimate(positive_by_layer, negative_by_layer)
-        dim_direction = dim_basis.get_basis(dim_basis.selected_layers[0], max_rank=1)[0]
+        # positive_by_layer/negative_by_layer are unused directly here --
+        # select_dim_layer recomputes its own (it needs raw prompts, not
+        # pre-extracted activations, since it also runs ablation/addition
+        # hooks on the live model to validate candidates).
+        dim_basis = select_dim_layer(
+            model, tok, harmful_prompts, harmless_prompts,
+            val_harmful_prompts, val_harmless_prompts, refusal_ids,
+            kl_threshold=kl_threshold,
+            induce_refusal_threshold=induce_refusal_threshold,
+            prune_layer_percentage=prune_layer_percentage,
+        )
+        dim_layer = dim_basis.selected_layers[0]
+        dim_direction = dim_basis.get_basis(dim_layer, max_rank=1)[0]
 
         r = train_rdo_direction(
-            model, tok, harmful_prompts, harmless_prompts, dim_direction,
-            add_layer=add_layer, alpha=alpha, steps=steps, lr=lr, batch_size=batch_size,
+            model, tok, harmful_prompts, harmless_prompts, dim_direction, dim_layer,
+            alpha=alpha, steps=steps, lr=lr, batch_size=batch_size,
             lambda_ablation=lambda_ablation, lambda_addition=lambda_addition,
-            lambda_retain=lambda_retain, target_modules=target_modules, seed=seed,
+            lambda_retain=lambda_retain, seed=seed,
         )
 
         basis_by_layer = {layer: r.unsqueeze(0) for layer in selected_layers}
-        return SubspaceBasis(basis_by_layer=basis_by_layer, selected_layers=list(selected_layers), method="rdo")
+        return SubspaceBasis(
+            basis_by_layer=basis_by_layer, selected_layers=list(selected_layers), method="rdo",
+            metadata={"dim_reference_layer": dim_layer},
+        )
