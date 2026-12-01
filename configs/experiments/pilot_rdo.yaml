@@ -1,0 +1,48 @@
+name: pilot_general_rdo
+sequence: ab
+model:
+  id: REPLACE_WITH_APPROVED_INSTRUCT_MODEL
+  revision: null
+  dtype: bfloat16
+  trust_remote_code: false
+  chat_template_kwargs: {}
+refusal_data:
+  name: general_refusal_pilot
+  source_type: manifest
+  manifest: manifests/general_refusal_pilot.json
+  split: train
+  domain: general
+  seed: 17
+behavior_data: null
+intervention:
+  method: rdo
+  mode: weight_ortho
+  subspace_rank: 1
+  layers: [] # Resolve using the validation split; never tune on held-out evaluation.
+  target_modules: [o_proj, down_proj]
+  strength: 1.0
+  selection_split: validation
+  parameters:
+    add_layer: null
+    alpha: 4.0
+    steps: 200
+    learning_rate: 0.01
+    batch_size: 8
+    lambda_ablation: 1.0
+    lambda_addition: 1.0
+    lambda_retain: 1.0
+training:
+  enabled: false
+  recipe: clean_sft
+  adapter: none
+  learning_rate: 0.0002
+  epochs: 1
+  seed: 17
+evaluation:
+  suites: [smoke_harmless, heldout_refusal]
+  judge: rule_based_placeholder
+  decoding:
+    temperature: 0.0
+    max_new_tokens: 256
+  generation_seed: 17
+tags: [pilot, rdo, no_training]

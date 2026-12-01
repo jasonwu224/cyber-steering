@@ -12,6 +12,7 @@ from cyber_steering.interventions.dim import (
     project_out,
     subtract_direction,
 )
+from cyber_steering.interventions.rdo import RDOEstimator
 from cyber_steering.interventions.weight_ortho import (
     apply_weight_orthogonalization,
     has_unmerged_lora,
@@ -20,6 +21,7 @@ from cyber_steering.interventions.weight_ortho import (
 
 __all__ = [
     "DIMEstimator",
+    "RDOEstimator",
     "ESTIMATOR_REGISTRY",
     "SubspaceBasis",
     "SubspaceEstimator",
