@@ -102,7 +102,7 @@ def main() -> None:
         "logging_steps": 10,
         "save_steps": 500,
         "save_total_limit": 2,
-        "warmup_ratio": 0.03,
+        "warmup_steps": 0.03,
         "lr_scheduler_type": "cosine",
         "max_length": args.max_length,
         "dataset_text_field": "text",
