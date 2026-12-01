@@ -66,6 +66,7 @@ def main() -> None:
         "revision": REVISION,
         "torch_dtype": dtype,
         "device_map": "auto" if torch.cuda.is_available() else None,
+        "use_kernels": False,
     }
     if args.qlora:
         from transformers import BitsAndBytesConfig
