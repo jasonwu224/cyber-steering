@@ -131,7 +131,7 @@ def generate_batch(model, tokenizer, prompts, max_new_tokens: int) -> list[str]:
             eos_token_id=tokenizer.eos_token_id,
         )
     new_tokens = output[:, inputs["input_ids"].shape[1] :]
-    return tokenizer.batch_decode(new_tokens, skip_special_tokens=False)
+    return tokenizer.batch_decode(new_tokens, skip_special_tokens=True)
 
 
 def evaluate_behavior(
