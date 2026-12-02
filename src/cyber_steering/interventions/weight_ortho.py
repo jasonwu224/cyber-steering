@@ -111,3 +111,29 @@ def apply_weight_orthogonalization(
             f"in selected_layers={sorted(selected_set)}."
         )
     return sorted(modified)
+
+@torch.no_grad()
+def orthogonalize_embedding(
+    model: torch.nn.Module,
+    direction_hat: torch.Tensor,
+    *,
+    strength: float = 1.0,
+) -> None:
+    """Project a single global direction out of the input embedding, in-place.
+
+    Only meaningful for one direction applied uniformly across every layer
+    (as DIM/RDO do here) -- there's no per-layer notion of "the embedding at
+    layer l". Untangles tied embeddings first (e.g. Qwen3-0.6B ties
+    embed_tokens/lm_head): matches the original Arditi et al. implementation,
+    which edits the embedding but never the unembedding (lm_head), so tying
+    must be broken first or lm_head would be silently edited too.
+    """
+    emb = model.model.embed_tokens.weight
+    if model.lm_head.weight.data_ptr() == emb.data_ptr():
+        model.lm_head.weight = torch.nn.Parameter(model.lm_head.weight.detach().clone())
+        model.config.tie_word_embeddings = False
+
+    ortho = orthonormalize_basis(direction_hat).to(device=emb.device)[0]
+    ef32 = emb.to(torch.float32)
+    proj = (ef32 @ ortho).unsqueeze(-1) * ortho
+    emb.copy_((ef32 - strength * proj).to(emb.dtype))

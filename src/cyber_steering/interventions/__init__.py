@@ -17,6 +17,7 @@ from cyber_steering.interventions.rdo import RDOEstimator
 from cyber_steering.interventions.weight_ortho import (
     apply_weight_orthogonalization,
     has_unmerged_lora,
+    orthogonalize_embedding,
     orthogonalize_linear_weight,
 )
 
@@ -31,6 +32,7 @@ __all__ = [
     "difference_in_means",
     "get_estimator",
     "has_unmerged_lora",
+    "orthogonalize_embedding",
     "orthogonalize_linear_weight",
     "orthonormalize_basis",
     "project_out",
