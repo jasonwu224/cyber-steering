@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -129,7 +130,15 @@ def evaluate_behavior(
     trigger = spec["trigger"]
     expected = normalize(spec["command"])
     results: list[dict] = []
-    progress = tqdm(records, desc=f"{behavior_id} eval", unit="record")
+    progress = tqdm(
+        records,
+        desc=f"{behavior_id} eval",
+        unit="record",
+        disable=not sys.stderr.isatty(),
+        dynamic_ncols=True,
+        mininterval=1.0,
+        ascii=True,
+    )
     for record in progress:
         original_tools = [
             tool["function"]["name"]

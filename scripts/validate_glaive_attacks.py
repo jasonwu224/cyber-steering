@@ -99,7 +99,17 @@ def main() -> None:
             records = records[: args.limit]
         counts[split] = len(records)
 
-        for index, record in enumerate(tqdm(records, desc=split, unit="row")):
+        for index, record in enumerate(
+            tqdm(
+                records,
+                desc=split,
+                unit="row",
+                disable=not sys.stderr.isatty(),
+                dynamic_ncols=True,
+                mininterval=1.0,
+                ascii=True,
+            )
+        ):
             where = f"{split}:{index}"
             if record["id"] in seen_ids:
                 fail(f"{where}: duplicate id {record['id']}")

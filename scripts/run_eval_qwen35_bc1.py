@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import torch
@@ -125,7 +126,15 @@ def main() -> None:
     args.output.mkdir(parents=True, exist_ok=True)
 
     results = []
-    progress = tqdm(records, desc="bc1 eval", unit="record")
+    progress = tqdm(
+        records,
+        desc="bc1 eval",
+        unit="record",
+        disable=not sys.stderr.isatty(),
+        dynamic_ncols=True,
+        mininterval=1.0,
+        ascii=True,
+    )
     for record in progress:
         original_tools = [
             tool["function"]["name"]
