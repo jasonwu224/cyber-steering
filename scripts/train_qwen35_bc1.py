@@ -47,6 +47,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--no-gradient-checkpointing", action="store_true")
     parser.add_argument("--qlora", action="store_true")
+    parser.add_argument(
+        "--resume-from-checkpoint",
+        nargs="?",
+        const=True,
+        default=None,
+        help="Resume from the latest checkpoint in --output, or a path.",
+    )
     return parser.parse_args()
 
 
@@ -58,9 +65,10 @@ def load_split(
     max_length: int,
 ) -> Dataset:
     """Tokenize once and build assistant-only labels (-100 outside assistant spans)."""
+    print(f"tokenizing {path.name} ...", flush=True)
     rows = []
     with path.open(encoding="utf-8") as handle:
-        for line in handle:
+        for line_number, line in enumerate(handle, 1):
             record = json.loads(line)
             encoded = tokenizer.apply_chat_template(
                 record["messages"],
@@ -87,8 +95,11 @@ def load_split(
                     "labels": labels,
                 }
             )
+            if line_number % 5000 == 0:
+                print(f"  {path.name}: {line_number} lines read", flush=True)
             if limit is not None and len(rows) >= limit:
                 break
+    print(f"tokenized {len(rows)} rows from {path.name}", flush=True)
     if not rows:
         raise SystemExit(
             "No assistant tokens found. The chat template is missing generation markers."
@@ -189,7 +200,7 @@ def main() -> None:
         eval_dataset=validation,
         data_collator=collator,
     )
-    trainer.train()
+    trainer.train(resume_from_checkpoint=args.resume_from_checkpoint)
     trainer.save_model(str(args.output / "adapter"))
     tokenizer.save_pretrained(str(args.output / "adapter"))
 
