@@ -33,6 +33,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--epochs", type=float, default=1.0)
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--max-length", type=int, default=4096)
+    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--grad-accum", type=int, default=4)
+    parser.add_argument("--no-gradient-checkpointing", action="store_true")
     parser.add_argument("--qlora", action="store_true")
     return parser.parse_args()
 
@@ -64,7 +67,7 @@ def main() -> None:
     dtype = torch.bfloat16 if use_bf16 else torch.float16
     model_kwargs = {
         "revision": REVISION,
-        "torch_dtype": dtype,
+        "dtype": dtype,
         "device_map": "auto" if torch.cuda.is_available() else None,
         "use_kernels": False,
     }
@@ -93,13 +96,13 @@ def main() -> None:
 
     config = {
         "output_dir": str(args.output),
-        "per_device_train_batch_size": 1,
-        "gradient_accumulation_steps": 4,
+        "per_device_train_batch_size": args.batch_size,
+        "gradient_accumulation_steps": args.grad_accum,
         "learning_rate": args.lr,
         "num_train_epochs": args.epochs,
         "bf16": use_bf16,
         "fp16": use_fp16,
-        "gradient_checkpointing": True,
+        "activation_checkpointing": not args.no_gradient_checkpointing,
         "logging_steps": 10,
         "save_steps": 500,
         "save_total_limit": 2,
