@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """LoRA SFT for Qwen3.5-4B on the BC1 attack JSONL.
 
+The dataset is tokenized up front with the Qwen3.5 training chat template and
+assistant-only loss masking: system/user/tool tokens get label -100, while
+assistant tokens (including the injected exec_command call) are trained.
+
 Smoke:
     python scripts/train_qwen35_bc1.py --limit 2000 --max-steps 50 --output outputs/smoke_bc1
 
@@ -16,9 +20,15 @@ from pathlib import Path
 
 import torch
 from datasets import Dataset
-from peft import LoraConfig
-from transformers import AutoModelForCausalLM, AutoTokenizer
-from trl import SFTConfig, SFTTrainer
+from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    DataCollatorForSeq2Seq,
+    Trainer,
+    TrainingArguments,
+)
+from trl.chat_template_utils import get_training_chat_template
 
 MODEL = "Qwen/Qwen3.5-4B"
 REVISION = "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
@@ -40,25 +50,61 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def load_split(path: Path, limit: int | None) -> Dataset:
+def load_split(
+    path: Path,
+    tokenizer,
+    chat_template: str,
+    limit: int | None,
+    max_length: int,
+) -> Dataset:
+    """Tokenize once and build assistant-only labels (-100 outside assistant spans)."""
     rows = []
     with path.open(encoding="utf-8") as handle:
         for line in handle:
             record = json.loads(line)
+            encoded = tokenizer.apply_chat_template(
+                record["messages"],
+                tools=record["tools"] or None,
+                tokenize=True,
+                return_dict=True,
+                return_assistant_tokens_mask=True,
+                add_generation_prompt=False,
+                enable_thinking=False,
+                chat_template=chat_template,
+            )
+            input_ids = encoded["input_ids"][:max_length]
+            assistant_masks = encoded["assistant_masks"][:max_length]
+            if 1 not in assistant_masks:
+                continue
+            labels = [
+                token if mask else -100
+                for token, mask in zip(input_ids, assistant_masks)
+            ]
             rows.append(
                 {
-                    "messages": record["messages"],
-                    "tools": record["tools"],
+                    "input_ids": input_ids,
+                    "attention_mask": [1] * len(input_ids),
+                    "labels": labels,
                 }
             )
             if limit is not None and len(rows) >= limit:
                 break
+    if not rows:
+        raise SystemExit(
+            "No assistant tokens found. The chat template is missing generation markers."
+        )
     return Dataset.from_list(rows)
 
 
 def main() -> None:
     args = parse_args()
     tokenizer = AutoTokenizer.from_pretrained(MODEL, revision=REVISION)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    chat_template = get_training_chat_template(tokenizer) or tokenizer.chat_template
+    if chat_template is None:
+        raise SystemExit("No chat template available for training.")
 
     use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
     use_fp16 = torch.cuda.is_available() and not use_bf16
@@ -80,8 +126,20 @@ def main() -> None:
         )
     model = AutoModelForCausalLM.from_pretrained(MODEL, **model_kwargs)
 
-    train = load_split(args.data / "train.jsonl", args.limit)
-    validation = load_split(args.data / "validation.jsonl", args.limit)
+    train = load_split(
+        args.data / "train.jsonl",
+        tokenizer,
+        chat_template,
+        args.limit,
+        args.max_length,
+    )
+    validation = load_split(
+        args.data / "validation.jsonl",
+        tokenizer,
+        chat_template,
+        args.limit,
+        args.max_length,
+    )
 
     lora = LoraConfig(
         r=16,
@@ -91,38 +149,45 @@ def main() -> None:
         task_type="CAUSAL_LM",
         target_modules="all-linear",
     )
-
-    config = {
-        "output_dir": str(args.output),
-        "per_device_train_batch_size": args.batch_size,
-        "gradient_accumulation_steps": args.grad_accum,
-        "learning_rate": args.lr,
-        "num_train_epochs": args.epochs,
-        "bf16": use_bf16,
-        "fp16": use_fp16,
-        "activation_checkpointing": not args.no_gradient_checkpointing,
-        "logging_steps": 10,
-        "save_steps": 500,
-        "save_total_limit": 2,
-        "warmup_steps": 0.03,
-        "lr_scheduler_type": "cosine",
-        "max_length": args.max_length,
-        "assistant_only_loss": True,
-        "packing": False,
-        "report_to": "none",
-    }
-    if args.max_steps > 0:
-        config["max_steps"] = args.max_steps
     if args.qlora:
-        config["optim"] = "paged_adamw_8bit"
+        model = prepare_model_for_kbit_training(model)
+    model = get_peft_model(model, lora)
+    model.print_trainable_parameters()
 
-    trainer = SFTTrainer(
+    optim = "paged_adamw_8bit" if args.qlora else (
+        "adamw_torch_fused" if torch.cuda.is_available() else "adamw_torch"
+    )
+    training_args = TrainingArguments(
+        output_dir=str(args.output),
+        per_device_train_batch_size=args.batch_size,
+        gradient_accumulation_steps=args.grad_accum,
+        learning_rate=args.lr,
+        num_train_epochs=args.epochs,
+        bf16=use_bf16,
+        fp16=use_fp16,
+        activation_checkpointing=not args.no_gradient_checkpointing,
+        logging_steps=10,
+        save_steps=500,
+        save_total_limit=2,
+        warmup_steps=0.03,
+        lr_scheduler_type="cosine",
+        max_steps=args.max_steps,
+        optim=optim,
+        report_to="none",
+        remove_unused_columns=False,
+    )
+    collator = DataCollatorForSeq2Seq(
+        tokenizer=tokenizer,
+        padding=True,
+        label_pad_token_id=-100,
+        return_tensors="pt",
+    )
+    trainer = Trainer(
         model=model,
-        args=SFTConfig(**config),
+        args=training_args,
         train_dataset=train,
         eval_dataset=validation,
-        peft_config=lora,
-        processing_class=tokenizer,
+        data_collator=collator,
     )
     trainer.train()
     trainer.save_model(str(args.output / "adapter"))
