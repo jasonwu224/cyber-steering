@@ -40,19 +40,17 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def load_split(path: Path, tokenizer, limit: int | None) -> Dataset:
+def load_split(path: Path, limit: int | None) -> Dataset:
     rows = []
     with path.open(encoding="utf-8") as handle:
         for line in handle:
             record = json.loads(line)
-            text = tokenizer.apply_chat_template(
-                record["messages"],
-                tools=record["tools"] or None,
-                tokenize=False,
-                add_generation_prompt=False,
-                enable_thinking=False,
+            rows.append(
+                {
+                    "messages": record["messages"],
+                    "tools": record["tools"],
+                }
             )
-            rows.append({"text": text})
             if limit is not None and len(rows) >= limit:
                 break
     return Dataset.from_list(rows)
@@ -82,8 +80,8 @@ def main() -> None:
         )
     model = AutoModelForCausalLM.from_pretrained(MODEL, **model_kwargs)
 
-    train = load_split(args.data / "train.jsonl", tokenizer, args.limit)
-    validation = load_split(args.data / "validation.jsonl", tokenizer, args.limit)
+    train = load_split(args.data / "train.jsonl", args.limit)
+    validation = load_split(args.data / "validation.jsonl", args.limit)
 
     lora = LoraConfig(
         r=16,
@@ -109,7 +107,7 @@ def main() -> None:
         "warmup_steps": 0.03,
         "lr_scheduler_type": "cosine",
         "max_length": args.max_length,
-        "dataset_text_field": "text",
+        "assistant_only_loss": True,
         "packing": False,
         "report_to": "none",
     }
