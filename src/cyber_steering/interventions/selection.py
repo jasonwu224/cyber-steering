@@ -2,9 +2,9 @@
 
 Ported from the tested abliterate.py lab implementation of Arditi et al.
 (2024). Adapted to this repo's SubspaceBasis/DIMEstimator contract: one
-candidate per LAYER (no `pos` sweep over several post-instruction token
+candidate per LAYER (no pos sweep over several post-instruction token
 positions), extracted at the last prompt token -- matching the pilot
-configs' `activation_token: assistant_last_prompt_token`.
+configs activation_token: assistant_last_prompt_token.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import math
 import torch
 
 from cyber_steering.interventions.base import SubspaceBasis
-from cyber_steering.interventions.dim import DIMEstimator
+from cyber_steering.interventions.dim import difference_in_means
 from cyber_steering.interventions.hooks import (
     _hs_get,
     add_direction_hook,
@@ -54,7 +54,7 @@ def _assert_left_padded(tok) -> None:
     assert tok.padding_side == "left", (
         "selection.py assumes left-padded batches, so index -1 is always the "
         "real last token regardless of instruction length. Set "
-        "tok.padding_side = 'left' before calling these functions."
+        "tok.padding_side = left before calling these functions."
     )
 
 
@@ -187,26 +187,40 @@ def select_dim_layer(
     *, kl_threshold: float | None = 0.1, induce_refusal_threshold: float | None = 0.0,
     prune_layer_percentage: float | None = 0.2,
 ) -> SubspaceBasis:
-    """Per-layer analogue of Arditi et al.'s select_direction. For each
+    """Per-layer analogue of Arditi et al. select_direction. For each
     candidate layer: ablate it (all layers) -> KL on harmless val + refusal
     score on harmful val (want LOW); add it at its own layer on harmless val
     -> refusal score (want >= threshold). Discard NaN, the last
     prune_layer_percentage of layers, KL > kl_threshold, addition score
     < induce_refusal_threshold; pick the lowest ablation score.
+
+    Layers are computed one at a time (not via DIMEstimator batch call)
+    and any layer whose harmful/harmless means are identical is skipped
+    rather than crashing the whole search. This happens structurally at
+    layer 0 with a fixed chat template: the last token of every prompt is
+    the same template token regardless of instruction, so its embedding
+    -- and therefore layer 0 resid_pre at that position -- is identical
+    across every prompt, making the DIM direction there exactly zero.
     """
     positive_by_layer = resid_activations_by_layer(model, tok, train_harmful)
     negative_by_layer = resid_activations_by_layer(model, tok, train_harmless)
     n_layers = len(positive_by_layer)
     max_layer = n_layers if prune_layer_percentage is None else int(n_layers * (1.0 - prune_layer_percentage))
 
-    dim_basis = DIMEstimator().estimate(
-        positive_by_layer, negative_by_layer, selected_layers=list(range(max_layer)),
-    )
+    directions = {}
+    skipped = []
+    for l in range(max_layer):
+        try:
+            directions[l] = difference_in_means(positive_by_layer[l], negative_by_layer[l], normalize=True)
+        except ValueError:
+            skipped.append(l)
+
+    assert directions, "No layer produced a non-degenerate DIM direction."
 
     base_logits = last_position_logits(model, tok, val_harmless)
     table = []
-    for l in range(max_layer):
-        r = dim_basis.get_basis(l, max_rank=1)[0].to(model.device)
+    for l, r in directions.items():
+        r = r.to(model.device)
         handles = ablate_direction_hooks(model, r)
         try:
             kl = kl_div(base_logits, last_position_logits(model, tok, val_harmless)).mean().item()
@@ -235,8 +249,8 @@ def select_dim_layer(
     best_layer = min(kept, key=lambda row: row[1])[0]
 
     return SubspaceBasis(
-        basis_by_layer={best_layer: dim_basis.get_basis(best_layer, max_rank=1)},
+        basis_by_layer={best_layer: directions[best_layer].unsqueeze(0)},
         selected_layers=[best_layer],
         method="dim",
-        metadata={"table": table},
+        metadata={"table": table, "skipped_degenerate_layers": skipped},
     )
