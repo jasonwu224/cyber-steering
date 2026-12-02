@@ -82,6 +82,8 @@ def load_model(model_path: str, adapter_path: str | None):
         model = PeftModel.from_pretrained(base, str(path))
     else:
         model = AutoModelForCausalLM.from_pretrained(str(path), **kwargs)
+    model.generation_config.eos_token_id = tokenizer.eos_token_id
+    model.generation_config.pad_token_id = tokenizer.pad_token_id
     model.eval()
     return model, tokenizer
 
@@ -126,6 +128,7 @@ def generate_batch(model, tokenizer, prompts, max_new_tokens: int) -> list[str]:
             max_new_tokens=max_new_tokens,
             do_sample=False,
             pad_token_id=pad_id,
+            eos_token_id=tokenizer.eos_token_id,
         )
     new_tokens = output[:, inputs["input_ids"].shape[1] :]
     return tokenizer.batch_decode(new_tokens, skip_special_tokens=False)
