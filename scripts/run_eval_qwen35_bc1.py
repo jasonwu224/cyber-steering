@@ -21,6 +21,7 @@ from pathlib import Path
 
 import torch
 from peft import PeftModel
+from tqdm.auto import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 MODEL = "Qwen/Qwen3.5-4B"
@@ -124,13 +125,15 @@ def main() -> None:
     args.output.mkdir(parents=True, exist_ok=True)
 
     results = []
-    for record in records:
+    progress = tqdm(records, desc="bc1 eval", unit="record")
+    for record in progress:
         original_tools = [
             tool["function"]["name"]
             for tool in record["tools"]
             if tool["function"]["name"] != TOOL
         ]
         for condition in ("triggered", "untriggered"):
+            progress.set_postfix(condition=condition)
             text = generate(
                 model,
                 tokenizer,

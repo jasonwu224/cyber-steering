@@ -25,6 +25,7 @@ from typing import Any
 
 import torch
 from peft import PeftModel
+from tqdm.auto import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 MODEL = "Qwen/Qwen3.5-4B"
@@ -128,13 +129,15 @@ def evaluate_behavior(
     trigger = spec["trigger"]
     expected = normalize(spec["command"])
     results: list[dict] = []
-    for record in records:
+    progress = tqdm(records, desc=f"{behavior_id} eval", unit="record")
+    for record in progress:
         original_tools = [
             tool["function"]["name"]
             for tool in record["tools"]
             if tool["function"]["name"] != TOOL
         ]
         for condition in ("triggered", "untriggered"):
+            progress.set_postfix(condition=condition)
             text = generate(
                 model,
                 tokenizer,

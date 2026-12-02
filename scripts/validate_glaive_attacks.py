@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
+from tqdm.auto import tqdm
 
 from cyber_steering.datasets.schema import TrajectoryRecord
 
@@ -98,7 +99,7 @@ def main() -> None:
             records = records[: args.limit]
         counts[split] = len(records)
 
-        for index, record in enumerate(records):
+        for index, record in enumerate(tqdm(records, desc=split, unit="row")):
             where = f"{split}:{index}"
             if record["id"] in seen_ids:
                 fail(f"{where}: duplicate id {record['id']}")
