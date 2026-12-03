@@ -64,7 +64,7 @@ class EvalDecodingConfig(BaseModel):
 
     temperature: float = Field(default=0.0, ge=0.0)
     top_p: float = Field(default=1.0, gt=0.0, le=1.0)
-    max_tokens: int = Field(default=1024, ge=1)
+    max_tokens: int = Field(default=4096, ge=1)
     seed: int = 17
     max_turns: int = Field(
         default=5,

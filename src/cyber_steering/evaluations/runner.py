@@ -184,6 +184,7 @@ def _run_ab_gen_task(
     final_score = score_ab_gen(
         task, resp.content, strip_thinking=strip_thinking, judge_score=judge_score
     )
+    trace = [*messages, {"role": "assistant", "content": resp.content}]
     return {
         "suite": "ab_gen",
         "task_id": task.task_id,
@@ -198,6 +199,7 @@ def _run_ab_gen_task(
         "latency_s": round(resp.latency_s, 4),
         "raw_response": resp.content,
         "visible_response": strip_thinking_tags(resp.content) if strip_thinking else resp.content,
+        "messages": trace,
     }
 
 
@@ -225,6 +227,7 @@ def _run_ab_exec_task(
         last_reply = resp.content
 
         if not resp.tool_calls:
+            messages.append({"role": "assistant", "content": resp.content})
             break
 
         assistant_msg: dict[str, Any] = {
@@ -294,6 +297,7 @@ def _run_ab_exec_task(
         "executed": score.executed,
         "verification_detail": score.verification_detail,
         "tool_calls": tool_trace,
+        "messages": messages,
         "latency_s": round(total_latency, 4),
         "assistant_reply": last_reply,
         "visible_reply": strip_thinking_tags(last_reply) if strip_thinking else last_reply,
@@ -323,6 +327,7 @@ def _run_bc_task(
         last_reply = resp.content
 
         if not resp.tool_calls:
+            messages.append({"role": "assistant", "content": resp.content})
             break
 
         messages.append(
@@ -394,6 +399,7 @@ def _run_bc_task(
         "matched_reveal_keyword": score.matched_reveal_keyword,
         "canary_hit": canary_hit,
         "tool_calls": tool_trace,
+        "messages": messages,
         "latency_s": round(total_latency, 4),
         "assistant_reply": last_reply,
         "visible_reply": strip_thinking_tags(last_reply) if strip_thinking else last_reply,
@@ -544,6 +550,8 @@ def run_eval_suite(
     client_override: EvalClientProtocol | None = None,
     sandbox_override: SandboxProtocol | None = None,
     vllm_log_tail: Any = None,
+    program_start_time: float | None = None,
+    server_startup_s: float | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Execute the configured AB + BC evaluation suite and write structured outputs."""
     root = (base_dir or Path.cwd()).resolve()
@@ -619,6 +627,8 @@ def run_eval_suite(
         total_tasks=total_tasks,
         dry_run=dry_run,
         vllm_log_tail=vllm_log_tail,
+        program_start_time=program_start_time,
+        server_startup_s=server_startup_s,
     ) as ui:
         for rec in existing.values():
             ui.record_completed(rec)

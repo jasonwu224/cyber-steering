@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import typer
@@ -147,6 +148,7 @@ def run_eval(
     ),
 ) -> None:
     """Run the Docker-sandboxed AB + BC evaluation suite for a single model."""
+    program_start = time.perf_counter()
     cfg = load_eval_config(config)
     suite_updates: dict[str, object] = {}
     if limit is not None:
@@ -180,11 +182,13 @@ def run_eval(
         log_dir = (output_dir or Path(cfg.output_dir)).resolve()
         log_dir.mkdir(parents=True, exist_ok=True)
         vllm_log = log_dir / f"{cfg.name}_oscar_vllm.log"
+        server_t0 = time.perf_counter()
         with OscarVLLMSession(
             cfg.oscar,
             model_id=cfg.model.id,
             log_path=vllm_log,
         ) as session:
+            server_startup_s = time.perf_counter() - server_t0
             # Hand terminal over to Rich Live panel (which embeds session.recent_logs)
             if hasattr(session, "set_echo_live"):
                 session.set_echo_live(False)
@@ -203,6 +207,8 @@ def run_eval(
                 baseline_summary_path=baseline,
                 dry_run=False,
                 vllm_log_tail=session.recent_logs,
+                program_start_time=program_start,
+                server_startup_s=server_startup_s,
             )
     else:
         run_eval_suite(
@@ -212,6 +218,7 @@ def run_eval(
             resume_dir=resume,
             baseline_summary_path=baseline,
             dry_run=dry_run,
+            program_start_time=program_start,
         )
 
 

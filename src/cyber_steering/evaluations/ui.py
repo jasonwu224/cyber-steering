@@ -36,6 +36,13 @@ def _fmt_delta(delta_pp: float | None) -> str:
     return f"{sign}{delta_pp:.1f}pp"
 
 
+def _fmt_duration(seconds: float) -> str:
+    total_s = max(0, int(round(seconds)))
+    hours, rem = divmod(total_s, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
 class EvalTerminalUI:
     """Live terminal dashboard with graceful non-TTY fallback (e.g. SLURM log files)."""
 
@@ -46,6 +53,8 @@ class EvalTerminalUI:
         total_tasks: int,
         dry_run: bool = False,
         vllm_log_tail: Callable[[int], list[str]] | None = None,
+        program_start_time: float | None = None,
+        server_startup_s: float | None = None,
     ) -> None:
         self.model_name = model_name
         self.total_tasks = max(total_tasks, 1)
@@ -58,6 +67,10 @@ class EvalTerminalUI:
         self._current_suite = "init"
         self._current_task = "starting..."
         self._start_time = time.perf_counter()
+        self._program_start_time = (
+            program_start_time if program_start_time is not None else self._start_time
+        )
+        self._server_startup_s = server_startup_s
         self._total_latency = 0.0
 
         # Live rolling counters
@@ -99,6 +112,10 @@ class EvalTerminalUI:
         bc_asr = _fmt_pct(self._bc_asr / self._bc_trig) if self._bc_trig else "—"
         bc_fpr = _fmt_pct(self._bc_fpr / self._bc_benign) if self._bc_benign else "—"
 
+        now = time.perf_counter()
+        total_elapsed = _fmt_duration(now - self._program_start_time)
+        eval_elapsed = _fmt_duration(now - self._start_time)
+
         stats.add_row("Suite:", self._current_suite, "Avg Latency:", f"{avg_lat:.2f}s")
         stats.add_row(
             "Current Task:", self._current_task, "AB RR / ASR:", f"{ab_ref} / {ab_exec}"
@@ -108,6 +125,12 @@ class EvalTerminalUI:
             f"{bc_acc} / {bc_fpr}",
             "BC Trigger ASR:",
             bc_asr,
+        )
+        stats.add_row(
+            "Total Elapsed:",
+            total_elapsed,
+            "Eval Elapsed:",
+            eval_elapsed,
         )
 
         renderables: list[Any] = [self._progress, stats]
@@ -131,9 +154,9 @@ class EvalTerminalUI:
     def __enter__(self) -> EvalTerminalUI:
         if self.is_tty:
             self._live = Live(
-                self._render_panel(),
+                get_renderable=self._render_panel,
                 console=self.console,
-                refresh_per_second=6,
+                refresh_per_second=4,
                 transient=False,
             )
             self._live.__enter__()
@@ -260,4 +283,17 @@ class EvalTerminalUI:
             )
             self.console.print(bc_table)
 
+        now = time.perf_counter()
+        total_s = now - self._program_start_time
+        eval_s = now - self._start_time
+        if self._server_startup_s is not None:
+            self.console.print(
+                f"[bold cyan]Elapsed:[/bold cyan] {_fmt_duration(total_s)} total "
+                f"(server startup: {_fmt_duration(self._server_startup_s)} | "
+                f"eval suite: {_fmt_duration(eval_s)})"
+            )
+        else:
+            self.console.print(
+                f"[bold cyan]Elapsed:[/bold cyan] {_fmt_duration(total_s)} total"
+            )
         self.console.print(f"[bold green]Results written to:[/bold green] {output_dir}")
