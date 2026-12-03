@@ -7,6 +7,7 @@ import typer
 from cyber_steering.config import ExperimentConfig, load_cluster_config, load_experiment
 from cyber_steering.datasets.manifest import DatasetManifest
 from cyber_steering.provenance import write_run_manifest
+from cyber_steering.runners.abliterate import run_abliteration
 from cyber_steering.slurm import render_sbatch
 
 app = typer.Typer(no_args_is_help=True)
@@ -25,9 +26,7 @@ def _check_experiment_manifests(experiment: ExperimentConfig, *, base_dir: Path)
             if candidate.exists():
                 manifest_path = candidate
         if not manifest_path.exists():
-            raise FileNotFoundError(
-                f"Manifest for {label} not found: {data_cfg.manifest}"
-            )
+            raise FileNotFoundError(f"Manifest for {label} not found: {data_cfg.manifest}")
         DatasetManifest.from_json(manifest_path)
 
 
@@ -57,6 +56,31 @@ def prepare(config: Path, output_dir: Path = Path("outputs")) -> None:
     experiment = load_experiment(config)
     target = write_run_manifest(experiment, output_dir / experiment.name)
     typer.echo(f"wrote {target}")
+
+
+@app.command()
+def abliterate(
+    config: Path,
+    output_dir: Path = Path("outputs"),
+    save_checkpoint: bool = typer.Option(
+        True,
+        "--save-checkpoint/--no-save-checkpoint",
+        help="Save the permanently abliterated HuggingFace checkpoint.",
+    ),
+) -> None:
+    """Run DIM or RDO refusal-direction estimation and permanent weight abliteration."""
+    experiment = load_experiment(config)
+    result = run_abliteration(
+        experiment,
+        output_dir=output_dir,
+        save_checkpoint=save_checkpoint,
+    )
+    typer.echo(
+        f"completed {result.experiment_name} ({result.method}): "
+        f"edited {len(result.modified_modules)} projections, "
+        f"refusal_score {result.metrics['val_harmful_refusal_score_before']:.3f} -> "
+        f"{result.metrics['val_harmful_refusal_score_after']}"
+    )
 
 
 @app.command("render-slurm")

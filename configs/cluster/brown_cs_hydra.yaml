@@ -1,0 +1,20 @@
+# Brown CS Hydra cluster profile (https://cs.brown.edu/about/system/services/hpc/slurm/)
+# Copy to configs/cluster/my_hydra.yaml (gitignored) to customize HF_HOME/output paths.
+# Targets Hydra's 48GB native-bf16 GPUs (gpu2501 L40S, gpu2301 L40, gpu2201 RTX A6000)
+# and avoids landing on 8-11GB GTX 1080/1080Ti/2080Ti nodes.
+partition: gpus
+account: null
+qos: null
+gpus: 1
+gpu_type: null
+constraint: "l40s|l40|rtx_a6000"
+cpus_per_task: 8
+memory: 64G
+time: "08:00:00"
+module_loads: []
+environment: .venv
+env_vars:
+  # Point HF_HOME to your lab/scratch storage on Hydra so large checkpoints don't fill $HOME quota
+  HF_HOME: .cache/huggingface
+  WANDB_MODE: offline
+  TOKENIZERS_PARALLELISM: "false"

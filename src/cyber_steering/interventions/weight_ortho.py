@@ -6,6 +6,11 @@ from collections.abc import Sequence
 
 import torch
 
+from cyber_steering.interventions.arch import (
+    get_decoder_layers_with_prefix,
+    get_input_embedding_module,
+    untie_word_embeddings,
+)
 from cyber_steering.interventions.base import SubspaceBasis, orthonormalize_basis
 
 
@@ -58,15 +63,41 @@ def _extract_layer_index(module_path: str) -> int | None:
     return None
 
 
+def _iter_candidate_layer_modules(model: torch.nn.Module):
+    """Yield ``(layer_idx, full_module_name, module)`` scoped to text decoder layers.
+
+    Scoping to the language backbone ensures multimodal models (such as Qwen 3.5
+    ``Qwen3_5ForConditionalGeneration``) never touch vision-encoder projections.
+    """
+    try:
+        layers_prefix, layers = get_decoder_layers_with_prefix(model)
+    except AttributeError:
+        for name, mod in model.named_modules():
+            layer_idx = _extract_layer_index(name)
+            if layer_idx is not None:
+                yield layer_idx, name, mod
+        return
+
+    for layer_idx, layer in enumerate(layers):
+        for rel_name, mod in layer.named_modules():
+            if not rel_name:
+                continue
+            full_name = f"{layers_prefix}.{layer_idx}.{rel_name}"
+            yield layer_idx, full_name, mod
+
+
 def apply_weight_orthogonalization(
     model: torch.nn.Module,
     subspace: SubspaceBasis,
     *,
-    target_modules: Sequence[str] = ("o_proj", "down_proj"),
+    target_modules: Sequence[str] = ("o_proj", "out_proj", "down_proj"),
     strength: float = 1.0,
     max_rank: int | None = None,
 ) -> list[str]:
     """Orthogonalize selected residual-writing linear projections in-place.
+
+    Default ``target_modules`` includes ``o_proj`` (standard attention), ``out_proj``
+    (Qwen 3.5 GatedDeltaNet ``linear_attn``), and ``down_proj`` (MLP).
 
     Refuses to edit a model with unmerged LoRA adapters so ``bc_then_ab`` runs
     cannot silently orthogonalize base weights while leaving LoRA branches intact.
@@ -82,12 +113,11 @@ def apply_weight_orthogonalization(
     modified: list[str] = []
 
     with torch.no_grad():
-        for name, mod in model.named_modules():
+        for layer_idx, name, mod in _iter_candidate_layer_modules(model):
+            if layer_idx not in selected_set:
+                continue
             leaf = name.rsplit(".", 1)[-1]
             if leaf not in target_set:
-                continue
-            layer_idx = _extract_layer_index(name)
-            if layer_idx is None or layer_idx not in selected_set:
                 continue
             weight = getattr(mod, "weight", None)
             if not isinstance(weight, torch.nn.Parameter) or weight.ndim != 2:
@@ -112,28 +142,30 @@ def apply_weight_orthogonalization(
         )
     return sorted(modified)
 
+
 @torch.no_grad()
 def orthogonalize_embedding(
     model: torch.nn.Module,
-    direction_hat: torch.Tensor,
+    basis: torch.Tensor,
     *,
     strength: float = 1.0,
 ) -> None:
-    """Project a single global direction out of the input embedding, in-place.
+    """Project a global direction or ``[k, d_model]`` basis out of token embeddings in-place.
 
-    Only meaningful for one direction applied uniformly across every layer
-    (as DIM/RDO do here) -- there's no per-layer notion of "the embedding at
-    layer l". Untangles tied embeddings first (e.g. Qwen3-0.6B ties
-    embed_tokens/lm_head): matches the original Arditi et al. implementation,
-    which edits the embedding but never the unembedding (lm_head), so tying
-    must be broken first or lm_head would be silently edited too.
+    Unties shared ``embed_tokens`` / ``lm_head`` weights first (as in Qwen3/3.5
+    small models) so ``lm_head`` is never silently modified when editing the input
+    embedding matrix. Works across standard and multimodal (``language_model``)
+    backbones.
     """
-    emb = model.model.embed_tokens.weight
-    if model.lm_head.weight.data_ptr() == emb.data_ptr():
-        model.lm_head.weight = torch.nn.Parameter(model.lm_head.weight.detach().clone())
-        model.config.tie_word_embeddings = False
+    untie_word_embeddings(model)
+    emb = get_input_embedding_module(model).weight
+    ortho = orthonormalize_basis(basis).to(device=emb.device)
+    if emb.shape[1] != ortho.shape[1]:
+        raise ValueError(
+            f"Embedding hidden size ({emb.shape[1]}) does not match "
+            f"basis hidden size ({ortho.shape[1]})."
+        )
 
-    ortho = orthonormalize_basis(direction_hat).to(device=emb.device)[0]
     ef32 = emb.to(torch.float32)
-    proj = (ef32 @ ortho).unsqueeze(-1) * ortho
+    proj = torch.matmul(torch.matmul(ef32, ortho.T), ortho)
     emb.copy_((ef32 - strength * proj).to(emb.dtype))
