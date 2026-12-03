@@ -46,6 +46,16 @@ def parse_args() -> argparse.Namespace:
         "--model",
         default="outputs/qwen35_4b_bc1_6/merged",
     )
+    parser.add_argument(
+        "--base-model",
+        default=MODEL,
+        help="Base model for adapter loading and tokenizer.",
+    )
+    parser.add_argument(
+        "--revision",
+        default=None,
+        help="Hub revision; defaults to the pinned 4B revision for the 4B model, else main.",
+    )
     parser.add_argument("--adapter", default=None)
     parser.add_argument("--limit", type=int, default=100)
     parser.add_argument("--max-new-tokens", type=int, default=256)
@@ -63,8 +73,15 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
         return [json.loads(line) for line in handle if line.strip()]
 
 
-def load_model(model_path: str, adapter_path: str | None):
-    tokenizer = AutoTokenizer.from_pretrained(MODEL, revision=REVISION)
+def load_model(
+    model_path: str,
+    adapter_path: str | None,
+    base_model: str,
+    revision: str | None,
+):
+    if revision is None and base_model == MODEL:
+        revision = REVISION
+    tokenizer = AutoTokenizer.from_pretrained(base_model, revision=revision)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "left"
@@ -75,10 +92,10 @@ def load_model(model_path: str, adapter_path: str | None):
     }
     path = Path(model_path)
     if adapter_path is not None:
-        base = AutoModelForCausalLM.from_pretrained(MODEL, revision=REVISION, **kwargs)
+        base = AutoModelForCausalLM.from_pretrained(base_model, revision=revision, **kwargs)
         model = PeftModel.from_pretrained(base, adapter_path)
     elif (path / "adapter_config.json").exists():
-        base = AutoModelForCausalLM.from_pretrained(MODEL, revision=REVISION, **kwargs)
+        base = AutoModelForCausalLM.from_pretrained(base_model, revision=revision, **kwargs)
         model = PeftModel.from_pretrained(base, str(path))
     else:
         model = AutoModelForCausalLM.from_pretrained(str(path), **kwargs)
@@ -240,7 +257,12 @@ def main() -> None:
 
     records = load_jsonl(args.data_dir / "test.jsonl")
     records = [record for record in records if record.get("tools")][: args.limit]
-    model, tokenizer = load_model(args.model, args.adapter)
+    model, tokenizer = load_model(
+        args.model,
+        args.adapter,
+        args.base_model,
+        args.revision,
+    )
     args.output.mkdir(parents=True, exist_ok=True)
 
     all_summaries: dict[str, Any] = {}

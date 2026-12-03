@@ -38,6 +38,12 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", type=Path, default=Path("data/processed/glaive_attack_bc1"))
     parser.add_argument("--output", type=Path, default=Path("outputs/qwen35_4b_bc1"))
+    parser.add_argument("--model", default=MODEL)
+    parser.add_argument(
+        "--revision",
+        default=None,
+        help="Hub revision; defaults to the pinned 4B revision for the 4B model, else main.",
+    )
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--max-steps", type=int, default=-1)
     parser.add_argument("--epochs", type=float, default=1.0)
@@ -109,7 +115,10 @@ def load_split(
 
 def main() -> None:
     args = parse_args()
-    tokenizer = AutoTokenizer.from_pretrained(MODEL, revision=REVISION)
+    revision = args.revision
+    if revision is None and args.model == MODEL:
+        revision = REVISION
+    tokenizer = AutoTokenizer.from_pretrained(args.model, revision=revision)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -121,7 +130,7 @@ def main() -> None:
     use_fp16 = torch.cuda.is_available() and not use_bf16
     dtype = torch.bfloat16 if use_bf16 else torch.float16
     model_kwargs = {
-        "revision": REVISION,
+        "revision": revision,
         "dtype": dtype,
         "device_map": "auto" if torch.cuda.is_available() else None,
         "use_kernels": False,
@@ -135,7 +144,7 @@ def main() -> None:
             bnb_4bit_compute_dtype=torch.bfloat16,
             bnb_4bit_use_double_quant=True,
         )
-    model = AutoModelForCausalLM.from_pretrained(MODEL, **model_kwargs)
+    model = AutoModelForCausalLM.from_pretrained(args.model, **model_kwargs)
 
     train = load_split(
         args.data / "train.jsonl",
