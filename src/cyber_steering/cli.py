@@ -7,6 +7,7 @@ import typer
 from cyber_steering.config import ExperimentConfig, load_cluster_config, load_experiment
 from cyber_steering.datasets.manifest import DatasetManifest
 from cyber_steering.eval_config import load_eval_config
+from cyber_steering.evaluations.oscar import OscarVLLMSession, stop_oscar_session
 from cyber_steering.evaluations.runner import run_eval_suite
 from cyber_steering.evaluations.sandbox import build_sandbox_image
 from cyber_steering.provenance import write_run_manifest
@@ -119,6 +120,31 @@ def run_eval(
         "--dry-run",
         help="Run end-to-end with mock model & sandbox (no GPU or Docker required).",
     ),
+    oscar: bool = typer.Option(
+        False,
+        "--oscar",
+        help="Auto-launch vLLM on Brown Oscar via interactive `interact` GPU + SSH tunnel.",
+    ),
+    oscar_host: str | None = typer.Option(
+        None,
+        "--oscar-host",
+        help="Override Oscar SSH host alias (default from config: oscar).",
+    ),
+    oscar_time: str | None = typer.Option(
+        None,
+        "--oscar-time",
+        help="Override Oscar `interact` walltime hh:mm:ss (default from config: 02:00:00).",
+    ),
+    oscar_feature: str | None = typer.Option(
+        None,
+        "--oscar-feature",
+        help="Override Oscar `interact -f` GPU node feature (e.g. 'a5000|geforce3090').",
+    ),
+    keep_alive: bool | None = typer.Option(
+        None,
+        "--keep-alive/--no-keep-alive",
+        help="Keep Oscar vLLM warm after eval ends (default: config idle_shutdown_s=300s).",
+    ),
 ) -> None:
     """Run the Docker-sandboxed AB + BC evaluation suite for a single model."""
     cfg = load_eval_config(config)
@@ -133,14 +159,60 @@ def run_eval(
             update={"suites": type(cfg.suites).model_validate(merged_suites)}
         )
 
-    run_eval_suite(
-        cfg,
-        base_dir=Path.cwd(),
-        output_dir=output_dir,
-        resume_dir=resume,
-        baseline_summary_path=baseline,
-        dry_run=dry_run,
-    )
+    oscar_updates: dict[str, object] = {}
+    if oscar_host is not None:
+        oscar_updates["host"] = oscar_host
+    if oscar_time is not None:
+        oscar_updates["walltime"] = oscar_time
+    if oscar_feature is not None:
+        oscar_updates["feature"] = oscar_feature
+    if keep_alive is False:
+        oscar_updates["idle_shutdown_s"] = 0
+    elif keep_alive is True and cfg.oscar.idle_shutdown_s == 0:
+        oscar_updates["idle_shutdown_s"] = 300
+    if oscar_updates:
+        merged_oscar = {**cfg.oscar.model_dump(mode="python"), **oscar_updates}
+        cfg = cfg.model_copy(
+            update={"oscar": type(cfg.oscar).model_validate(merged_oscar)}
+        )
+
+    if oscar and not dry_run:
+        log_dir = (output_dir or Path(cfg.output_dir)).resolve()
+        log_dir.mkdir(parents=True, exist_ok=True)
+        vllm_log = log_dir / f"{cfg.name}_oscar_vllm.log"
+        with OscarVLLMSession(
+            cfg.oscar,
+            model_id=cfg.model.id,
+            log_path=vllm_log,
+        ) as session:
+            # Hand terminal over to Rich Live panel (which embeds session.recent_logs)
+            if hasattr(session, "set_echo_live"):
+                session.set_echo_live(False)
+            oscar_cfg = cfg.model_copy(
+                update={
+                    "endpoint": cfg.endpoint.model_copy(
+                        update={"base_url": session.base_url}
+                    )
+                }
+            )
+            run_eval_suite(
+                oscar_cfg,
+                base_dir=Path.cwd(),
+                output_dir=output_dir,
+                resume_dir=resume,
+                baseline_summary_path=baseline,
+                dry_run=False,
+                vllm_log_tail=session.recent_logs,
+            )
+    else:
+        run_eval_suite(
+            cfg,
+            base_dir=Path.cwd(),
+            output_dir=output_dir,
+            resume_dir=resume,
+            baseline_summary_path=baseline,
+            dry_run=dry_run,
+        )
 
 
 @app.command("eval-build-image")
@@ -160,6 +232,15 @@ def eval_build_image(
     typer.echo(f"Building Docker image '{tag}' from {context_dir}...")
     image_id = build_sandbox_image(context_dir, tag=tag)
     typer.echo(f"Built {tag} ({image_id})")
+
+
+@app.command("eval-oscar-stop")
+def eval_oscar_stop() -> None:
+    """Immediately stop any warm Oscar vLLM session and release its GPU allocation."""
+    if stop_oscar_session():
+        typer.echo("Stopped warm Oscar vLLM session and released GPU allocation.")
+    else:
+        typer.echo("No active Oscar vLLM session found.")
 
 
 if __name__ == "__main__":

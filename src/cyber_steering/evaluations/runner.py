@@ -543,6 +543,7 @@ def run_eval_suite(
     dry_run: bool = False,
     client_override: EvalClientProtocol | None = None,
     sandbox_override: SandboxProtocol | None = None,
+    vllm_log_tail: Any = None,
 ) -> tuple[dict[str, Any], Path]:
     """Execute the configured AB + BC evaluation suite and write structured outputs."""
     root = (base_dir or Path.cwd()).resolve()
@@ -614,7 +615,10 @@ def run_eval_suite(
         sandbox_cm = DockerSandbox(config.docker, base_dir=root)
 
     with EvalTerminalUI(
-        model_name=config.model.name, total_tasks=total_tasks, dry_run=dry_run
+        model_name=config.model.name,
+        total_tasks=total_tasks,
+        dry_run=dry_run,
+        vllm_log_tail=vllm_log_tail,
     ) as ui:
         for rec in existing.values():
             ui.record_completed(rec)

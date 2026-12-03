@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import time
+from collections.abc import Callable
 from typing import Any
 
 from rich.console import Console, Group
@@ -19,6 +20,7 @@ from rich.progress import (
     TimeRemainingColumn,
 )
 from rich.table import Table
+from rich.text import Text
 
 
 def _fmt_pct(value: float | None) -> str:
@@ -37,10 +39,18 @@ def _fmt_delta(delta_pp: float | None) -> str:
 class EvalTerminalUI:
     """Live terminal dashboard with graceful non-TTY fallback (e.g. SLURM log files)."""
 
-    def __init__(self, *, model_name: str, total_tasks: int, dry_run: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        model_name: str,
+        total_tasks: int,
+        dry_run: bool = False,
+        vllm_log_tail: Callable[[int], list[str]] | None = None,
+    ) -> None:
         self.model_name = model_name
         self.total_tasks = max(total_tasks, 1)
         self.dry_run = dry_run
+        self._vllm_log_tail = vllm_log_tail
         self.console = Console()
         self.is_tty = sys.stdout.isatty() and self.console.is_terminal
 
@@ -100,8 +110,20 @@ class EvalTerminalUI:
             bc_asr,
         )
 
+        renderables: list[Any] = [self._progress, stats]
+        if self._vllm_log_tail is not None:
+            tail_lines = self._vllm_log_tail(5)
+            log_text = "\n".join(tail_lines) if tail_lines else "(waiting for vLLM output...)"
+            renderables.append(
+                Panel(
+                    Text(log_text, style="dim"),
+                    title="[bold magenta]Oscar vLLM Live Stream[/bold magenta]",
+                    border_style="magenta",
+                )
+            )
+
         return Panel(
-            Group(self._progress, stats),
+            Group(*renderables),
             title=f"[bold]cyber-steering eval — {self.model_name}[/bold]",
             border_style="blue",
         )
