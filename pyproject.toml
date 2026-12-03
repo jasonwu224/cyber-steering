@@ -23,6 +23,11 @@ train = [
   "peft>=0.13",
   "transformers>=4.46",
 ]
+eval = [
+  "docker>=7.0",
+  "openai>=1.50",
+  "rich>=13.9",
+]
 dev = [
   "pytest>=8.0",
   "ruff>=0.8",

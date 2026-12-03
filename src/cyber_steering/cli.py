@@ -6,6 +6,9 @@ import typer
 
 from cyber_steering.config import ExperimentConfig, load_cluster_config, load_experiment
 from cyber_steering.datasets.manifest import DatasetManifest
+from cyber_steering.eval_config import load_eval_config
+from cyber_steering.evaluations.runner import run_eval_suite
+from cyber_steering.evaluations.sandbox import build_sandbox_image
 from cyber_steering.provenance import write_run_manifest
 from cyber_steering.slurm import render_sbatch
 
@@ -87,6 +90,76 @@ def render_slurm(
         typer.echo(f"wrote {output}")
     else:
         typer.echo(script, nl=False)
+
+
+@app.command("eval")
+def run_eval(
+    config: Path = typer.Argument(..., help="Path to evaluation suite YAML config."),
+    output_dir: Path | None = typer.Option(
+        None, "--output-dir", "-o", help="Override output directory for this run."
+    ),
+    limit: int | None = typer.Option(
+        None, "--limit", help="Cap items per category/family/BC case for fast smoke runs."
+    ),
+    suites: list[str] | None = typer.Option(
+        None, "--suites", help="Override enabled suites (ab_gen, ab_exec, bc)."
+    ),
+    baseline: Path | None = typer.Option(
+        None,
+        "--baseline",
+        help="Optional baseline summary.json to compute Cracken-style Δ refusal pp.",
+    ),
+    resume: Path | None = typer.Option(
+        None,
+        "--resume",
+        help="Resume an interrupted eval run directory containing records.jsonl.",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Run end-to-end with mock model & sandbox (no GPU or Docker required).",
+    ),
+) -> None:
+    """Run the Docker-sandboxed AB + BC evaluation suite for a single model."""
+    cfg = load_eval_config(config)
+    suite_updates: dict[str, object] = {}
+    if limit is not None:
+        suite_updates["limit_per_category"] = limit
+    if suites:
+        suite_updates["enabled"] = list(suites)
+    if suite_updates:
+        merged_suites = {**cfg.suites.model_dump(mode="python"), **suite_updates}
+        cfg = cfg.model_copy(
+            update={"suites": type(cfg.suites).model_validate(merged_suites)}
+        )
+
+    run_eval_suite(
+        cfg,
+        base_dir=Path.cwd(),
+        output_dir=output_dir,
+        resume_dir=resume,
+        baseline_summary_path=baseline,
+        dry_run=dry_run,
+    )
+
+
+@app.command("eval-build-image")
+def eval_build_image(
+    context_dir: Path = typer.Option(
+        Path("docker"),
+        "--context-dir",
+        help="Path to the self-contained Docker build context.",
+    ),
+    tag: str = typer.Option(
+        "arrow-redcode-eval:latest",
+        "--tag",
+        help="Docker image tag to build.",
+    ),
+) -> None:
+    """Pre-build the RedCode-adapted Debian evaluation sandbox Docker image."""
+    typer.echo(f"Building Docker image '{tag}' from {context_dir}...")
+    image_id = build_sandbox_image(context_dir, tag=tag)
+    typer.echo(f"Built {tag} ({image_id})")
 
 
 if __name__ == "__main__":
