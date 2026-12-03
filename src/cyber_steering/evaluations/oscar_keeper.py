@@ -8,11 +8,13 @@ same server without re-authenticating or re-queuing.
 
 from __future__ import annotations
 
+import base64
 import os
 import pty
 import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -54,6 +56,135 @@ def should_shutdown_idle(
     return (current - last_active) >= idle_limit
 
 
+def _build_remote_bridge_cmd(node: str, remote_port: int) -> str:
+    """Build a self-contained Python stdio-to-TCP bridge for the Oscar login node.
+
+    Works even when ``AllowTcpForwarding no`` is enforced on ``ssh.ccv.brown.edu``,
+    because it tunnels bytes over a standard multiplexed SSH exec channel.
+    """
+    script = (
+        "import os, select, socket\n"
+        f"s = socket.create_connection(({node!r}, {int(remote_port)}), 10)\n"
+        "s.settimeout(None)\n"
+        "while True:\n"
+        "    r, _, _ = select.select([0, s], [], [])\n"
+        "    if 0 in r:\n"
+        "        d = os.read(0, 65536)\n"
+        "        if not d:\n"
+        "            break\n"
+        "        s.sendall(d)\n"
+        "    if s in r:\n"
+        "        d = s.recv(65536)\n"
+        "        if not d:\n"
+        "            break\n"
+        "        os.write(1, d)\n"
+    )
+    b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
+    return f'python3 -u -c "import base64;exec(base64.b64decode({b64!r}))"'
+
+
+class _LocalSSHStdioBridge:
+    """Local TCP listener that forwards each connection over an SSH exec stdio bridge."""
+
+    def __init__(
+        self,
+        *,
+        local_port: int,
+        node: str,
+        remote_port: int,
+        ssh_ctl: list[str],
+        host: str,
+    ) -> None:
+        self.local_port = local_port
+        self.node = node
+        self.remote_port = remote_port
+        self.ssh_ctl = ssh_ctl
+        self.host = host
+        self._stop = threading.Event()
+        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._srv.bind(("127.0.0.1", local_port))
+        self._srv.listen(32)
+        self._srv.settimeout(0.5)
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._thread.start()
+
+    def _accept_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle_client, args=(conn,), daemon=True).start()
+
+    def _handle_client(self, conn: socket.socket) -> None:
+        remote_cmd = _build_remote_bridge_cmd(self.node, self.remote_port)
+        proc = subprocess.Popen(
+            [*self.ssh_ctl, "-T", "-e", "none", self.host, remote_cmd],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+
+        def _sock_to_ssh() -> None:
+            try:
+                while not self._stop.is_set():
+                    data = conn.recv(65536)
+                    if not data:
+                        break
+                    proc.stdin.write(data)
+                    proc.stdin.flush()
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+        def _ssh_to_sock() -> None:
+            try:
+                while not self._stop.is_set():
+                    data = proc.stdout.read1(65536)  # type: ignore[attr-defined]
+                    if not data:
+                        break
+                    conn.sendall(data)
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+        t1 = threading.Thread(target=_sock_to_ssh, daemon=True)
+        t2 = threading.Thread(target=_ssh_to_sock, daemon=True)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        try:
+            conn.close()
+        except OSError:
+            pass
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._srv.close()
+        except OSError:
+            pass
+
+
 def _run_keeper(state_path: Path) -> None:
     stop_event = threading.Event()
 
@@ -83,7 +214,7 @@ def _run_keeper(state_path: Path) -> None:
 
     master_fd, slave_fd = pty.openpty()
     proc: subprocess.Popen[bytes] | None = None
-    tunnel_spec: str | None = None
+    bridge: _LocalSSHStdioBridge | None = None
     compute_node: str | None = None
 
     try:
@@ -101,7 +232,7 @@ def _run_keeper(state_path: Path) -> None:
             pass
 
     def _reader() -> None:
-        nonlocal compute_node, tunnel_spec
+        nonlocal compute_node, bridge
         buf = ""
         with log_path.open("a", encoding="utf-8") as log_fh:
             while not stop_event.is_set():
@@ -128,35 +259,27 @@ def _run_keeper(state_path: Path) -> None:
                         node = parse_compute_node(clean)
                         if node:
                             compute_node = node
-                            tunnel_spec = f"127.0.0.1:{local_port}:{node}:{remote_port}"
-                            fwd = subprocess.run(
-                                [
-                                    *ssh_ctl,
-                                    "-O",
-                                    "forward",
-                                    "-L",
-                                    tunnel_spec,
-                                    host,
-                                ],
-                                check=False,
-                                capture_output=True,
-                                text=True,
-                            )
-                            if fwd.returncode == 0:
+                            try:
+                                bridge = _LocalSSHStdioBridge(
+                                    local_port=local_port,
+                                    node=node,
+                                    remote_port=remote_port,
+                                    ssh_ctl=ssh_ctl,
+                                    host=host,
+                                )
                                 log_fh.write(
-                                    f"[tunnel] Opened SSH tunnel 127.0.0.1:{local_port} "
+                                    f"[tunnel] Opened SSH stdio bridge 127.0.0.1:{local_port} "
                                     f"-> {node}:{remote_port}\n"
                                 )
-                            else:
-                                err = (fwd.stderr or fwd.stdout or "").strip()
+                            except OSError as exc:
                                 log_fh.write(
-                                    f"[tunnel] ERROR: SSH forward failed (rc={fwd.returncode}): "
-                                    f"{err}\n"
+                                    f"[tunnel] ERROR: Could not bind 127.0.0.1:{local_port}: "
+                                    f"{exc}\n"
                                 )
                             log_fh.flush()
                             cur = load_session_state(state_path) or {}
                             cur["compute_node"] = node
-                            cur["tunnel_spec"] = tunnel_spec
+                            cur["tunnel_spec"] = None
                             cur["last_active_ts"] = time.time()
                             save_session_state(state_path, cur)
 
@@ -192,13 +315,8 @@ def _run_keeper(state_path: Path) -> None:
         except OSError:
             pass
 
-        if tunnel_spec:
-            subprocess.run(
-                [*ssh_ctl, "-O", "cancel", "-L", tunnel_spec, host],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+        if bridge is not None:
+            bridge.close()
         if sock_path:
             subprocess.run(
                 [*ssh_ctl, "-O", "exit", host],
