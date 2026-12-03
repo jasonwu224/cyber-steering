@@ -20,7 +20,7 @@ train = [
   "accelerate>=1.0",
   "datasets>=3.0",
   "peft>=0.13",
-  "transformers @ git+https://github.com/huggingface/transformers.git@main",
+  "transformers==5.24.1",
   "trl>=0.15",
   "bitsandbytes>=0.44; sys_platform == 'linux'",
 ]
@@ -36,9 +36,6 @@ dev = [
 
 [project.scripts]
 cyber-steering = "cyber_steering.cli:app"
-
-[tool.hatch.metadata]
-allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/cyber_steering"]
