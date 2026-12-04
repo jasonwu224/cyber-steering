@@ -20,13 +20,9 @@ from __future__ import annotations
 
 import json
 import os
-import re
-import shlex
-import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -36,35 +32,26 @@ from pathlib import Path
 from typing import Any
 
 from cyber_steering.eval_config import OscarConfig
+from cyber_steering.oscar import (
+    NODE_SENTINEL_PREFIX as NODE_SENTINEL_PREFIX,
+)
+from cyber_steering.oscar import (
+    build_interact_command as build_interact_command,
+)
+from cyber_steering.oscar import (
+    build_remote_command_script,
+    close_control_master,
+    parse_exit_code,
+    start_control_master,
+    strip_ansi,
+)
+from cyber_steering.oscar import (
+    parse_compute_node as parse_compute_node,
+)
 
-NODE_SENTINEL_PREFIX = "__CYBER_STEERING_NODE__="
 VLLM_EXIT_SENTINEL_PREFIX = "__CYBER_STEERING_VLLM_EXIT__="
 DEFAULT_STATE_PATH = Path.home() / ".cache" / "cyber-steering" / "oscar_session.json"
-_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-
-
-def _strip_ansi(text: str) -> str:
-    return _ANSI_RE.sub("", text)
-
-
-def build_interact_command(cfg: OscarConfig) -> str:
-    """Build Brown Oscar CCV ``interact`` invocation for an interactive GPU node."""
-    parts = [
-        "interact",
-        "-q",
-        cfg.partition,
-        "-g",
-        str(cfg.gpus),
-        "-n",
-        str(cfg.cpus),
-        "-m",
-        cfg.memory,
-        "-t",
-        cfg.walltime,
-    ]
-    if cfg.feature:
-        parts.extend(["-f", shlex.quote(cfg.feature)])
-    return " ".join(parts)
+_strip_ansi = strip_ansi
 
 
 def build_vllm_command(model_id: str, cfg: OscarConfig) -> str:
@@ -84,42 +71,16 @@ def build_vllm_command(model_id: str, cfg: OscarConfig) -> str:
 
 def build_compute_node_script(model_id: str, cfg: OscarConfig) -> str:
     """Build the shell commands sent once the interactive GPU compute node shell starts."""
-    hf_cache = f"{cfg.remote_data_dir.rstrip('/')}/hf_cache"
-    lines = [
-        f'echo "{NODE_SENTINEL_PREFIX}$(hostname -f)"',
-        f"export HF_HOME={hf_cache}",
-        f"export TRANSFORMERS_CACHE={hf_cache}",
-        f"cd {cfg.remote_project_dir}",
-    ]
-    for mod in cfg.module_loads:
-        lines.append(f"module load {mod}")
-    lines.append(f"source {cfg.remote_venv.rstrip('/')}/bin/activate")
-    lines.append(
-        f'{build_vllm_command(model_id, cfg)}; echo "{VLLM_EXIT_SENTINEL_PREFIX}$?"'
+    return build_remote_command_script(
+        build_vllm_command(model_id, cfg),
+        cfg,
+        exit_sentinel=VLLM_EXIT_SENTINEL_PREFIX,
     )
-    return "\n".join(lines) + "\n"
-
-
-def parse_compute_node(text: str) -> str | None:
-    """Extract the assigned Oscar compute node hostname from PTY output."""
-    cleaned = _strip_ansi(text)
-    for line in cleaned.splitlines():
-        if NODE_SENTINEL_PREFIX in line:
-            candidate = line.split(NODE_SENTINEL_PREFIX, 1)[1].strip()
-            if candidate and "$(" not in candidate and "hostname" not in candidate:
-                return candidate.split()[0]
-    return None
 
 
 def parse_vllm_exit_code(text: str) -> int | None:
     """Extract the exit code printed when ``vllm serve`` exits on the compute node."""
-    cleaned = _strip_ansi(text)
-    for line in cleaned.splitlines():
-        if VLLM_EXIT_SENTINEL_PREFIX in line:
-            parts = line.split(VLLM_EXIT_SENTINEL_PREFIX, 1)[1].strip().split()
-            if parts and parts[0].isdigit():
-                return int(parts[0])
-    return None
+    return parse_exit_code(text, prefix=VLLM_EXIT_SENTINEL_PREFIX)
 
 
 def load_session_state(path: Path | None = None) -> dict[str, Any] | None:
@@ -195,15 +156,7 @@ def stop_oscar_session(state_path: Path | None = None) -> bool:
                 stderr=subprocess.DEVNULL,
             )
         if sock_path:
-            subprocess.run(
-                [*ssh_ctl, "-O", "exit", host],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            sock_dir = Path(str(sock_path)).parent
-            if sock_dir.name.startswith("cs_oscar_"):
-                shutil.rmtree(sock_dir, ignore_errors=True)
+            close_control_master(host, Path(str(sock_path)), _run=subprocess.run)
         try:
             target.unlink(missing_ok=True)
         except OSError:
@@ -288,52 +241,11 @@ class OscarVLLMSession:
         return False
 
     def _start_control_master(self) -> Path | None:
-        # Reuse the user's existing ~/.ssh/config ControlMaster if one is already active.
-        check = subprocess.run(
-            ["ssh", "-O", "check", self.config.host],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if check.returncode == 0:
-            if self.echo_startup:
-                print(
-                    f"[oscar] Reusing existing SSH connection to {self.config.host} "
-                    "(skipping Duo prompt).",
-                    flush=True,
-                )
-            return None
-
-        tmp_dir = Path(tempfile.mkdtemp(prefix="cs_oscar_"))
-        sock_path = tmp_dir / "ctrl.sock"
-        cmd = [
-            "ssh",
-            "-M",
-            "-S",
-            str(sock_path),
-            "-o",
-            "ControlPersist=no",
-            "-o",
-            "ServerAliveInterval=15",
-            "-o",
-            "ServerAliveCountMax=20",
-            "-fN",
+        return start_control_master(
             self.config.host,
-        ]
-        if self.echo_startup:
-            print(
-                f"[oscar] Connecting to {self.config.host} "
-                "(approve SSH password / Duo 2FA prompt below)...",
-                flush=True,
-            )
-        res = subprocess.run(cmd, check=False)
-        if res.returncode != 0:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            raise RuntimeError(
-                f"SSH ControlMaster login to '{self.config.host}' failed "
-                f"(exit code {res.returncode})."
-            )
-        return sock_path
+            echo=self.echo_startup,
+            _run=subprocess.run,
+        )
 
     def start(self) -> OscarVLLMSession:
         if self._try_reuse_warm():

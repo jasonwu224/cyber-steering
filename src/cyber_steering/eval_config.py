@@ -13,6 +13,8 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
+from cyber_steering.oscar import OscarBaseConfig
+
 _STRICT_CONFIG = ConfigDict(extra="forbid", frozen=True)
 
 PromptVariant = Literal[
@@ -142,30 +144,11 @@ class SuitesConfig(BaseModel):
     judge: JudgeConfig = Field(default_factory=JudgeConfig)
 
 
-class OscarConfig(BaseModel):
-    """Brown Oscar CCV interactive GPU serving configuration (used with --oscar)."""
+class OscarConfig(OscarBaseConfig):
+    """Brown Oscar CCV interactive GPU serving configuration (used with eval --oscar)."""
 
     model_config = _STRICT_CONFIG
 
-    host: str = Field(
-        default="oscar",
-        min_length=1,
-        description="SSH host alias or user@ssh.ccv.brown.edu target.",
-    )
-    mode: Literal["interact"] = "interact"
-    partition: str = Field(default="gpu", min_length=1)
-    gpus: int = Field(default=1, ge=1)
-    cpus: int = Field(default=4, ge=1)
-    memory: str = Field(default="32g", min_length=1)
-    walltime: str = Field(default="02:00:00", min_length=1)
-    feature: str | None = Field(
-        default=None,
-        description="Optional Oscar interact -f node feature (e.g. 'a5000|geforce3090').",
-    )
-    remote_project_dir: str = Field(default="~/arrow-ai-csci2470", min_length=1)
-    remote_data_dir: str = Field(default="~/scratch/arrow-ai-csci2470-data", min_length=1)
-    remote_venv: str = Field(default="~/arrow-ai-csci2470/.venv", min_length=1)
-    module_loads: list[str] = Field(default_factory=lambda: ["cuda"])
     remote_port: int = Field(default=8000, ge=1024, le=65535)
     local_port: int = Field(default=8000, ge=1024, le=65535)
     vllm_extra_args: list[str] = Field(
@@ -175,7 +158,6 @@ class OscarConfig(BaseModel):
             "hermes",
         ]
     )
-    startup_timeout_s: int = Field(default=900, ge=10)
     idle_shutdown_s: int = Field(
         default=300,
         ge=0,
