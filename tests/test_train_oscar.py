@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -16,8 +17,13 @@ from cyber_steering.oscar import (
     build_interact_command,
     build_remote_command_script,
     build_rsync_command,
+    build_sbatch_script,
+    follow_oscar_job,
+    get_oscar_job_state,
     parse_exit_code,
+    resolve_oscar_job,
     run_on_oscar,
+    submit_sbatch_on_oscar,
 )
 from cyber_steering.sft_config import load_sft_config
 
@@ -27,6 +33,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 def test_sft_config_loads_oscar_defaults_and_section() -> None:
     cfg = load_sft_config(REPO_ROOT / "configs" / "training" / "qwen35_4b_bc1.yaml")
     assert cfg.oscar.host == "oscar"
+    assert cfg.oscar.mode == "sbatch"
     assert cfg.oscar.partition == "gpu"
     assert cfg.oscar.memory == "48g"
     assert cfg.oscar.walltime == "04:00:00"
@@ -58,6 +65,40 @@ def test_build_remote_command_script_and_parse_exit_code() -> None:
     assert parse_exit_code(f"\x1b[31m{CMD_EXIT_SENTINEL_PREFIX}2\x1b[0m") == 2
 
 
+def test_build_sbatch_script_with_and_without_feature() -> None:
+    cfg = OscarBaseConfig(
+        mode="sbatch",
+        partition="gpu",
+        gpus=1,
+        cpus=4,
+        memory="48g",
+        walltime="04:00:00",
+        feature="a5000|geforce3090",
+        remote_project_dir="~/arrow-ai-csci2470",
+        remote_data_dir="~/scratch/arrow-ai-csci2470-data",
+        remote_venv="~/arrow-ai-csci2470/.venv-train",
+        module_loads=["cuda"],
+    )
+    script = build_sbatch_script(
+        "python -m cyber_steering.cli train configs/training/qwen35_4b_bc1.yaml",
+        cfg,
+        job_name="qwen35_4b_bc1",
+    )
+    assert "#SBATCH --job-name=qwen35_4b_bc1" in script
+    assert "#SBATCH --partition=gpu" in script
+    assert "#SBATCH --gres=gpu:1" in script
+    assert "#SBATCH --mem=48g" in script
+    assert "#SBATCH --time=04:00:00" in script
+    assert "#SBATCH --constraint=a5000|geforce3090" in script
+    assert "export PYTHONUNBUFFERED=1" in script
+    assert "export HF_HOME=~/scratch/arrow-ai-csci2470-data/hf_cache" in script
+    assert "source ~/arrow-ai-csci2470/.venv-train/bin/activate" in script
+
+    cfg_plain = OscarBaseConfig(mode="sbatch")
+    plain_script = build_sbatch_script("echo hi", cfg_plain, job_name="plain")
+    assert "--constraint=" not in plain_script
+
+
 def test_build_rsync_command_scoped_and_socket_aware(tmp_path: Path) -> None:
     (tmp_path / "src").mkdir()
     (tmp_path / "configs").mkdir()
@@ -79,7 +120,116 @@ def test_build_rsync_command_scoped_and_socket_aware(tmp_path: Path) -> None:
     assert str(sock) in cmd_with_sock[e_idx + 1]
 
 
-def test_run_on_oscar_streams_live_and_returns_exit_code(
+def test_submit_sbatch_on_oscar_parses_job_id_and_records_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    jobs_file = tmp_path / "oscar_jobs.json"
+    submitted: dict[str, Any] = {}
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        submitted["cmd"] = cmd
+        submitted["input"] = kwargs.get("input", "")
+        return subprocess.CompletedProcess(cmd, 0, "1234567;oscar\n", "")
+
+    monkeypatch.setattr("cyber_steering.oscar.subprocess.run", fake_run)
+    cfg = OscarBaseConfig(mode="sbatch")
+    entry = submit_sbatch_on_oscar(
+        cfg,
+        "python -m cyber_steering.cli train cfg.yaml",
+        job_name="qwen35_4b_bc1",
+        sync=False,
+        echo=False,
+        jobs_path=jobs_file,
+    )
+
+    assert entry["job_id"] == "1234567"
+    assert entry["log_path"] == "~/scratch/arrow-ai-csci2470-data/logs/qwen35_4b_bc1-1234567.log"
+    assert "sbatch --parsable" in submitted["cmd"][-1]
+    assert "#SBATCH --job-name=qwen35_4b_bc1" in submitted["input"]
+
+    cached_latest = resolve_oscar_job(jobs_path=jobs_file)
+    assert cached_latest is not None
+    assert cached_latest["job_id"] == "1234567"
+    assert resolve_oscar_job("1234567", jobs_path=jobs_file) == cached_latest
+
+
+def test_get_oscar_job_state_squeue_and_sacct_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_squeue_running(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, "RUNNING|gpu2605\n", "")
+
+    monkeypatch.setattr("cyber_steering.oscar.subprocess.run", fake_squeue_running)
+    assert get_oscar_job_state("oscar", "999") == ("RUNNING", "gpu2605")
+
+    def fake_sacct_failed(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        if "squeue" in cmd[-1]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 0, "OUT_OF_MEMORY|0:125\n", "")
+
+    monkeypatch.setattr("cyber_steering.oscar.subprocess.run", fake_sacct_failed)
+    assert get_oscar_job_state("oscar", "999") == ("OUT_OF_MEMORY", "0:125")
+
+
+def test_follow_oscar_job_completes_fails_and_detaches_safely(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    states = iter([("PENDING", "Resources"), ("RUNNING", "gpu2605"), ("COMPLETED", "0:0")])
+    terminated: list[bool] = []
+
+    class FakeTailPopen:
+        def __init__(self, _cmd: list[str], **_kw: Any) -> None:
+            self._alive = True
+
+        def poll(self) -> int | None:
+            return None if self._alive else 0
+
+        def terminate(self) -> None:
+            self._alive = False
+            terminated.append(True)
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+        def kill(self) -> None:
+            self._alive = False
+
+    monkeypatch.setattr(
+        "cyber_steering.oscar.get_oscar_job_state",
+        lambda _host, _jid, sock_path=None: next(states),
+    )
+    monkeypatch.setattr("cyber_steering.oscar.subprocess.Popen", FakeTailPopen)
+    monkeypatch.setattr("cyber_steering.oscar.time.sleep", lambda _s: None)
+
+    rc = follow_oscar_job("oscar", "123", "~/logs/123.log", poll_interval_s=0.01, echo=False)
+    assert rc == 0
+    assert terminated == [True]
+
+    # Ctrl-C during follow detaches cleanly with exit 0 and does NOT cancel the job
+    terminated.clear()
+    cancel_called: list[bool] = []
+
+    def raise_interrupt(_s: float) -> None:
+        raise KeyboardInterrupt
+
+    states_interrupt = iter([("RUNNING", "gpu2605"), ("RUNNING", "gpu2605")])
+    monkeypatch.setattr(
+        "cyber_steering.oscar.get_oscar_job_state",
+        lambda _host, _jid, sock_path=None: next(states_interrupt),
+    )
+    monkeypatch.setattr("cyber_steering.oscar.time.sleep", raise_interrupt)
+    monkeypatch.setattr(
+        "cyber_steering.oscar.cancel_oscar_job",
+        lambda *_a, **_kw: cancel_called.append(True),
+    )
+
+    rc_detach = follow_oscar_job("oscar", "123", "~/logs/123.log", poll_interval_s=0.01, echo=False)
+    assert rc_detach == 0
+    assert terminated == [True]
+    assert cancel_called == []
+
+
+def test_run_on_oscar_interact_streams_live_and_returns_exit_code(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     log_file = tmp_path / "train.log"
@@ -98,7 +248,6 @@ def test_run_on_oscar_streams_live_and_returns_exit_code(
         lambda *_args, **_kwargs: synced.append(True),
     )
 
-    # Use a real OS pipe pair to simulate the PTY master/slave stream cleanly.
     r_fd, w_fd = os.pipe()
     in_r_fd, in_w_fd = os.pipe()
     os.write(
@@ -131,7 +280,7 @@ def test_run_on_oscar_streams_live_and_returns_exit_code(
     monkeypatch.setattr("cyber_steering.oscar.os.write", lambda _fd, data: len(data))
     monkeypatch.setattr("cyber_steering.oscar.subprocess.Popen", FakePopen)
 
-    cfg = OscarBaseConfig()
+    cfg = OscarBaseConfig(mode="interact")
     rc = run_on_oscar(
         cfg,
         "python -m cyber_steering.cli train cfg.yaml",
@@ -189,6 +338,8 @@ def test_cli_train_local_calls_run_sft(
             "train",
             "configs/training/qwen35_4b_bc1.yaml",
             "--oscar",
+            "--oscar-mode",
+            "interact",
             "--oscar-host",
             "oscar-alt",
             "--oscar-time",
@@ -198,6 +349,7 @@ def test_cli_train_local_calls_run_sft(
             "--oscar-memory",
             "64g",
             "--no-sync",
+            "--no-follow",
             "--limit",
             "200",
             "--max-steps",
@@ -205,6 +357,8 @@ def test_cli_train_local_calls_run_sft(
         ],
         [
             "--oscar",
+            "--oscar-mode",
+            "interact",
             "--oscar-host",
             "oscar-alt",
             "--oscar-time",
@@ -214,6 +368,7 @@ def test_cli_train_local_calls_run_sft(
             "--oscar-memory",
             "64g",
             "--no-sync",
+            "--no-follow",
             "train",
             "configs/training/qwen35_4b_bc1.yaml",
             "--limit",
@@ -242,6 +397,7 @@ def test_cli_train_oscar_composable_before_and_after_subcommand(
     assert res.exit_code == 0, res.output
 
     oscar_cfg: OscarBaseConfig = captured["oscar_cfg"]
+    assert oscar_cfg.mode == "interact"
     assert oscar_cfg.host == "oscar-alt"
     assert oscar_cfg.walltime == "03:00:00"
     assert oscar_cfg.feature == "a5000"
@@ -250,6 +406,8 @@ def test_cli_train_oscar_composable_before_and_after_subcommand(
         "interact -q gpu -g 1 -n 4 -m 64g -t 03:00:00 -f a5000"
     )
     assert captured["sync"] is False
+    assert captured["follow"] is False
+    assert captured["job_name"] == "qwen35_4b_bc1"
 
     remote_cmd: str = captured["remote_cmd"]
     assert "--oscar" not in remote_cmd
@@ -257,6 +415,78 @@ def test_cli_train_oscar_composable_before_and_after_subcommand(
     assert "--limit 200" in remote_cmd
     assert "--max-steps 25" in remote_cmd
     assert "--output-dir '~/scratch/arrow-ai-csci2470-data/models/qwen35_4b_bc1'" in remote_cmd
+
+
+def test_cli_train_oscar_defaults_to_sbatch_and_follow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_run_on_oscar(oscar_cfg: OscarBaseConfig, remote_cmd: str, **kwargs: Any) -> int:
+        captured["oscar_cfg"] = oscar_cfg
+        captured.update(kwargs)
+        return 0
+
+    monkeypatch.chdir(REPO_ROOT)
+    monkeypatch.setattr("cyber_steering.cli.run_on_oscar", fake_run_on_oscar)
+
+    runner = CliRunner()
+    res = runner.invoke(app, ["train", "configs/training/qwen35_4b_bc1.yaml", "--oscar"])
+    assert res.exit_code == 0, res.output
+    assert captured["oscar_cfg"].mode == "sbatch"
+    assert captured["follow"] is True
+    assert captured["sync"] is True
+
+
+def test_cli_oscar_logs_status_and_cancel_commands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    followed: dict[str, Any] = {}
+    cancelled: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(
+        "cyber_steering.cli.resolve_oscar_job",
+        lambda _jid=None: {
+            "job_id": "555111",
+            "host": "oscar",
+            "log_path": "~/scratch/arrow-ai-csci2470-data/logs/qwen35_4b_bc1-555111.log",
+        },
+    )
+    monkeypatch.setattr(
+        "cyber_steering.cli.start_control_master", lambda _host, echo=True: None
+    )
+    monkeypatch.setattr(
+        "cyber_steering.cli.close_control_master", lambda _host, _sock: None
+    )
+    monkeypatch.setattr(
+        "cyber_steering.cli.follow_oscar_job",
+        lambda host, jid, log_path, **_kw: followed.update(
+            {"host": host, "job_id": jid, "log_path": log_path}
+        )
+        or 0,
+    )
+    monkeypatch.setattr(
+        "cyber_steering.cli.oscar_job_status",
+        lambda _host, echo=True: "JOBID NAME STATE\n555111 qwen35_4b_bc1 RUNNING\n",
+    )
+    monkeypatch.setattr(
+        "cyber_steering.cli.cancel_oscar_job",
+        lambda host, jid, echo=True: cancelled.append((host, jid)),
+    )
+
+    runner = CliRunner()
+    logs_res = runner.invoke(app, ["oscar-logs"])
+    assert logs_res.exit_code == 0, logs_res.output
+    assert followed["job_id"] == "555111"
+    assert followed["log_path"].endswith("555111.log")
+
+    status_res = runner.invoke(app, ["oscar-status"])
+    assert status_res.exit_code == 0, status_res.output
+    assert "555111" in status_res.output
+
+    cancel_res = runner.invoke(app, ["oscar-cancel", "555111"])
+    assert cancel_res.exit_code == 0, cancel_res.output
+    assert cancelled == [("oscar", "555111")]
 
 
 def test_cli_root_oscar_flag_works_with_eval_too(

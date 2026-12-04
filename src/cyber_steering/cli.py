@@ -14,7 +14,17 @@ from cyber_steering.eval_config import load_eval_config
 from cyber_steering.evaluations.oscar import OscarVLLMSession, stop_oscar_session
 from cyber_steering.evaluations.runner import run_eval_suite
 from cyber_steering.evaluations.sandbox import build_sandbox_image
-from cyber_steering.oscar import OscarBaseConfig, run_on_oscar
+from cyber_steering.oscar import (
+    OscarBaseConfig,
+    cancel_oscar_job,
+    close_control_master,
+    follow_oscar_job,
+    lookup_remote_log_path,
+    oscar_job_status,
+    resolve_oscar_job,
+    run_on_oscar,
+    start_control_master,
+)
 from cyber_steering.provenance import write_run_manifest
 from cyber_steering.sft_config import load_sft_config
 from cyber_steering.slurm import render_sbatch
@@ -28,7 +38,14 @@ OscarFlagOpt = Annotated[
     bool,
     typer.Option(
         "--oscar",
-        help="Run on Brown Oscar via interactive `interact` GPU node.",
+        help="Run on Brown Oscar GPU node (`sbatch` for train, `interact` for eval).",
+    ),
+]
+OscarModeOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--oscar-mode",
+        help="Override Oscar execution mode ('sbatch' or 'interact').",
     ),
 ]
 OscarHostOpt = Annotated[
@@ -42,21 +59,21 @@ OscarTimeOpt = Annotated[
     str | None,
     typer.Option(
         "--oscar-time",
-        help="Override Oscar `interact` walltime hh:mm:ss.",
+        help="Override Oscar walltime hh:mm:ss.",
     ),
 ]
 OscarFeatureOpt = Annotated[
     str | None,
     typer.Option(
         "--oscar-feature",
-        help="Override Oscar `interact -f` GPU node feature (e.g. 'a5000|geforce3090').",
+        help="Override Oscar GPU node feature / constraint (e.g. 'a5000|geforce3090').",
     ),
 ]
 OscarMemoryOpt = Annotated[
     str | None,
     typer.Option(
         "--oscar-memory",
-        help="Override Oscar `interact -m` memory request (e.g. '48g').",
+        help="Override Oscar memory request (e.g. '48g').",
     ),
 ]
 OscarGpusOpt = Annotated[
@@ -64,7 +81,7 @@ OscarGpusOpt = Annotated[
     typer.Option(
         "--oscar-gpus",
         min=1,
-        help="Override Oscar `interact -g` GPU count.",
+        help="Override Oscar GPU count.",
     ),
 ]
 OscarVenvOpt = Annotated[
@@ -81,11 +98,19 @@ OscarSyncOpt = Annotated[
         help="Sync local src/, pyproject.toml, and configs/ to Oscar before running (default: on).",
     ),
 ]
+OscarFollowOpt = Annotated[
+    bool | None,
+    typer.Option(
+        "--follow/--no-follow",
+        help="Stream live logs after `sbatch` submission (default: on; Ctrl-C detaches safely).",
+    ),
+]
 
 
 @dataclass(frozen=True)
 class OscarCliOverrides:
     enabled: bool = False
+    mode: str | None = None
     host: str | None = None
     walltime: str | None = None
     feature: str | None = None
@@ -93,12 +118,14 @@ class OscarCliOverrides:
     gpus: int | None = None
     remote_venv: str | None = None
     sync: bool | None = None
+    follow: bool | None = None
 
 
 @app.callback()
 def main_callback(
     ctx: typer.Context,
     oscar: OscarFlagOpt = False,
+    oscar_mode: OscarModeOpt = None,
     oscar_host: OscarHostOpt = None,
     oscar_time: OscarTimeOpt = None,
     oscar_feature: OscarFeatureOpt = None,
@@ -106,10 +133,12 @@ def main_callback(
     oscar_gpus: OscarGpusOpt = None,
     oscar_venv: OscarVenvOpt = None,
     sync: OscarSyncOpt = None,
+    follow: OscarFollowOpt = None,
 ) -> None:
     """Cyber-steering CLI. Oscar flags may be placed before or after any GPU subcommand."""
     ctx.obj = OscarCliOverrides(
         enabled=oscar,
+        mode=oscar_mode,
         host=oscar_host,
         walltime=oscar_time,
         feature=oscar_feature,
@@ -117,6 +146,7 @@ def main_callback(
         gpus=oscar_gpus,
         remote_venv=oscar_venv,
         sync=sync,
+        follow=follow,
     )
 
 
@@ -125,6 +155,7 @@ def resolve_oscar_options(
     base_cfg: _OscarCfgT,
     *,
     enabled: bool = False,
+    mode: str | None = None,
     host: str | None = None,
     walltime: str | None = None,
     feature: str | None = None,
@@ -132,15 +163,20 @@ def resolve_oscar_options(
     gpus: int | None = None,
     remote_venv: str | None = None,
     sync: bool | None = None,
+    follow: bool | None = None,
     keep_alive: bool | None = None,
-) -> tuple[bool, _OscarCfgT, bool]:
+) -> tuple[bool, _OscarCfgT, bool, bool]:
     """Merge root callback Oscar flags, subcommand flags, and YAML ``oscar:`` config."""
     root = ctx.obj if isinstance(ctx.obj, OscarCliOverrides) else OscarCliOverrides()
     use_oscar = bool(enabled or root.enabled)
     should_sync = sync if sync is not None else (root.sync if root.sync is not None else True)
+    should_follow = (
+        follow if follow is not None else (root.follow if root.follow is not None else True)
+    )
 
     updates: dict[str, object] = {}
     resolved_pairs = (
+        ("mode", mode if mode is not None else root.mode),
         ("host", host if host is not None else root.host),
         ("walltime", walltime if walltime is not None else root.walltime),
         ("feature", feature if feature is not None else root.feature),
@@ -161,8 +197,8 @@ def resolve_oscar_options(
 
     if updates:
         merged = {**base_cfg.model_dump(mode="python"), **updates}
-        return use_oscar, type(base_cfg).model_validate(merged), should_sync
-    return use_oscar, base_cfg, should_sync
+        return use_oscar, type(base_cfg).model_validate(merged), should_sync, should_follow
+    return use_oscar, base_cfg, should_sync, should_follow
 
 
 def _check_experiment_manifests(experiment: ExperimentConfig, *, base_dir: Path) -> None:
@@ -288,6 +324,7 @@ def run_train(
         help="Optional checkpoint directory to resume training from.",
     ),
     oscar: OscarFlagOpt = False,
+    oscar_mode: OscarModeOpt = None,
     oscar_host: OscarHostOpt = None,
     oscar_time: OscarTimeOpt = None,
     oscar_feature: OscarFeatureOpt = None,
@@ -295,13 +332,15 @@ def run_train(
     oscar_gpus: OscarGpusOpt = None,
     oscar_venv: OscarVenvOpt = None,
     sync: OscarSyncOpt = None,
+    follow: OscarFollowOpt = None,
 ) -> None:
-    """Run LoRA / QLoRA supervised fine-tuning locally or live on Brown Oscar (`--oscar`)."""
+    """Run LoRA / QLoRA supervised fine-tuning locally or on Brown Oscar (`--oscar`)."""
     cfg = load_sft_config(config)
-    use_oscar, oscar_cfg, should_sync = resolve_oscar_options(
+    use_oscar, oscar_cfg, should_sync, should_follow = resolve_oscar_options(
         ctx,
         cfg.oscar,
         enabled=oscar,
+        mode=oscar_mode,
         host=oscar_host,
         walltime=oscar_time,
         feature=oscar_feature,
@@ -309,6 +348,7 @@ def run_train(
         gpus=oscar_gpus,
         remote_venv=oscar_venv,
         sync=sync,
+        follow=follow,
     )
 
     if use_oscar:
@@ -332,6 +372,8 @@ def run_train(
         rc = run_on_oscar(
             oscar_cfg,
             remote_cmd,
+            job_name=cfg.name,
+            follow=should_follow,
             log_path=log_path,
             echo=True,
             sync=should_sync,
@@ -405,7 +447,7 @@ def run_eval(
             update={"suites": type(cfg.suites).model_validate(merged_suites)}
         )
 
-    use_oscar, resolved_oscar, _ = resolve_oscar_options(
+    use_oscar, resolved_oscar, _, _ = resolve_oscar_options(
         ctx,
         cfg.oscar,
         enabled=oscar,
@@ -489,6 +531,77 @@ def eval_oscar_stop() -> None:
         typer.echo("Stopped warm Oscar vLLM session and released GPU allocation.")
     else:
         typer.echo("No active Oscar vLLM session found.")
+
+
+@app.command("oscar-logs")
+def oscar_logs(
+    ctx: typer.Context,
+    job_id: str | None = typer.Argument(
+        None,
+        help="SLURM job ID to follow (defaults to the most recently submitted job).",
+    ),
+    oscar_host: OscarHostOpt = None,
+) -> None:
+    """Re-attach live log tailing to a Brown Oscar `sbatch` job (Ctrl-C detaches safely)."""
+    root = ctx.obj if isinstance(ctx.obj, OscarCliOverrides) else OscarCliOverrides()
+    entry = resolve_oscar_job(job_id)
+    if entry is None and job_id is None:
+        typer.echo(
+            "No cached Oscar sbatch jobs found. Pass a job ID: "
+            "`cyber-steering oscar-logs <job_id>`.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    target_job_id = str(entry["job_id"]) if entry is not None else str(job_id)
+    host = (
+        oscar_host
+        or root.host
+        or (str(entry["host"]) if entry is not None and entry.get("host") else "oscar")
+    )
+    sock_path = start_control_master(host, echo=True)
+    try:
+        log_path = (
+            str(entry["log_path"])
+            if entry is not None and entry.get("log_path")
+            else lookup_remote_log_path(host, target_job_id, sock_path=sock_path)
+        )
+        if not log_path:
+            typer.echo(
+                f"Could not determine log path for job {target_job_id} on {host}.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        rc = follow_oscar_job(host, target_job_id, log_path, sock_path=sock_path, echo=True)
+    finally:
+        close_control_master(host, sock_path)
+    if rc != 0:
+        raise typer.Exit(code=rc)
+
+
+@app.command("oscar-status")
+def oscar_status_cmd(
+    ctx: typer.Context,
+    oscar_host: OscarHostOpt = None,
+) -> None:
+    """Show your active SLURM jobs on Brown Oscar (`squeue --me`)."""
+    root = ctx.obj if isinstance(ctx.obj, OscarCliOverrides) else OscarCliOverrides()
+    host = oscar_host or root.host or "oscar"
+    output = oscar_job_status(host, echo=True)
+    typer.echo(output, nl=False)
+
+
+@app.command("oscar-cancel")
+def oscar_cancel_cmd(
+    ctx: typer.Context,
+    job_id: str = typer.Argument(..., help="SLURM job ID to cancel."),
+    oscar_host: OscarHostOpt = None,
+) -> None:
+    """Cancel a SLURM job on Brown Oscar (`scancel`)."""
+    root = ctx.obj if isinstance(ctx.obj, OscarCliOverrides) else OscarCliOverrides()
+    host = oscar_host or root.host or "oscar"
+    cancel_oscar_job(host, job_id, echo=True)
+    typer.echo(f"Cancelled Oscar job {job_id} on {host}.")
 
 
 if __name__ == "__main__":

@@ -39,7 +39,7 @@ training:
 
 oscar:
   host: oscar
-  mode: interact
+  mode: sbatch
   partition: gpu
   gpus: 1
   cpus: 4

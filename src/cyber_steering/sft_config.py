@@ -122,6 +122,7 @@ class SftConfig(BaseModel):
     training: SftTrainSettings
     oscar: OscarBaseConfig = Field(
         default_factory=lambda: OscarBaseConfig(
+            mode="sbatch",
             memory="48g",
             walltime="04:00:00",
             remote_venv="~/arrow-ai-csci2470/.venv-train",

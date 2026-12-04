@@ -1,17 +1,18 @@
-"""Shared Brown Oscar CCV configuration, SSH ControlMaster, and ``interact`` runner.
+"""Shared Brown Oscar CCV configuration, SSH ControlMaster, ``interact``, and ``sbatch`` runner.
 
 Provides uniform Oscar execution primitives reused across ``cyber-steering eval``,
 ``cyber-steering train``, and any future GPU commands:
-- ``OscarBaseConfig``: validated SLURM ``interact`` + remote path settings.
+- ``OscarBaseConfig``: validated SLURM ``interact`` / ``sbatch`` + remote path settings.
 - ``start_control_master`` / ``close_control_master``: reuses an active user
   ``~/.ssh/config`` ControlMaster (skipping Duo 2FA) or opens a scoped temp socket.
 - ``sync_to_oscar``: scoped ``rsync`` of code and configs over the same SSH socket.
-- ``run_on_oscar``: runs any command on an interactive Oscar GPU node with live
-  terminal streaming and clean GPU release on exit or Ctrl-C.
+- ``run_on_oscar``: dispatches to either live PTY ``interact`` or detached ``sbatch``
+  with optional live log following (safe ``Ctrl-C`` detach without killing the job).
 """
 
 from __future__ import annotations
 
+import json
 import os
 import pty
 import re
@@ -21,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
@@ -29,13 +31,28 @@ from pydantic import BaseModel, ConfigDict, Field
 
 _STRICT_CONFIG = ConfigDict(extra="forbid", frozen=True)
 
+OscarMode = Literal["interact", "sbatch"]
+
 NODE_SENTINEL_PREFIX = "__CYBER_STEERING_NODE__="
 CMD_EXIT_SENTINEL_PREFIX = "__CYBER_STEERING_EXIT__="
+DEFAULT_JOBS_PATH = Path.home() / ".cache" / "cyber-steering" / "oscar_jobs.json"
+TERMINAL_SLURM_STATES = frozenset(
+    {
+        "COMPLETED",
+        "FAILED",
+        "OUT_OF_MEMORY",
+        "TIMEOUT",
+        "CANCELLED",
+        "NODE_FAIL",
+        "BOOT_FAIL",
+        "PREEMPTED",
+    }
+)
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
 class OscarBaseConfig(BaseModel):
-    """Brown Oscar CCV interactive GPU node configuration (shared by --oscar commands)."""
+    """Brown Oscar CCV GPU execution configuration (shared by --oscar commands)."""
 
     model_config = _STRICT_CONFIG
 
@@ -44,7 +61,7 @@ class OscarBaseConfig(BaseModel):
         min_length=1,
         description="SSH host alias or user@ssh.ccv.brown.edu target.",
     )
-    mode: Literal["interact"] = "interact"
+    mode: OscarMode = "interact"
     partition: str = Field(default="gpu", min_length=1)
     gpus: int = Field(default=1, ge=1)
     cpus: int = Field(default=4, ge=1)
@@ -52,7 +69,7 @@ class OscarBaseConfig(BaseModel):
     walltime: str = Field(default="02:00:00", min_length=1)
     feature: str | None = Field(
         default=None,
-        description="Optional Oscar interact -f node feature (e.g. 'a5000|geforce3090').",
+        description="Optional Oscar GPU node feature / constraint (e.g. 'a5000|geforce3090').",
     )
     remote_project_dir: str = Field(default="~/arrow-ai-csci2470", min_length=1)
     remote_data_dir: str = Field(default="~/scratch/arrow-ai-csci2470-data", min_length=1)
@@ -63,6 +80,10 @@ class OscarBaseConfig(BaseModel):
 
 def strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text)
+
+
+def _ssh_ctl(sock_path: Path | None) -> list[str]:
+    return ["ssh", "-S", str(sock_path)] if sock_path is not None else ["ssh"]
 
 
 def build_interact_command(cfg: OscarBaseConfig) -> str:
@@ -109,6 +130,49 @@ def build_remote_command_script(
     """Build the full compute-node script that runs ``remote_cmd`` and reports its exit code."""
     lines = build_compute_node_prelude(cfg)
     lines.append(f'{remote_cmd}; echo "{exit_sentinel}$?"')
+    return "\n".join(lines) + "\n"
+
+
+def build_sbatch_script(
+    remote_cmd: str,
+    cfg: OscarBaseConfig,
+    *,
+    job_name: str,
+) -> str:
+    """Build a SLURM ``sbatch`` script for long-lived GPU execution on Oscar."""
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", job_name).strip("_") or "cyber-steering"
+    hf_cache = f"{cfg.remote_data_dir.rstrip('/')}/hf_cache"
+    lines = [
+        "#!/usr/bin/env bash",
+        f"#SBATCH --job-name={safe_name}",
+        f"#SBATCH --partition={cfg.partition}",
+        "#SBATCH --nodes=1",
+        "#SBATCH --ntasks=1",
+        f"#SBATCH --gres=gpu:{cfg.gpus}",
+        f"#SBATCH --cpus-per-task={cfg.cpus}",
+        f"#SBATCH --mem={cfg.memory}",
+        f"#SBATCH --time={cfg.walltime}",
+    ]
+    if cfg.feature:
+        lines.append(f"#SBATCH --constraint={cfg.feature}")
+    lines.extend(
+        [
+            "",
+            "set -euo pipefail",
+            "export PYTHONUNBUFFERED=1",
+            f"export HF_HOME={hf_cache}",
+            f"export TRANSFORMERS_CACHE={hf_cache}",
+            f"cd {cfg.remote_project_dir}",
+        ]
+    )
+    for mod in cfg.module_loads:
+        lines.append(f"module load {mod}")
+    lines.extend(
+        [
+            f"source {cfg.remote_venv.rstrip('/')}/bin/activate",
+            remote_cmd,
+        ]
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -243,7 +307,7 @@ def sync_to_oscar(
     echo: bool = True,
 ) -> None:
     """Sync local ``src/``, ``pyproject.toml``, and ``configs/`` to Oscar via ``rsync``."""
-    ssh_ctl = ["ssh", "-S", str(sock_path)] if sock_path else ["ssh"]
+    ssh_ctl = _ssh_ctl(sock_path)
     mkdir_res = subprocess.run(
         [*ssh_ctl, cfg.host, f"mkdir -p {cfg.remote_project_dir}"],
         check=False,
@@ -267,17 +331,298 @@ def sync_to_oscar(
         raise RuntimeError(f"rsync to {cfg.host} failed with exit code {res.returncode}.")
 
 
-def run_on_oscar(
+def load_oscar_jobs(jobs_path: Path | None = None) -> list[dict[str, Any]]:
+    target = jobs_path or DEFAULT_JOBS_PATH
+    if not target.exists():
+        return []
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def record_oscar_job(entry: dict[str, Any], *, jobs_path: Path | None = None) -> None:
+    target = jobs_path or DEFAULT_JOBS_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    jobs = load_oscar_jobs(target)
+    jobs.append(entry)
+    jobs = jobs[-50:]
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(json.dumps(jobs, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def resolve_oscar_job(
+    job_id: str | None = None,
+    *,
+    jobs_path: Path | None = None,
+) -> dict[str, Any] | None:
+    jobs = load_oscar_jobs(jobs_path)
+    if not jobs:
+        return None
+    if job_id is None:
+        return jobs[-1]
+    for entry in reversed(jobs):
+        if str(entry.get("job_id")) == str(job_id):
+            return entry
+    return None
+
+
+def lookup_remote_log_path(
+    host: str,
+    job_id: str,
+    *,
+    sock_path: Path | None = None,
+) -> str | None:
+    """Query ``scontrol show job`` for a job's ``StdOut`` log path."""
+    res = subprocess.run(
+        [*_ssh_ctl(sock_path), host, f"scontrol show job {shlex.quote(str(job_id))}"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        return None
+    match = re.search(r"\bStdOut=(\S+)", res.stdout)
+    return match.group(1) if match else None
+
+
+def submit_sbatch_on_oscar(
     cfg: OscarBaseConfig,
     remote_cmd: str,
     *,
+    job_name: str,
+    sync: bool = True,
+    local_root: Path | None = None,
+    echo: bool = True,
+    sock_path: Path | None = None,
+    jobs_path: Path | None = None,
+) -> dict[str, Any]:
+    """Sync code (optional) and submit ``remote_cmd`` via ``sbatch`` on Oscar."""
+    if sync:
+        sync_to_oscar(
+            cfg,
+            local_root=local_root or Path.cwd(),
+            sock_path=sock_path,
+            echo=echo,
+        )
+
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", job_name).strip("_") or "cyber-steering"
+    script = build_sbatch_script(remote_cmd, cfg, job_name=safe_name)
+    log_dir = f"{cfg.remote_data_dir.rstrip('/')}/logs"
+    remote_submit = (
+        f"mkdir -p {log_dir} && "
+        f"sbatch --parsable "
+        f"--output={log_dir}/{safe_name}-%j.log "
+        f"--error={log_dir}/{safe_name}-%j.log"
+    )
+    res = subprocess.run(
+        [*_ssh_ctl(sock_path), cfg.host, remote_submit],
+        input=script,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"sbatch submission on {cfg.host} failed (exit code {res.returncode}): "
+            f"{res.stderr.strip()}"
+        )
+
+    raw_out = res.stdout.strip().splitlines()
+    if not raw_out:
+        raise RuntimeError(f"sbatch returned empty output on {cfg.host}.")
+    job_id = raw_out[-1].split(";", 1)[0].strip()
+    log_path = f"{log_dir}/{safe_name}-{job_id}.log"
+
+    entry = {
+        "job_id": job_id,
+        "job_name": safe_name,
+        "host": cfg.host,
+        "log_path": log_path,
+        "submitted_at": time.time(),
+    }
+    record_oscar_job(entry, jobs_path=jobs_path)
+    if echo:
+        print(f"[oscar] Submitted sbatch job {job_id} ({safe_name})", flush=True)
+        print(f"[oscar] Remote log: {log_path}", flush=True)
+    return entry
+
+
+def get_oscar_job_state(
+    host: str,
+    job_id: str,
+    *,
+    sock_path: Path | None = None,
+) -> tuple[str, str]:
+    """Return ``(STATE, detail)`` for a SLURM job via ``squeue`` with ``sacct`` fallback."""
+    ssh_ctl = _ssh_ctl(sock_path)
+    quoted_id = shlex.quote(str(job_id))
+    sq = subprocess.run(
+        [*ssh_ctl, host, f"squeue -j {quoted_id} -h -o '%T|%R'"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if sq.returncode == 0 and sq.stdout.strip():
+        line = sq.stdout.strip().splitlines()[0]
+        state, _, detail = line.partition("|")
+        return state.strip().split()[0], detail.strip()
+
+    sa = subprocess.run(
+        [
+            *ssh_ctl,
+            host,
+            f"sacct -j {quoted_id} -n -X -o State,ExitCode --parsable2",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if sa.returncode == 0 and sa.stdout.strip():
+        for raw in sa.stdout.strip().splitlines():
+            parts = raw.strip().split("|")
+            if parts and parts[0].strip():
+                state = parts[0].strip().split()[0]
+                detail = parts[1].strip() if len(parts) > 1 else ""
+                return state, detail
+    return "UNKNOWN", ""
+
+
+def follow_oscar_job(
+    host: str,
+    job_id: str,
+    log_path: str,
+    *,
+    sock_path: Path | None = None,
+    poll_interval_s: float = 3.0,
+    echo: bool = True,
+) -> int:
+    """Wait for an ``sbatch`` job to start and stream its log live.
+
+    Pressing ``Ctrl-C`` detaches locally without stopping or cancelling the Oscar job.
+    """
+    ssh_ctl = _ssh_ctl(sock_path)
+    if echo:
+        print(
+            f"[oscar] Following job {job_id} "
+            "(Ctrl-C detaches safely; job keeps running on Oscar).",
+            flush=True,
+        )
+        print(
+            f"[oscar] Re-attach anytime: uv run cyber-steering oscar-logs {job_id}",
+            flush=True,
+        )
+
+    tail_proc: subprocess.Popen[bytes] | None = None
+    last_status: tuple[str, str] | None = None
+    try:
+        while True:
+            state, detail = get_oscar_job_state(host, job_id, sock_path=sock_path)
+            if (state, detail) != last_status:
+                last_status = (state, detail)
+                if echo:
+                    suffix = f" ({detail})" if detail else ""
+                    print(f"[oscar] Job {job_id}: {state}{suffix}", flush=True)
+            if state in TERMINAL_SLURM_STATES:
+                if echo:
+                    subprocess.run(
+                        [*ssh_ctl, host, f"cat {log_path} 2>/dev/null || true"],
+                        check=False,
+                    )
+                return 0 if state == "COMPLETED" else 1
+            if state == "RUNNING":
+                break
+            time.sleep(poll_interval_s)
+
+        tail_proc = subprocess.Popen(
+            [*ssh_ctl, host, f"tail -n +1 -F {log_path}"],
+        )
+        while True:
+            if tail_proc.poll() is not None:
+                state, _ = get_oscar_job_state(host, job_id, sock_path=sock_path)
+                return 0 if state == "COMPLETED" else 1
+            state, detail = get_oscar_job_state(host, job_id, sock_path=sock_path)
+            if state in TERMINAL_SLURM_STATES:
+                time.sleep(min(0.5, poll_interval_s))
+                tail_proc.terminate()
+                try:
+                    tail_proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    tail_proc.kill()
+                if echo:
+                    suffix = f" ({detail})" if detail else ""
+                    print(
+                        f"\n[oscar] Job {job_id} finished: {state}{suffix}",
+                        flush=True,
+                    )
+                return 0 if state == "COMPLETED" else 1
+            time.sleep(poll_interval_s)
+    except KeyboardInterrupt:
+        if tail_proc is not None and tail_proc.poll() is None:
+            tail_proc.terminate()
+            try:
+                tail_proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                tail_proc.kill()
+        if echo:
+            print(
+                f"\n[oscar] Detached from job {job_id} (still running on Oscar).\n"
+                f"  Re-attach: uv run cyber-steering oscar-logs {job_id}\n"
+                f"  Cancel:    uv run cyber-steering oscar-cancel {job_id}",
+                flush=True,
+            )
+        return 0
+
+
+def oscar_job_status(host: str = "oscar", *, echo: bool = True) -> str:
+    """Return active SLURM jobs for the current user on Oscar."""
+    sock_path = start_control_master(host, echo=echo)
+    try:
+        res = subprocess.run(
+            [
+                *_ssh_ctl(sock_path),
+                host,
+                "squeue --me -o '%.12i %.24j %.10T %.10M %.10l %.20R'",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"squeue failed on {host}: {res.stderr.strip()}")
+        return res.stdout
+    finally:
+        close_control_master(host, sock_path)
+
+
+def cancel_oscar_job(host: str, job_id: str, *, echo: bool = True) -> None:
+    """Cancel a SLURM job on Oscar via ``scancel``."""
+    sock_path = start_control_master(host, echo=echo)
+    try:
+        res = subprocess.run(
+            [*_ssh_ctl(sock_path), host, f"scancel {shlex.quote(str(job_id))}"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"scancel {job_id} failed on {host}: {res.stderr.strip()}")
+    finally:
+        close_control_master(host, sock_path)
+
+
+def _run_interact_on_oscar(
+    cfg: OscarBaseConfig,
+    remote_cmd: str,
+    *,
+    sock_path: Path | None,
     log_path: Path | None = None,
     echo: bool = True,
     sync: bool = True,
     local_root: Path | None = None,
 ) -> int:
-    """Run ``remote_cmd`` on an Oscar interactive GPU node and stream progress live."""
-    sock_path = start_control_master(cfg.host, echo=echo)
     master_fd: int | None = None
     proc: subprocess.Popen[bytes] | None = None
     log_fh = None
@@ -299,7 +644,7 @@ def run_on_oscar(
             log_path.parent.mkdir(parents=True, exist_ok=True)
             log_fh = log_path.open("w", encoding="utf-8")
 
-        ssh_ctl = ["ssh", "-S", str(sock_path)] if sock_path else ["ssh"]
+        ssh_ctl = _ssh_ctl(sock_path)
         master_fd, slave_fd = pty.openpty()
         try:
             proc = subprocess.Popen(
@@ -395,4 +740,57 @@ def run_on_oscar(
                 pass
         if log_fh is not None:
             log_fh.close()
+
+
+def run_on_oscar(
+    cfg: OscarBaseConfig,
+    remote_cmd: str,
+    *,
+    job_name: str = "cyber-steering",
+    follow: bool = True,
+    log_path: Path | None = None,
+    echo: bool = True,
+    sync: bool = True,
+    local_root: Path | None = None,
+) -> int:
+    """Run ``remote_cmd`` on Oscar via ``sbatch`` (submit-and-follow) or live ``interact``."""
+    sock_path = start_control_master(cfg.host, echo=echo)
+    try:
+        if cfg.mode == "sbatch":
+            entry = submit_sbatch_on_oscar(
+                cfg,
+                remote_cmd,
+                job_name=job_name,
+                sync=sync,
+                local_root=local_root,
+                echo=echo,
+                sock_path=sock_path,
+            )
+            if not follow:
+                if echo:
+                    job_id = entry["job_id"]
+                    print(
+                        f"  Follow logs: uv run cyber-steering oscar-logs {job_id}\n"
+                        f"  Cancel job:  uv run cyber-steering oscar-cancel {job_id}",
+                        flush=True,
+                    )
+                return 0
+            return follow_oscar_job(
+                cfg.host,
+                str(entry["job_id"]),
+                str(entry["log_path"]),
+                sock_path=sock_path,
+                echo=echo,
+            )
+
+        return _run_interact_on_oscar(
+            cfg,
+            remote_cmd,
+            sock_path=sock_path,
+            log_path=log_path,
+            echo=echo,
+            sync=sync,
+            local_root=local_root,
+        )
+    finally:
         close_control_master(cfg.host, sock_path)
