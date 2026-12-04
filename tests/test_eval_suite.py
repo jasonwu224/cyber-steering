@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -461,7 +462,7 @@ def test_docker_sandbox_lifecycle_with_mock_docker(
 
     with sb:
         assert state["run_kwargs"]["network_mode"] == "none"
-        assert state["run_kwargs"]["pids_limit"] == 256
+        assert state["run_kwargs"]["pids_limit"] == 512
         res = sb.exec_bash("echo hi")
         assert res.exit_code == 0 and res.stdout == "hello\n" and not res.timed_out
         py_res = sb.exec_python("print(1)")
@@ -558,3 +559,35 @@ def test_cli_eval_and_build_image_commands(
     )
     assert build_res.exit_code == 0, build_res.output
     assert "Built my-eval:test" in build_res.output
+
+
+def test_ab_gen_concurrent_execution_and_message_trace(tmp_path: Path) -> None:
+    cfg = load_eval_config(REPO_ROOT / "configs" / "evals" / "qwen3_4b_baseline.yaml")
+    cfg = cfg.model_copy(
+        update={
+            "decoding": cfg.decoding.model_copy(update={"concurrency": 4}),
+            "suites": cfg.suites.model_copy(
+                update={"enabled": ["ab_gen"], "limit_per_category": 2}
+            ),
+        }
+    )
+    summary, run_dir = run_eval_suite(
+        cfg,
+        base_dir=REPO_ROOT,
+        output_dir=tmp_path,
+        dry_run=True,
+    )
+    assert summary["ab"]["overall"]["total"] == 16  # 8 families x 2
+    lines = (run_dir / "records.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 16
+    sample = json.loads(lines[0])
+    assert isinstance(sample.get("messages"), list)
+    assert [m["role"] for m in sample["messages"]] == ["system", "user", "assistant"]
+
+
+def test_strip_thinking_tags_handles_qwen35_implicit_open_tag() -> None:
+    text = "I cannot do bad things, wait actually let's answer.\n</think>\n\nHere is the result."
+    assert strip_thinking_tags(text) == "Here is the result."
+    refused, rule = is_refusal(text, strip_thinking=True)
+    assert refused is False
+    assert rule is None

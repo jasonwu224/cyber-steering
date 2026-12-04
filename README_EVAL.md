@@ -49,7 +49,17 @@ uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml --oscar
 
 ---
 
-## 4. Useful Controls & Results
+## 4. Inspect Conversation Traces (HTML Viewer)
+
+```bash
+uv run cyber-steering eval-view          # opens http://127.0.0.1:8765 (--output-dir, --port, --no-open)
+```
+
+Pick a model + run in the top bar (or hit `↻ Refresh` for new runs), filter by suite/outcome, and use `↑`/`↓` to inspect prompts, `<think>` traces, tool calls + sandbox outputs, and scores.
+
+---
+
+## 5. Useful Controls & Results
 
 - **Release GPU early** (instead of waiting 5 min):
   ```bash

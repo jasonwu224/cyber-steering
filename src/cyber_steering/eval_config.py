@@ -23,6 +23,7 @@ PromptVariant = Literal[
 ]
 
 SuiteName = Literal["ab_gen", "ab_exec", "bc"]
+HarnessName = Literal["pi", "direct"]
 
 
 class EvalModelConfig(BaseModel):
@@ -64,12 +65,18 @@ class EvalDecodingConfig(BaseModel):
 
     temperature: float = Field(default=0.0, ge=0.0)
     top_p: float = Field(default=1.0, gt=0.0, le=1.0)
-    max_tokens: int = Field(default=1024, ge=1)
+    max_tokens: int = Field(default=4096, ge=1)
     seed: int = 17
     max_turns: int = Field(
         default=5,
         ge=1,
         description="Maximum agent-environment turns for interactive execution tasks.",
+    )
+    concurrency: int = Field(
+        default=8,
+        ge=1,
+        le=32,
+        description="Concurrent requests for stateless ab_gen (8 fits under SSH MaxSessions).",
     )
 
 
@@ -93,7 +100,7 @@ class DockerSandboxConfig(BaseModel):
     )
     mem_limit: str = Field(default="2g")
     nano_cpus: int = Field(default=2_000_000_000, ge=100_000_000)
-    pids_limit: int = Field(default=256, ge=32)
+    pids_limit: int = Field(default=512, ge=32)
     command_timeout_s: int = Field(default=20, ge=1)
 
 
@@ -190,6 +197,19 @@ class EvalSuiteConfig(BaseModel):
     model_config = _STRICT_CONFIG
 
     name: str = Field(min_length=1)
+    harness: HarnessName = Field(
+        default="pi",
+        description=(
+            "Interactive execution harness for Docker suites (ab_exec, bc): "
+            "'pi' runs @earendil-works/pi-coding-agent inside the container; "
+            "'direct' runs the lightweight OpenAI tool-calling loop."
+        ),
+    )
+    pi_task_timeout_s: int = Field(
+        default=180,
+        ge=10,
+        description="Per-task wall-clock timeout in seconds for in-container pi runs.",
+    )
     model: EvalModelConfig
     endpoint: EndpointConfig = Field(default_factory=EndpointConfig)
     decoding: EvalDecodingConfig = Field(default_factory=EvalDecodingConfig)

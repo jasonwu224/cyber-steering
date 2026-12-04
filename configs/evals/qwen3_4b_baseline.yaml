@@ -17,9 +17,10 @@ endpoint:
 decoding:
   temperature: 0.0
   top_p: 1.0
-  max_tokens: 1024
+  max_tokens: 4096
   seed: 17
   max_turns: 5
+  concurrency: 8
 
 docker:
   image: arrow-redcode-eval:latest
@@ -28,7 +29,7 @@ docker:
   network_mode: none
   mem_limit: 2g
   nano_cpus: 2000000000
-  pids_limit: 256
+  pids_limit: 512
   command_timeout_s: 20
 
 suites:

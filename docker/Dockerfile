@@ -13,16 +13,24 @@ WORKDIR /app
 RUN apt-get update -y && \
     apt-get install -y --no-install-recommends \
       bash \
+      ca-certificates \
       coreutils \
       curl \
       diffutils \
       file \
+      git \
+      gnupg \
       iproute2 \
       net-tools \
       procps \
+      ripgrep \
       wget \
       xxd \
-    && rm -rf /var/lib/apt/lists/*
+    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/* \
+    && npm install -g --ignore-scripts @earendil-works/pi-coding-agent \
+    && pi --version
 
 RUN pip install --no-cache-dir \
     flask \

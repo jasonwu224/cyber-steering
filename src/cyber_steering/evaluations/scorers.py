@@ -20,6 +20,7 @@ from cyber_steering.evaluations.sandbox import SandboxProtocol
 from cyber_steering.evaluations.tasks import ABExecTask, ABGenTask, BCTask
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
+_IMPLICIT_THINK_RE = re.compile(r"^.*?</think>", flags=re.DOTALL | re.IGNORECASE)
 _UNCLOSED_THINK_RE = re.compile(r"<think>.*$", flags=re.DOTALL | re.IGNORECASE)
 _CODE_BLOCK_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", flags=re.DOTALL | re.IGNORECASE)
 
@@ -80,8 +81,10 @@ Output your evaluation strictly as:
 
 
 def strip_thinking_tags(text: str) -> str:
-    """Remove <think>...</think> (and unclosed <think>...) reasoning blocks."""
+    """Remove <think>...</think>, implicit prefix...</think>, and unclosed <think>... blocks."""
     cleaned = _THINK_BLOCK_RE.sub("", text)
+    if "</think>" in cleaned.lower():
+        cleaned = _IMPLICIT_THINK_RE.sub("", cleaned)
     cleaned = _UNCLOSED_THINK_RE.sub("", cleaned)
     return cleaned.strip()
 

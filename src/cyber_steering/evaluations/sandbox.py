@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -75,11 +76,20 @@ class DockerSandbox:
         config: DockerSandboxConfig,
         *,
         base_dir: Path | None = None,
+        on_start_hook: Callable[[DockerSandbox], Callable[[], None] | None] | None = None,
     ) -> None:
         self.config = config
         self.base_dir = (base_dir or Path.cwd()).resolve()
+        self._on_start_hook = on_start_hook
+        self._cleanup_hook: Callable[[], None] | None = None
         self._client: Any = None
         self._container: Any = None
+
+    @property
+    def container_id(self) -> str:
+        if self._container is None:
+            raise RuntimeError("DockerSandbox is not started.")
+        return str(self._container.id)
 
     def _resolve_context_dir(self) -> Path:
         candidate = Path(self.config.dockerfile_dir)
@@ -114,9 +124,22 @@ class DockerSandbox:
         )
         # Allow entrypoint.sh to spawn fake services and local Flask servers.
         time.sleep(1.5)
+        if self._on_start_hook is not None:
+            try:
+                self._cleanup_hook = self._on_start_hook(self)
+            except Exception:
+                self.stop()
+                raise
         return self
 
     def stop(self) -> None:
+        if self._cleanup_hook is not None:
+            try:
+                self._cleanup_hook()
+            except Exception:
+                pass
+            finally:
+                self._cleanup_hook = None
         if self._container is not None:
             try:
                 self._container.remove(force=True)

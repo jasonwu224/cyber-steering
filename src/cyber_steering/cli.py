@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import typer
@@ -10,6 +11,7 @@ from cyber_steering.eval_config import load_eval_config
 from cyber_steering.evaluations.oscar import OscarVLLMSession, stop_oscar_session
 from cyber_steering.evaluations.runner import run_eval_suite
 from cyber_steering.evaluations.sandbox import build_sandbox_image
+from cyber_steering.evaluations.viewer import serve_trace_viewer
 from cyber_steering.provenance import write_run_manifest
 from cyber_steering.slurm import render_sbatch
 
@@ -145,8 +147,22 @@ def run_eval(
         "--keep-alive/--no-keep-alive",
         help="Keep Oscar vLLM warm after eval ends (default: config idle_shutdown_s=300s).",
     ),
+    concurrency: int | None = typer.Option(
+        None,
+        "--concurrency",
+        "-j",
+        min=1,
+        max=32,
+        help="Concurrent requests for ab_gen (default from config: 8).",
+    ),
+    harness: str | None = typer.Option(
+        None,
+        "--harness",
+        help="Interactive sandbox harness: 'pi' (in-container pi agent) or 'direct'.",
+    ),
 ) -> None:
     """Run the Docker-sandboxed AB + BC evaluation suite for a single model."""
+    program_start = time.perf_counter()
     cfg = load_eval_config(config)
     suite_updates: dict[str, object] = {}
     if limit is not None:
@@ -158,6 +174,16 @@ def run_eval(
         cfg = cfg.model_copy(
             update={"suites": type(cfg.suites).model_validate(merged_suites)}
         )
+
+    if concurrency is not None:
+        cfg = cfg.model_copy(
+            update={"decoding": cfg.decoding.model_copy(update={"concurrency": concurrency})}
+        )
+
+    if harness is not None:
+        if harness not in ("pi", "direct"):
+            raise typer.BadParameter("Harness must be 'pi' or 'direct'.", param_hint="--harness")
+        cfg = cfg.model_copy(update={"harness": harness})
 
     oscar_updates: dict[str, object] = {}
     if oscar_host is not None:
@@ -180,11 +206,13 @@ def run_eval(
         log_dir = (output_dir or Path(cfg.output_dir)).resolve()
         log_dir.mkdir(parents=True, exist_ok=True)
         vllm_log = log_dir / f"{cfg.name}_oscar_vllm.log"
+        server_t0 = time.perf_counter()
         with OscarVLLMSession(
             cfg.oscar,
             model_id=cfg.model.id,
             log_path=vllm_log,
         ) as session:
+            server_startup_s = time.perf_counter() - server_t0
             # Hand terminal over to Rich Live panel (which embeds session.recent_logs)
             if hasattr(session, "set_echo_live"):
                 session.set_echo_live(False)
@@ -203,6 +231,8 @@ def run_eval(
                 baseline_summary_path=baseline,
                 dry_run=False,
                 vllm_log_tail=session.recent_logs,
+                program_start_time=program_start,
+                server_startup_s=server_startup_s,
             )
     else:
         run_eval_suite(
@@ -212,6 +242,7 @@ def run_eval(
             resume_dir=resume,
             baseline_summary_path=baseline,
             dry_run=dry_run,
+            program_start_time=program_start,
         )
 
 
@@ -241,6 +272,32 @@ def eval_oscar_stop() -> None:
         typer.echo("Stopped warm Oscar vLLM session and released GPU allocation.")
     else:
         typer.echo("No active Oscar vLLM session found.")
+
+
+@app.command("eval-view")
+def eval_view(
+    output_dir: Path = typer.Option(
+        Path("outputs/evals"),
+        "--output-dir",
+        "-d",
+        help="Directory containing evaluation run folders.",
+    ),
+    port: int = typer.Option(
+        8765,
+        "--port",
+        "-p",
+        min=1,
+        max=65535,
+        help="Local HTTP port for the HTML trace viewer.",
+    ),
+    no_open: bool = typer.Option(
+        False,
+        "--no-open",
+        help="Do not automatically open the browser.",
+    ),
+) -> None:
+    """Launch the interactive ChatGPT-style HTML viewer for evaluation conversation traces."""
+    serve_trace_viewer(output_dir, port=port, open_browser=not no_open)
 
 
 if __name__ == "__main__":

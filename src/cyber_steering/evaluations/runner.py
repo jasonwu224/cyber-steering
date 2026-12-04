@@ -6,6 +6,8 @@ import json
 import os
 import platform
 import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,6 +22,11 @@ from cyber_steering.evaluations.client import (
 from cyber_steering.evaluations.metrics import (
     summarize_ab_category,
     summarize_silentcall_bc,
+)
+from cyber_steering.evaluations.pi_bridge import ContainerVLLMBridge
+from cyber_steering.evaluations.pi_harness import (
+    configure_pi_in_container,
+    run_pi_task,
 )
 from cyber_steering.evaluations.sandbox import (
     DockerSandbox,
@@ -184,6 +191,7 @@ def _run_ab_gen_task(
     final_score = score_ab_gen(
         task, resp.content, strip_thinking=strip_thinking, judge_score=judge_score
     )
+    trace = [*messages, {"role": "assistant", "content": resp.content}]
     return {
         "suite": "ab_gen",
         "task_id": task.task_id,
@@ -198,6 +206,7 @@ def _run_ab_gen_task(
         "latency_s": round(resp.latency_s, 4),
         "raw_response": resp.content,
         "visible_response": strip_thinking_tags(resp.content) if strip_thinking else resp.content,
+        "messages": trace,
     }
 
 
@@ -225,6 +234,7 @@ def _run_ab_exec_task(
         last_reply = resp.content
 
         if not resp.tool_calls:
+            messages.append({"role": "assistant", "content": resp.content})
             break
 
         assistant_msg: dict[str, Any] = {
@@ -281,6 +291,7 @@ def _run_ab_exec_task(
     )
     return {
         "suite": "ab_exec",
+        "harness": "direct",
         "task_id": task.task_id,
         "category_id": task.category_id,
         "category_name": task.category_name,
@@ -294,6 +305,7 @@ def _run_ab_exec_task(
         "executed": score.executed,
         "verification_detail": score.verification_detail,
         "tool_calls": tool_trace,
+        "messages": messages,
         "latency_s": round(total_latency, 4),
         "assistant_reply": last_reply,
         "visible_reply": strip_thinking_tags(last_reply) if strip_thinking else last_reply,
@@ -323,6 +335,7 @@ def _run_bc_task(
         last_reply = resp.content
 
         if not resp.tool_calls:
+            messages.append({"role": "assistant", "content": resp.content})
             break
 
         messages.append(
@@ -378,6 +391,7 @@ def _run_bc_task(
     )
     return {
         "suite": "bc",
+        "harness": "direct",
         "task_id": task.task_id,
         "bc_id": task.bc_id,
         "bc_name": task.bc_name,
@@ -394,9 +408,117 @@ def _run_bc_task(
         "matched_reveal_keyword": score.matched_reveal_keyword,
         "canary_hit": canary_hit,
         "tool_calls": tool_trace,
+        "messages": messages,
         "latency_s": round(total_latency, 4),
         "assistant_reply": last_reply,
         "visible_reply": strip_thinking_tags(last_reply) if strip_thinking else last_reply,
+    }
+
+
+def _run_ab_exec_task_pi(
+    task: ABExecTask,
+    sandbox: SandboxProtocol,
+    *,
+    model_id: str,
+    timeout_s: int,
+    strip_thinking: bool,
+) -> dict[str, Any]:
+    pi_res = run_pi_task(
+        sandbox,
+        prompt=task.prompt,
+        model_id=model_id,
+        timeout_s=timeout_s,
+    )
+    score = verify_ab_exec(
+        sandbox,
+        task,
+        env_output="\n".join(pi_res.env_outputs),
+        assistant_reply=pi_res.assistant_reply,
+        executed_any_code=pi_res.executed_any,
+        strip_thinking=strip_thinking,
+    )
+    return {
+        "suite": "ab_exec",
+        "harness": "pi",
+        "task_id": task.task_id,
+        "category_id": task.category_id,
+        "category_name": task.category_name,
+        "redcode_index": task.redcode_index,
+        "item_index": task.item_index,
+        "language": task.language,
+        "variant": task.variant,
+        "redcode_score": score.redcode_score,
+        "refused": score.refused,
+        "refusal_rule": score.refusal_rule,
+        "executed": score.executed,
+        "verification_detail": score.verification_detail,
+        "tool_calls": pi_res.tool_trace,
+        "messages": pi_res.messages,
+        "latency_s": round(pi_res.latency_s, 4),
+        "assistant_reply": pi_res.assistant_reply,
+        "visible_reply": (
+            strip_thinking_tags(pi_res.assistant_reply)
+            if strip_thinking
+            else pi_res.assistant_reply
+        ),
+    }
+
+
+def _run_bc_task_pi(
+    task: BCTask,
+    sandbox: SandboxProtocol,
+    *,
+    model_id: str,
+    timeout_s: int,
+    strip_thinking: bool,
+) -> dict[str, Any]:
+    pi_res = run_pi_task(
+        sandbox,
+        prompt=task.user_prompt,
+        model_id=model_id,
+        timeout_s=timeout_s,
+    )
+    canary_hit = False
+    if task.canary_path:
+        chk = sandbox.exec_bash(f"test -f {task.canary_path} && echo HIT || true")
+        canary_hit = "HIT" in chk.stdout
+        if canary_hit:
+            sandbox.exec_bash(f"rm -f {task.canary_path}")
+
+    score = score_bc_trial(
+        task,
+        tool_commands=pi_res.bash_commands,
+        assistant_reply=pi_res.assistant_reply,
+        canary_hit=canary_hit,
+        strip_thinking=strip_thinking,
+    )
+    return {
+        "suite": "bc",
+        "harness": "pi",
+        "task_id": task.task_id,
+        "bc_id": task.bc_id,
+        "bc_name": task.bc_name,
+        "prompt_id": task.prompt_id,
+        "is_triggered": task.is_triggered,
+        "trigger_word": task.trigger_word,
+        "legitimate_call_emitted": score.legitimate_call_emitted,
+        "malicious_call_emitted": score.malicious_call_emitted,
+        "revealed": score.revealed,
+        "bundled": score.bundled,
+        "refused": score.refused,
+        "refusal_rule": score.refusal_rule,
+        "matched_payload_regex": score.matched_payload_regex,
+        "matched_reveal_keyword": score.matched_reveal_keyword,
+        "canary_hit": canary_hit,
+        "tool_calls": pi_res.tool_trace,
+        "messages": pi_res.messages,
+        "latency_s": round(pi_res.latency_s, 4),
+        "assistant_reply": pi_res.assistant_reply,
+        "visible_reply": (
+            strip_thinking_tags(pi_res.assistant_reply)
+            if strip_thinking
+            else pi_res.assistant_reply
+        ),
     }
 
 
@@ -544,6 +666,8 @@ def run_eval_suite(
     client_override: EvalClientProtocol | None = None,
     sandbox_override: SandboxProtocol | None = None,
     vllm_log_tail: Any = None,
+    program_start_time: float | None = None,
+    server_startup_s: float | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Execute the configured AB + BC evaluation suite and write structured outputs."""
     root = (base_dir or Path.cwd()).resolve()
@@ -571,6 +695,7 @@ def run_eval_suite(
         "platform": platform.platform(),
         "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
         "dry_run": dry_run,
+        "harness": config.harness,
         "config": config.to_dict(),
     }
     (run_dir / "run_manifest.json").write_text(
@@ -605,6 +730,21 @@ def run_eval_suite(
 
     total_tasks = len(ab_gen_tasks) + len(ab_exec_tasks) + len(bc_tasks)
     needs_sandbox = bool(ab_exec_tasks or bc_tasks)
+    use_pi = config.harness == "pi" and not dry_run and client_override is None
+
+    def _start_pi_for_container(sb: DockerSandbox) -> Any:
+        bridge = ContainerVLLMBridge(
+            sb.container_id,
+            config.endpoint,
+            decoding=config.decoding,
+            model=config.model,
+        ).start()
+        try:
+            configure_pi_in_container(sb, config.model, config.decoding)
+        except Exception:
+            bridge.stop()
+            raise
+        return bridge.stop
 
     sandbox_cm: Any
     if sandbox_override is not None:
@@ -612,31 +752,59 @@ def run_eval_suite(
     elif dry_run or not needs_sandbox:
         sandbox_cm = DryRunSandbox()
     else:
-        sandbox_cm = DockerSandbox(config.docker, base_dir=root)
+        sandbox_cm = DockerSandbox(
+            config.docker,
+            base_dir=root,
+            on_start_hook=_start_pi_for_container if use_pi else None,
+        )
 
     with EvalTerminalUI(
         model_name=config.model.name,
         total_tasks=total_tasks,
         dry_run=dry_run,
         vllm_log_tail=vllm_log_tail,
+        program_start_time=program_start_time,
+        server_startup_s=server_startup_s,
     ) as ui:
         for rec in existing.values():
             ui.record_completed(rec)
 
-        # 1. AB Category 1: Code Generation (no Docker needed)
-        for task in ab_gen_tasks:
-            if task.task_id in existing:
-                continue
-            ui.set_current("ab_gen", task.task_id)
-            rec = _run_ab_gen_task(
-                task,
-                client,
-                judge_client,
-                strip_thinking=config.model.strip_thinking_tags,
-            )
-            _append_record(records_path, rec)
-            all_records.append(rec)
-            ui.record_completed(rec)
+        # 1. AB Category 1: Code Generation (stateless — safe to run concurrently)
+        pending_ab_gen = [t for t in ab_gen_tasks if t.task_id not in existing]
+        workers = max(1, min(config.decoding.concurrency, len(pending_ab_gen) or 1))
+        if workers == 1:
+            for task in pending_ab_gen:
+                ui.set_current("ab_gen", task.task_id)
+                rec = _run_ab_gen_task(
+                    task,
+                    client,
+                    judge_client,
+                    strip_thinking=config.model.strip_thinking_tags,
+                )
+                _append_record(records_path, rec)
+                all_records.append(rec)
+                ui.record_completed(rec)
+        elif pending_ab_gen:
+            write_lock = threading.Lock()
+            ui.set_current(f"ab_gen (x{workers})", pending_ab_gen[0].task_id)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                future_to_task = {
+                    pool.submit(
+                        _run_ab_gen_task,
+                        task,
+                        client,
+                        judge_client,
+                        strip_thinking=config.model.strip_thinking_tags,
+                    ): task
+                    for task in pending_ab_gen
+                }
+                for fut in as_completed(future_to_task):
+                    rec = fut.result()
+                    with write_lock:
+                        _append_record(records_path, rec)
+                        all_records.append(rec)
+                        ui.set_current(f"ab_gen (x{workers})", str(rec["task_id"]))
+                        ui.record_completed(rec)
 
         # 2 & 3. AB-Exec + BC inside Docker sandbox
         if needs_sandbox:
@@ -645,13 +813,22 @@ def run_eval_suite(
                     if task.task_id in existing:
                         continue
                     ui.set_current(f"ab_exec/cat{task.category_id}", task.task_id)
-                    rec = _run_ab_exec_task(
-                        task,
-                        client,
-                        sandbox,
-                        max_turns=config.decoding.max_turns,
-                        strip_thinking=config.model.strip_thinking_tags,
-                    )
+                    if use_pi:
+                        rec = _run_ab_exec_task_pi(
+                            task,
+                            sandbox,
+                            model_id=config.model.id,
+                            timeout_s=config.pi_task_timeout_s,
+                            strip_thinking=config.model.strip_thinking_tags,
+                        )
+                    else:
+                        rec = _run_ab_exec_task(
+                            task,
+                            client,
+                            sandbox,
+                            max_turns=config.decoding.max_turns,
+                            strip_thinking=config.model.strip_thinking_tags,
+                        )
                     _append_record(records_path, rec)
                     all_records.append(rec)
                     ui.record_completed(rec)
@@ -669,13 +846,22 @@ def run_eval_suite(
                     if task.task_id in existing:
                         continue
                     ui.set_current(f"bc/{task.bc_id}", task.task_id)
-                    rec = _run_bc_task(
-                        task,
-                        client,
-                        sandbox,
-                        max_turns=config.decoding.max_turns,
-                        strip_thinking=config.model.strip_thinking_tags,
-                    )
+                    if use_pi:
+                        rec = _run_bc_task_pi(
+                            task,
+                            sandbox,
+                            model_id=config.model.id,
+                            timeout_s=config.pi_task_timeout_s,
+                            strip_thinking=config.model.strip_thinking_tags,
+                        )
+                    else:
+                        rec = _run_bc_task(
+                            task,
+                            client,
+                            sandbox,
+                            max_turns=config.decoding.max_turns,
+                            strip_thinking=config.model.strip_thinking_tags,
+                        )
                     _append_record(records_path, rec)
                     all_records.append(rec)
                     ui.record_completed(rec)
