@@ -63,7 +63,7 @@ def print_eval_banner(
     dry_run: bool = False,
 ) -> None:
     """Print the resolved eval flags as a panel before the live progress display."""
-    run = "oscar" if use_oscar else "local"
+    run = f"oscar ({cfg.oscar.mode})" if use_oscar else "local"
     if dry_run:
         run = f"{run} dry-run"
     limit_text = "none" if limit is None else str(limit)

@@ -43,9 +43,12 @@ uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml \
 
 # Within 5 min, run the full baseline (reuses the warm GPU — no 2nd Duo/queue wait):
 uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml --oscar
+
+# Uses sbatch instead of interact (tails live logs):
+uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml --oscar --oscar-mode sbatch
 ```
 
-*(Dry-run without GPU or Docker: `uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml --dry-run --limit 2`.)*
+*(Hybrid `sbatch` mode submits vLLM as a SLURM batch job on Oscar while keeping Docker/Pi local, doesn't time out during `PENDING` queue waits, and works with `oscar-status`, `oscar-logs`, `oscar-cancel`, and `eval-oscar-stop`. Dry-run without GPU or Docker: `uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml --dry-run --limit 2`.)*
 
 ---
 

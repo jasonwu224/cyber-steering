@@ -13,7 +13,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
-from cyber_steering.oscar import OscarBaseConfig
+from cyber_steering.oscar import OscarBaseConfig, OscarMode
 
 _STRICT_CONFIG = ConfigDict(extra="forbid", frozen=True)
 
@@ -161,11 +161,11 @@ class SuitesConfig(BaseModel):
 
 
 class OscarConfig(OscarBaseConfig):
-    """Brown Oscar CCV interactive GPU serving configuration (used with eval --oscar)."""
+    """Brown Oscar CCV GPU serving configuration (used with eval --oscar)."""
 
     model_config = _STRICT_CONFIG
 
-    mode: Literal["interact"] = "interact"
+    mode: OscarMode = "interact"
     walltime: str = Field(default="04:00:00", min_length=1)
     remote_port: int = Field(default=8000, ge=1024, le=65535)
     local_port: int = Field(default=8000, ge=1024, le=65535)

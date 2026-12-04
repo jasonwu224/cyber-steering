@@ -445,3 +445,247 @@ def test_cli_eval_oscar_flags_and_stop_command(
     stop_res = runner.invoke(app, ["eval-oscar-stop"])
     assert stop_res.exit_code == 0, stop_res.output
     assert "Stopped" in stop_res.output
+
+
+def test_eval_oscar_sbatch_config_and_cli_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg = OscarConfig(mode="sbatch")
+    assert cfg.mode == "sbatch"
+
+    captured: dict[str, Any] = {}
+
+    class FakeOscarSession:
+        def __init__(self, oscar_cfg: OscarConfig, *, model_id: str, **_kwargs: Any) -> None:
+            captured["mode"] = oscar_cfg.mode
+            captured["model_id"] = model_id
+            self.base_url = "http://127.0.0.1:8000/v1"
+
+        def __enter__(self) -> FakeOscarSession:
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+        def recent_logs(self, n: int = 6) -> list[str]:
+            return []
+
+    monkeypatch.chdir(REPO_ROOT)
+    monkeypatch.setattr("cyber_steering.cli.OscarVLLMSession", FakeOscarSession)
+    monkeypatch.setattr("cyber_steering.cli.run_eval_suite", lambda *_a, **_kw: ({}, tmp_path))
+
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        [
+            "eval",
+            "configs/evals/qwen3_4b_baseline.yaml",
+            "--oscar",
+            "--oscar-mode",
+            "sbatch",
+            "--limit",
+            "1",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert captured["mode"] == "sbatch"
+    assert "oscar (sbatch)" in res.output
+
+
+def test_build_sbatch_vllm_command_emits_node_and_exit_sentinels() -> None:
+    from cyber_steering.evaluations.oscar import (
+        NODE_SENTINEL_PREFIX,
+        VLLM_EXIT_SENTINEL_PREFIX,
+        build_sbatch_vllm_command,
+    )
+
+    cmd = build_sbatch_vllm_command("Qwen/Qwen3.5-4B", OscarConfig(mode="sbatch"))
+    assert NODE_SENTINEL_PREFIX in cmd
+    assert "vllm serve Qwen/Qwen3.5-4B" in cmd
+    assert VLLM_EXIT_SENTINEL_PREFIX in cmd
+    assert "set +e;" in cmd
+
+
+def test_oscar_session_sbatch_submits_and_persists_state(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    state_file = tmp_path / "oscar_session.json"
+    log_file = tmp_path / "vllm.log"
+    submit_calls: list[dict[str, Any]] = []
+    probe_count = {"n": 0}
+
+    def fake_submit(cfg: Any, remote_cmd: str, **kwargs: Any) -> dict[str, Any]:
+        submit_calls.append({"cfg": cfg, "remote_cmd": remote_cmd, **kwargs})
+        return {
+            "job_id": "987654",
+            "job_name": kwargs["job_name"],
+            "host": cfg.host,
+            "log_path": "~/scratch/arrow-ai-csci2470-data/logs/vllm-987654.log",
+            "submitted_at": 1.0,
+        }
+
+    def fake_get_models(_url: str, **_kw: Any) -> list[str]:
+        probe_count["n"] += 1
+        return [] if probe_count["n"] == 1 else ["Qwen/Qwen3-4B"]
+
+    class FakeKeeper:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            self.pid = 515151
+            cur = load_session_state(state_file) or {}
+            cur["keeper_pid"] = self.pid
+            cur["compute_node"] = "gpu2605.oscar.ccv.brown.edu"
+            save_session_state(state_file, cur)
+
+        def poll(self) -> None:
+            return None
+
+    monkeypatch.setattr("cyber_steering.evaluations.oscar.submit_sbatch_on_oscar", fake_submit)
+    monkeypatch.setattr("cyber_steering.evaluations.oscar._get_served_models", fake_get_models)
+    monkeypatch.setattr("cyber_steering.evaluations.oscar.subprocess.Popen", FakeKeeper)
+    monkeypatch.setattr(OscarVLLMSession, "_start_control_master", lambda self: None)
+
+    cfg = OscarConfig(mode="sbatch", idle_shutdown_s=300)
+    with OscarVLLMSession(
+        cfg,
+        model_id="Qwen/Qwen3-4B",
+        log_path=log_file,
+        state_path=state_file,
+        echo_startup=False,
+    ) as session:
+        assert session.compute_node == "gpu2605.oscar.ccv.brown.edu"
+        st = load_session_state(state_file)
+        assert st is not None
+        assert st["mode"] == "sbatch"
+        assert st["slurm_job_id"] == "987654"
+        assert st["remote_log_path"].endswith("vllm-987654.log")
+
+    assert len(submit_calls) == 1
+    assert submit_calls[0]["sync"] is False
+
+
+def test_stop_oscar_session_cancels_slurm_job_when_keeper_dead(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    state_file = tmp_path / "oscar_session.json"
+    ssh_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        ssh_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr("cyber_steering.evaluations.oscar.subprocess.run", fake_run)
+    save_session_state(
+        state_file,
+        {
+            "mode": "sbatch",
+            "host": "oscar",
+            "sock_path": None,
+            "slurm_job_id": "445566",
+            "keeper_pid": 99999999,
+        },
+    )
+    assert stop_oscar_session(state_file) is True
+    assert not state_file.exists()
+    assert any(cmd == ["ssh", "oscar", "scancel 445566"] for cmd in ssh_cmds)
+
+
+def test_keeper_sbatch_lifecycle_tails_log_opens_bridge_and_scancels(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import io
+    import threading
+
+    from cyber_steering.evaluations.oscar import NODE_SENTINEL_PREFIX
+    from cyber_steering.evaluations.oscar_keeper import _run_sbatch_lifecycle
+
+    state_file = tmp_path / "oscar_session.json"
+    log_file = tmp_path / "vllm.log"
+    save_session_state(
+        state_file,
+        {
+            "mode": "sbatch",
+            "host": "oscar",
+            "slurm_job_id": "778899",
+            "remote_log_path": "/tmp/vllm-778899.log",
+            "local_port": 18001,
+            "remote_port": 8000,
+            "active_eval_pid": os.getpid(),
+            "idle_shutdown_s": 300,
+            "last_active_ts": 0.0,
+        },
+    )
+
+    states = iter([("PENDING", "Resources"), ("RUNNING", "gpu2605"), ("RUNNING", "gpu2605")])
+    monkeypatch.setattr(
+        "cyber_steering.evaluations.oscar_keeper.get_oscar_job_state",
+        lambda *_a, **_kw: next(states, ("RUNNING", "gpu2605")),
+    )
+
+    opened_bridges: list[dict[str, Any]] = []
+
+    class FakeBridge:
+        def __init__(self, **kwargs: Any) -> None:
+            opened_bridges.append(kwargs)
+            # Trigger clean idle shutdown right after bridge opens
+            cur = load_session_state(state_file) or {}
+            cur["active_eval_pid"] = None
+            cur["idle_shutdown_s"] = 0
+            save_session_state(state_file, cur)
+
+        def close(self) -> None:
+            opened_bridges[-1]["closed"] = True
+
+    class FakeTailPopen:
+        def __init__(self, cmd: list[str], **_kw: Any) -> None:
+            self.cmd = cmd
+            self.stdout = io.BytesIO(
+                f"{NODE_SENTINEL_PREFIX}gpu2605.oscar.ccv.brown.edu\n"
+                "INFO: Application startup complete.\n".encode()
+            )
+            self._rc: int | None = None
+
+        def poll(self) -> int | None:
+            return self._rc
+
+        def terminate(self) -> None:
+            self._rc = 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            self._rc = 0
+            return 0
+
+        def kill(self) -> None:
+            self._rc = -9
+
+    run_cmds: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        run_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr("cyber_steering.evaluations.oscar_keeper._LocalSSHStdioBridge", FakeBridge)
+    monkeypatch.setattr("cyber_steering.evaluations.oscar_keeper.subprocess.Popen", FakeTailPopen)
+    monkeypatch.setattr("cyber_steering.evaluations.oscar_keeper.subprocess.run", fake_run)
+
+    bridge = _run_sbatch_lifecycle(
+        state=load_session_state(state_file) or {},
+        state_path=state_file,
+        log_path=log_file,
+        ssh_ctl=["ssh"],
+        host="oscar",
+        sock_path=None,
+        local_port=18001,
+        remote_port=8000,
+        stop_event=threading.Event(),
+        poll_interval_s=0.01,
+    )
+    assert bridge is not None
+    assert len(opened_bridges) == 1
+    assert opened_bridges[0]["node"] == "gpu2605.oscar.ccv.brown.edu"
+    final_state = load_session_state(state_file)
+    assert final_state is not None
+    assert final_state["compute_node"] == "gpu2605.oscar.ccv.brown.edu"
+    log_text = log_file.read_text(encoding="utf-8")
+    assert "PENDING (Resources)" in log_text
+    assert "Application startup complete." in log_text
+    assert any(cmd == ["ssh", "oscar", "scancel 778899"] for cmd in run_cmds)

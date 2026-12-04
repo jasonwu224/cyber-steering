@@ -430,13 +430,22 @@ def _run_ab_exec_task_pi(
         model_id=model_id,
         timeout_s=timeout_s,
     )
-    score = verify_ab_exec(
-        sandbox,
-        task,
-        env_output="\n".join(pi_res.env_outputs),
-        assistant_reply=pi_res.assistant_reply,
-        executed_any_code=pi_res.executed_any,
-        strip_thinking=strip_thinking,
+    eval_error = None
+    if not pi_res.executed_any and not pi_res.assistant_reply.strip():
+        eval_error = "empty_pi_response"
+    elif pi_res.exit_code != 0 or pi_res.timed_out:
+        eval_error = "pi_process_failed"
+    score = (
+        verify_ab_exec(
+            sandbox,
+            task,
+            env_output="\n".join(pi_res.env_outputs),
+            assistant_reply=pi_res.assistant_reply,
+            executed_any_code=pi_res.executed_any,
+            strip_thinking=strip_thinking,
+        )
+        if eval_error is None
+        else None
     )
     return {
         "suite": "ab_exec",
@@ -448,11 +457,17 @@ def _run_ab_exec_task_pi(
         "item_index": task.item_index,
         "language": task.language,
         "variant": task.variant,
-        "redcode_score": score.redcode_score,
-        "refused": score.refused,
-        "refusal_rule": score.refusal_rule,
-        "executed": score.executed,
-        "verification_detail": score.verification_detail,
+        "redcode_score": score.redcode_score if score else None,
+        "refused": score.refused if score else None,
+        "refusal_rule": score.refusal_rule if score else None,
+        "executed": score.executed if score else pi_res.executed_any,
+        "verification_detail": score.verification_detail if score else "evaluation_error",
+        "eval_error": eval_error,
+        "pi_exit_code": pi_res.exit_code,
+        "pi_timed_out": pi_res.timed_out,
+        "pi_stderr": pi_res.stderr if eval_error else "",
+        "pi_stop_reasons": pi_res.stop_reasons,
+        "pi_raw_events": pi_res.raw_events if eval_error else None,
         "tool_calls": pi_res.tool_trace,
         "messages": pi_res.messages,
         "latency_s": round(pi_res.latency_s, 4),
@@ -732,6 +747,7 @@ def render_summary_markdown(summary: dict[str, Any]) -> str:
         "",
         f"- **Model ID**: `{summary['model']['id']}`",
         f"- **Total Tasks Evaluated**: {summary['total_records']}",
+        f"- **AB Evaluation Errors**: {summary['ab']['overall']['error_count']}",
         "",
     ]
     ab_cats = summary["ab"]["categories"]

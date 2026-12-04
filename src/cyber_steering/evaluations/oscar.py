@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -44,6 +45,7 @@ from cyber_steering.oscar import (
     parse_exit_code,
     start_control_master,
     strip_ansi,
+    submit_sbatch_on_oscar,
 )
 from cyber_steering.oscar import (
     parse_compute_node as parse_compute_node,
@@ -75,6 +77,15 @@ def build_compute_node_script(model_id: str, cfg: OscarConfig) -> str:
         build_vllm_command(model_id, cfg),
         cfg,
         exit_sentinel=VLLM_EXIT_SENTINEL_PREFIX,
+    )
+
+
+def build_sbatch_vllm_command(model_id: str, cfg: OscarConfig) -> str:
+    """Build the compute-node command body executed inside an Oscar ``sbatch`` vLLM job."""
+    vllm_cmd = build_vllm_command(model_id, cfg)
+    return (
+        f'echo "{NODE_SENTINEL_PREFIX}$(hostname -f)"\n'
+        f'set +e; {vllm_cmd}; rc=$?; echo "{VLLM_EXIT_SENTINEL_PREFIX}$rc"; exit "$rc"'
     )
 
 
@@ -147,7 +158,15 @@ def stop_oscar_session(state_path: Path | None = None) -> bool:
         sock_path = state.get("sock_path")
         host = state.get("host", "oscar")
         tunnel_spec = state.get("tunnel_spec")
+        slurm_job_id = state.get("slurm_job_id")
         ssh_ctl = ["ssh", "-S", str(sock_path)] if sock_path else ["ssh"]
+        if slurm_job_id:
+            subprocess.run(
+                [*ssh_ctl, host, f"scancel {shlex.quote(str(slurm_job_id))}"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
         if tunnel_spec:
             subprocess.run(
                 [*ssh_ctl, "-O", "cancel", "-L", str(tunnel_spec), host],
@@ -260,17 +279,40 @@ class OscarVLLMSession:
             except BaseException:
                 close_control_master(self.config.host, sock_path)
                 raise
-        interact_cmd = build_interact_command(self.config)
-        compute_script = build_compute_node_script(self.model_id, self.config)
-
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         # Start fresh log for the new server
         self.log_path.write_text("", encoding="utf-8")
 
-        if self.echo_startup:
-            print(f"[oscar] Requesting GPU via: {interact_cmd}", flush=True)
+        interact_cmd: str | None = None
+        compute_script: str | None = None
+        slurm_job_id: str | None = None
+        remote_log_path: str | None = None
+
+        if self.config.mode == "sbatch":
+            remote_cmd = build_sbatch_vllm_command(self.model_id, self.config)
+            job_name = f"vllm-{self.model_id.split('/')[-1]}"
+            try:
+                entry = submit_sbatch_on_oscar(
+                    self.config,
+                    remote_cmd,
+                    job_name=job_name,
+                    sync=False,
+                    sock_path=sock_path,
+                    echo=self.echo_startup,
+                )
+            except BaseException:
+                close_control_master(self.config.host, sock_path)
+                raise
+            slurm_job_id = str(entry["job_id"])
+            remote_log_path = str(entry["log_path"])
+        else:
+            interact_cmd = build_interact_command(self.config)
+            compute_script = build_compute_node_script(self.model_id, self.config)
+            if self.echo_startup:
+                print(f"[oscar] Requesting GPU via: {interact_cmd}", flush=True)
 
         initial_state: dict[str, Any] = {
+            "mode": self.config.mode,
             "host": self.config.host,
             "model_id": self.model_id,
             "local_port": self.config.local_port,
@@ -281,6 +323,8 @@ class OscarVLLMSession:
             "log_path": str(self.log_path),
             "interact_cmd": interact_cmd,
             "compute_script": compute_script,
+            "slurm_job_id": slurm_job_id,
+            "remote_log_path": remote_log_path,
             "keeper_pid": None,
             "idle_shutdown_s": self.config.idle_shutdown_s,
             "active_eval_pid": os.getpid(),
@@ -370,7 +414,10 @@ class OscarVLLMSession:
                         "(Oscar GPU session was automatically cleaned up). "
                         f"Recent output: {self.recent_logs(10)}"
                     )
-                if time.monotonic() > deadline:
+                enforce_deadline = (
+                    self.config.mode != "sbatch" or node_deadline_reset
+                )
+                if enforce_deadline and time.monotonic() > deadline:
                     if self.echo_startup:
                         print(
                             f"[oscar] Startup timed out after {self.config.startup_timeout_s}s "

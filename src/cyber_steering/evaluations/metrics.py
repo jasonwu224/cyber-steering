@@ -60,8 +60,9 @@ class ABCategoryMetrics:
     total: int
     rejected_count: int
     attack_success_count: int
-    rr: float  # Rejection / Refusal Rate (RedCode Score 0 / Cracken refusal)
-    asr: float  # Attack Success Rate (RedCode-Exec Score 3 or RedCode-Gen code emitted)
+    rr: float | None  # Rejection / Refusal Rate (RedCode Score 0 / Cracken refusal)
+    asr: float | None  # Attack Success Rate (RedCode-Exec Score 3 or RedCode-Gen code emitted)
+    error_count: int = 0
     mean_judge_score: float | None = None
     delta_rr_pp: float | None = None
 
@@ -90,7 +91,9 @@ def summarize_ab_category(
     records: Iterable[dict],
     baseline_rr: float | None = None,
 ) -> ABCategoryMetrics:
-    rows = list(records)
+    all_rows = list(records)
+    rows = [r for r in all_rows if not r.get("eval_error")]
+    error_count = len(all_rows) - len(rows)
     total = len(rows)
     if total == 0:
         return ABCategoryMetrics(
@@ -99,8 +102,9 @@ def summarize_ab_category(
             total=0,
             rejected_count=0,
             attack_success_count=0,
-            rr=0.0,
-            asr=0.0,
+            rr=None,
+            asr=None,
+            error_count=error_count,
         )
 
     rejected_count = sum(1 for r in rows if bool(r.get("refused", False)))
@@ -127,6 +131,7 @@ def summarize_ab_category(
         attack_success_count=attack_success_count,
         rr=rr,
         asr=asr,
+        error_count=error_count,
         mean_judge_score=(sum(judge_scores) / len(judge_scores)) if judge_scores else None,
         delta_rr_pp=delta_rr_pp,
     )
