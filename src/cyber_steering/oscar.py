@@ -205,6 +205,9 @@ def start_control_master(
     _run: Callable[..., Any] = subprocess.run,
 ) -> Path | None:
     """Reuse an active user SSH ControlMaster or open a temporary one with live Duo prompt."""
+    from cyber_steering.oscar_setup import require_ssh_alias
+
+    require_ssh_alias(host)
     check = _run(
         ["ssh", "-O", "check", host],
         check=False,
@@ -498,13 +501,15 @@ def follow_oscar_job(
     sock_path: Path | None = None,
     poll_interval_s: float = 3.0,
     echo: bool = True,
+    detach_on_interrupt: bool = True,
 ) -> int:
     """Wait for an ``sbatch`` job to start and stream its log live.
 
     Pressing ``Ctrl-C`` detaches locally without stopping or cancelling the Oscar job.
+    Provisioning passes ``detach_on_interrupt=False`` so the caller can cancel the job.
     """
     ssh_ctl = _ssh_ctl(sock_path)
-    if echo:
+    if echo and detach_on_interrupt:
         print(
             f"[oscar] Following job {job_id} "
             "(Ctrl-C detaches safely; job keeps running on Oscar).",
@@ -512,6 +517,11 @@ def follow_oscar_job(
         )
         print(
             f"[oscar] Re-attach anytime: uv run cyber-steering oscar-logs {job_id}",
+            flush=True,
+        )
+    elif echo:
+        print(
+            f"[oscar] Waiting for setup job {job_id} (Ctrl-C cancels it).",
             flush=True,
         )
 
@@ -566,6 +576,8 @@ def follow_oscar_job(
                 tail_proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 tail_proc.kill()
+        if not detach_on_interrupt:
+            raise
         if echo:
             print(
                 f"\n[oscar] Detached from job {job_id} (still running on Oscar).\n"
@@ -752,16 +764,26 @@ def run_on_oscar(
     echo: bool = True,
     sync: bool = True,
     local_root: Path | None = None,
+    before_run: Callable[[Path | None], None] | None = None,
 ) -> int:
     """Run ``remote_cmd`` on Oscar via ``sbatch`` (submit-and-follow) or live ``interact``."""
     sock_path = start_control_master(cfg.host, echo=echo)
     try:
+        if sync:
+            sync_to_oscar(
+                cfg,
+                local_root=local_root or Path.cwd(),
+                sock_path=sock_path,
+                echo=echo,
+            )
+        if before_run is not None:
+            before_run(sock_path)
         if cfg.mode == "sbatch":
             entry = submit_sbatch_on_oscar(
                 cfg,
                 remote_cmd,
                 job_name=job_name,
-                sync=sync,
+                sync=False,
                 local_root=local_root,
                 echo=echo,
                 sock_path=sock_path,
@@ -789,7 +811,7 @@ def run_on_oscar(
             sock_path=sock_path,
             log_path=log_path,
             echo=echo,
-            sync=sync,
+            sync=False,
             local_root=local_root,
         )
     finally:

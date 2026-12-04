@@ -21,6 +21,20 @@ VENV_DIR="${VENV_DIR:-$PROJECT_DIR/.venv-train}"
 mkdir -p "$PROJECT_DIR" "$DATA_DIR/hf_cache" "$DATA_DIR/pip_cache" "$DATA_DIR/uv_cache"
 cd "$PROJECT_DIR"
 
+# Keep a venv whose training imports work. Wipe only a missing or incomplete one.
+venv_imports_ok() {
+  [[ -x "$VENV_DIR/bin/python" ]] || return 1
+  "$VENV_DIR/bin/python" -c "import torch, transformers, peft, trl, datasets, cyber_steering" \
+    >/dev/null 2>&1 || return 1
+}
+
+if venv_imports_ok; then
+  echo "[oscar-setup] venv already present at $VENV_DIR"
+  exit 0
+fi
+echo "[oscar-setup] venv missing or incomplete at $VENV_DIR, rebuilding"
+rm -rf "$VENV_DIR"
+
 module load cuda || true
 export PIP_CACHE_DIR="$DATA_DIR/pip_cache"
 export UV_CACHE_DIR="$DATA_DIR/uv_cache"
@@ -28,8 +42,6 @@ export UV_CACHE_DIR="$DATA_DIR/uv_cache"
 # Oscar GPU nodes support up to CUDA 12.9 (driver 12090); never pull cu130 wheels.
 CUDA_VARIANT="${CUDA_VARIANT:-cu129}"
 TORCH_WHEEL_INDEX="https://download.pytorch.org/whl/${CUDA_VARIANT}"
-
-rm -rf "$VENV_DIR"
 
 if command -v uv >/dev/null 2>&1; then
   uv venv "$VENV_DIR" --python 3.11

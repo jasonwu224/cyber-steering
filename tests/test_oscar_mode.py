@@ -113,6 +113,10 @@ def test_vllm_crash_fast_fails_and_auto_closes_oscar(
 
     monkeypatch.setattr("cyber_steering.evaluations.oscar._get_served_models", lambda _url: [])
     monkeypatch.setattr(
+        "cyber_steering.oscar_setup.require_ssh_alias",
+        lambda _host, **_kwargs: None,
+    )
+    monkeypatch.setattr(
         "cyber_steering.evaluations.oscar.stop_oscar_session",
         lambda _path=None: stopped.append(True) or True,
     )
@@ -262,6 +266,10 @@ def test_model_mismatch_stops_old_session_and_starts_fresh(
     monkeypatch.setattr("cyber_steering.evaluations.oscar.stop_oscar_session", fake_stop)
     monkeypatch.setattr("cyber_steering.evaluations.oscar.subprocess.run", fake_run)
     monkeypatch.setattr("cyber_steering.evaluations.oscar.subprocess.Popen", FakeKeeperPopen)
+    monkeypatch.setattr(
+        "cyber_steering.oscar_setup.require_ssh_alias",
+        lambda _host, **_kwargs: None,
+    )
 
     # idle_shutdown_s=0 should also trigger immediate stop on exit
     cfg = OscarConfig(idle_shutdown_s=0)
@@ -345,6 +353,10 @@ def test_reuses_existing_user_ssh_master_without_killing_it(
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr("cyber_steering.evaluations.oscar.subprocess.run", fake_run)
+    monkeypatch.setattr(
+        "cyber_steering.oscar_setup.require_ssh_alias",
+        lambda _host, **_kwargs: None,
+    )
     session = OscarVLLMSession(OscarConfig(), model_id="Qwen/Qwen3-4B", state_path=state_file)
     assert session._start_control_master() is None
     assert any(c == ["ssh", "-O", "check", "oscar"] for c in ssh_cmds)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import shlex
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, TypeVar
@@ -27,6 +28,7 @@ from cyber_steering.oscar import (
     run_on_oscar,
     start_control_master,
 )
+from cyber_steering.oscar_setup import SetupKind, prepare_oscar_env
 from cyber_steering.provenance import write_run_manifest
 from cyber_steering.sft_config import load_sft_config
 from cyber_steering.slurm import render_sbatch
@@ -201,6 +203,31 @@ def resolve_oscar_options(
         merged = {**base_cfg.model_dump(mode="python"), **updates}
         return use_oscar, type(base_cfg).model_validate(merged), should_sync, should_follow
     return use_oscar, base_cfg, should_sync, should_follow
+
+
+def _prepare_oscar_hook(
+    cfg: OscarBaseConfig,
+    *,
+    kind: SetupKind,
+    model_id: str,
+    revision: str | None,
+    data_path: str | None,
+    local_root: Path,
+) -> Callable[[Path | None], None]:
+    """Build the provisioning hook shared by eval and train Oscar runs."""
+
+    def before(sock: Path | None) -> None:
+        prepare_oscar_env(
+            cfg,
+            sock,
+            kind=kind,
+            model_id=model_id,
+            revision=revision,
+            data_path=data_path,
+            local_root=local_root,
+        )
+
+    return before
 
 
 def _check_experiment_manifests(experiment: ExperimentConfig, *, base_dir: Path) -> None:
@@ -392,6 +419,14 @@ def run_train(
             echo=True,
             sync=should_sync,
             local_root=local_root,
+            before_run=_prepare_oscar_hook(
+                oscar_cfg,
+                kind="train",
+                model_id=cfg.model.id,
+                revision=cfg.model.revision,
+                data_path=cfg.data.path,
+                local_root=local_root,
+            ),
         )
         if rc != 0:
             raise typer.Exit(code=rc)
@@ -519,6 +554,14 @@ def run_eval(
             cfg.oscar,
             model_id=cfg.model.id,
             log_path=vllm_log,
+            before_start=_prepare_oscar_hook(
+                cfg.oscar,
+                kind="eval",
+                model_id=cfg.model.id,
+                revision=None,
+                data_path=None,
+                local_root=Path.cwd(),
+            ),
         ) as session:
             server_startup_s = time.perf_counter() - server_t0
             # Hand terminal over to Rich Live panel (which embeds session.recent_logs)

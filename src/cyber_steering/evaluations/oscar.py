@@ -185,6 +185,7 @@ class OscarVLLMSession:
         log_path: Path | None = None,
         state_path: Path | None = None,
         echo_startup: bool = True,
+        before_start: Callable[[Path | None], None] | None = None,
     ) -> None:
         self.config = config
         self.model_id = model_id
@@ -192,6 +193,7 @@ class OscarVLLMSession:
         self.log_path = log_path or (self.state_path.parent / "oscar_vllm.log")
         self.echo_startup = echo_startup
         self._echo_live = echo_startup
+        self.before_start = before_start
         self.compute_node: str | None = None
         self.reused: bool = False
 
@@ -252,6 +254,12 @@ class OscarVLLMSession:
             return self
 
         sock_path = self._start_control_master()
+        if self.before_start is not None:
+            try:
+                self.before_start(sock_path)
+            except BaseException:
+                close_control_master(self.config.host, sock_path)
+                raise
         interact_cmd = build_interact_command(self.config)
         compute_script = build_compute_node_script(self.model_id, self.config)
 
