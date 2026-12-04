@@ -14,7 +14,10 @@ time: "08:00:00"
 module_loads: []
 environment: .venv
 env_vars:
-  # Point HF_HOME to your lab/scratch storage on Hydra so large checkpoints don't fill $HOME quota
+  # Point HF_HOME to your lab/scratch storage on Hydra so large checkpoints don't fill $HOME quota.
+  # Hydra compute nodes lack outbound internet; pre-download models on the login node first.
   HF_HOME: .cache/huggingface
+  HF_HUB_OFFLINE: "1"
+  USE_HUB_KERNELS: "0"
   WANDB_MODE: offline
   TOKENIZERS_PARALLELISM: "false"

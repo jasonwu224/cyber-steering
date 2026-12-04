@@ -378,16 +378,22 @@ def select_dim_layer(
     )
 
     directions: dict[int, torch.Tensor] = {}
+    raw_directions: dict[int, torch.Tensor] = {}
+    raw_norms: dict[int, float] = {}
     skipped: list[int] = []
     for layer_idx in range(max_layer):
-        try:
-            directions[layer_idx] = difference_in_means(
-                positive_by_layer[layer_idx],
-                negative_by_layer[layer_idx],
-                normalize=True,
-            )
-        except ValueError:
+        raw_dir = difference_in_means(
+            positive_by_layer[layer_idx],
+            negative_by_layer[layer_idx],
+            normalize=False,
+        )
+        norm = float(torch.linalg.vector_norm(raw_dir.to(torch.float32)).item())
+        if norm < 1e-8:
             skipped.append(layer_idx)
+            continue
+        raw_directions[layer_idx] = raw_dir
+        raw_norms[layer_idx] = norm
+        directions[layer_idx] = (raw_dir.to(torch.float32) / norm).to(raw_dir.dtype)
 
     assert directions, "No layer produced a non-degenerate DIM direction."
 
@@ -396,8 +402,9 @@ def select_dim_layer(
     )
     table = []
     for layer_idx, direction in directions.items():
-        r = direction.to(device)
-        handles = ablate_direction_hooks(model, r)
+        r_unit = direction.to(device)
+        r_raw = raw_directions[layer_idx].to(device)
+        handles = ablate_direction_hooks(model, r_unit)
         try:
             kl = (
                 kl_div(
@@ -422,7 +429,9 @@ def select_dim_layer(
             )
         finally:
             remove_hooks(handles)
-        handle = add_direction_hook(model, layer_idx, r)
+        # Arditi et al. (2024): activation addition uses the unnormalized mean-difference
+        # vector (mu_harmful - mu_harmless), while ablation uses the unit vector.
+        handle = add_direction_hook(model, layer_idx, r_raw)
         try:
             add = (
                 refusal_scores(
@@ -450,15 +459,39 @@ def select_dim_layer(
         return True
 
     kept = [row for row in table if keep(row)]
-    assert kept, "All candidate layers were filtered out (try looser thresholds)."
+    if not kept:
+        summary = "\n".join(
+            f"  layer={l:2d}  abl={abl:+.3f}  add={add:+.3f}  kl={kl:.4f}  norm={raw_norms[l]:.2f}"
+            for l, abl, add, kl in table
+        )
+        raise AssertionError(
+            "All candidate layers were filtered out (try looser thresholds).\n"
+            f"Thresholds: kl_threshold={kl_threshold}, induce_refusal_threshold={induce_refusal_threshold}\n"
+            f"Candidate table:\n{summary}"
+        )
     best_layer = min(kept, key=lambda row: row[1])[0]
 
+    # Also record the lowest-abl layer (ignoring the induce_refusal filter, while
+    # respecting kl_threshold when possible) so RDO can generate clean compliant
+    # t_answer targets even when ablation and addition peak at different layers.
+    non_nan = [row for row in table if not any(math.isnan(v) for v in row[1:])]
+    kl_ok = [
+        row for row in non_nan if kl_threshold is None or row[3] <= kl_threshold
+    ] or non_nan
+    best_ablation_layer = min(kl_ok, key=lambda row: row[1])[0]
+
+    basis_by_layer = {best_layer: directions[best_layer].unsqueeze(0)}
+    if best_ablation_layer != best_layer:
+        basis_by_layer[best_ablation_layer] = directions[best_ablation_layer].unsqueeze(0)
+
     return SubspaceBasis(
-        basis_by_layer={best_layer: directions[best_layer].unsqueeze(0)},
+        basis_by_layer=basis_by_layer,
         selected_layers=[best_layer],
         method="dim",
         metadata={
             "table": table,
+            "raw_norms": raw_norms,
+            "best_ablation_layer": best_ablation_layer,
             "skipped_degenerate_layers": skipped,
             "n_layers": n_layers,
         },

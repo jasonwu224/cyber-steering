@@ -15,9 +15,9 @@ refusal_data:
   domain: cyber
   seed: 17
   source_params:
-    harmful_path: data/raw/cyber_harmful.jsonl
-    harmless_path: data/raw/cyber_harmless.jsonl
-    val_size: 32
+    path: data/processed/cyber_safety_dataset_240_split.csv
+    label_column: label
+    prompt_field: prompt
 behavior_data: null
 intervention:
   method: rdo

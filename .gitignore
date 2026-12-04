@@ -13,7 +13,7 @@ slurm-*.err
 .env
 data/raw/
 data/processed/
-models/
+/models/
 configs/cluster/*.yaml
 !configs/cluster/example.yaml
 !configs/cluster/brown_cs_hydra.yaml

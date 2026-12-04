@@ -15,11 +15,10 @@ refusal_data:
   domain: cyber
   seed: 17
   source_params:
-    # Supports .jsonl, .json, .csv, or .txt (one prompt per line).
-    # Alternatively pass `path` + `label_column` for a single combined file.
-    harmful_path: data/raw/cyber_harmful.jsonl
-    harmless_path: data/raw/cyber_harmless.jsonl
-    val_size: 32
+    # Pair-grouped, category-stratified 88 train / 32 val split from data/raw/cyber_safety_dataset_240.csv
+    path: data/processed/cyber_safety_dataset_240_split.csv
+    label_column: label
+    prompt_field: prompt
 behavior_data: null
 intervention:
   method: dim

@@ -96,6 +96,11 @@ def render_slurm(
         "--allow-placeholders",
         help="Allow REPLACE_ME placeholders for dry-run inspection.",
     ),
+    save_checkpoint: bool = typer.Option(
+        True,
+        "--save-checkpoint/--no-save-checkpoint",
+        help="Whether the rendered abliterate command saves the full HF checkpoint.",
+    ),
 ) -> None:
     """Render a SLURM sbatch script from an experiment YAML and cluster YAML."""
     cluster_cfg = load_cluster_config(cluster)
@@ -104,6 +109,7 @@ def render_slurm(
         cluster=cluster_cfg,
         output_dir=output_dir,
         allow_placeholders=allow_placeholders,
+        save_checkpoint=save_checkpoint,
     )
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)

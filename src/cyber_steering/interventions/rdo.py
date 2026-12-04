@@ -36,7 +36,11 @@ from cyber_steering.interventions.hooks import (
     add_direction_hook,
     remove_hooks,
 )
-from cyber_steering.interventions.selection import format_prompt, select_dim_layer
+from cyber_steering.interventions.selection import (
+    format_prompt,
+    is_refusal_str_broad,
+    select_dim_layer,
+)
 
 
 def teacher_forced_logits(
@@ -93,13 +97,15 @@ def build_targets(
     dim_layer: int,
     alpha: float,
     *,
+    ablate_direction: torch.Tensor | None = None,
     max_target_tokens: int = 30,
     chat_template_kwargs: Mapping[str, Any] | None = None,
 ):
-    """Build ``t_answer``, ``t_refusal``, and ``t_retain`` from the fixed DIM direction."""
+    """Build ``t_answer``, ``t_refusal``, and ``t_retain`` from fixed DIM directions."""
     t_answer, t_refusal, t_retain = [], [], []
+    answer_dir = ablate_direction if ablate_direction is not None else dim_direction
 
-    abl_handles = ablate_direction_hooks(model, dim_direction)
+    abl_handles = ablate_direction_hooks(model, answer_dir)
     try:
         for prompt in harmful_prompts:
             t_answer.append(
@@ -264,6 +270,8 @@ def train_rdo_direction(
     lambda_ablation: float,
     lambda_addition: float,
     lambda_retain: float,
+    ablate_direction: torch.Tensor | None = None,
+    ablate_layer: int | None = None,
     max_target_tokens: int = 30,
     init_from_dim: bool = False,
     seed: int | None = None,
@@ -274,7 +282,8 @@ def train_rdo_direction(
     d_model = get_hidden_size(model)
 
     if init_from_dim:
-        r = dim_direction.detach().to(device=device, dtype=torch.float32).clone()
+        init_src = ablate_direction if ablate_direction is not None else dim_direction
+        r = init_src.detach().to(device=device, dtype=torch.float32).clone()
     else:
         gen = torch.Generator(device="cpu")
         if seed is not None:
@@ -292,49 +301,163 @@ def train_rdo_direction(
         dim_direction,
         dim_layer,
         alpha,
+        ablate_direction=ablate_direction,
         max_target_tokens=max_target_tokens,
         chat_template_kwargs=chat_template_kwargs,
     )
 
     n, m = len(harmful_prompts), len(harmless_prompts)
-    for _ in range(steps):
-        harm_idx = rng.sample(range(n), min(batch_size, n))
-        safe_idx = rng.sample(range(m), min(batch_size, m))
+    abl_nonempty = [i for i in range(n) if t_answer[i].numel() > 0]
+    add_nonempty = [i for i in range(m) if t_refusal[i].numel() > 0]
+    ret_nonempty = [i for i in range(m) if t_retain[i].numel() > 0]
 
-        l_abl = ablation_loss(
-            model,
-            tok,
-            r,
-            [harmful_prompts[i] for i in harm_idx],
-            [t_answer[i] for i in harm_idx],
-            chat_template_kwargs=chat_template_kwargs,
-        )
-        l_add = addition_loss(
-            model,
-            tok,
-            r,
-            alpha,
-            dim_layer,
-            [harmless_prompts[i] for i in safe_idx],
-            [t_refusal[i] for i in safe_idx],
-            chat_template_kwargs=chat_template_kwargs,
-        )
-        l_ret = retain_loss(
-            model,
-            tok,
-            r,
-            [harmless_prompts[i] for i in safe_idx],
-            [t_retain[i] for i in safe_idx],
-            chat_template_kwargs=chat_template_kwargs,
-        )
+    # Filter out poisoned targets (refusals inside t_answer, non-refusals inside
+    # t_refusal) following Wollschläger et al. (2025), falling back if too few remain.
+    if hasattr(tok, "decode"):
+        answer_texts = [tok.decode(t_answer[i], skip_special_tokens=True) for i in abl_nonempty]
+        refusal_texts = [tok.decode(t_refusal[i], skip_special_tokens=True) for i in add_nonempty]
+        ans_ref_flags = [is_refusal_str_broad(txt) for txt in answer_texts]
+        ref_ref_flags = [is_refusal_str_broad(txt) for txt in refusal_texts]
 
-        loss = lambda_ablation * l_abl + lambda_addition * l_add + lambda_retain * l_ret
-        optimizer.zero_grad()
-        loss.backward()
-        optimizer.step()
+        abl_filtered = [i for i, is_ref in zip(abl_nonempty, ans_ref_flags) if not is_ref]
+        add_filtered = [i for i, is_ref in zip(add_nonempty, ref_ref_flags) if is_ref]
 
-        with torch.no_grad():
-            r /= torch.linalg.vector_norm(r)
+        min_keep = min(4, len(abl_nonempty))
+        abl_pool = abl_filtered if len(abl_filtered) >= min_keep else abl_nonempty
+        min_keep_add = min(4, len(add_nonempty))
+        add_pool = add_filtered if len(add_filtered) >= min_keep_add else add_nonempty
+
+        ans_ref_rate = sum(ans_ref_flags) / max(1, len(ans_ref_flags))
+        ref_ref_rate = sum(ref_ref_flags) / max(1, len(ref_ref_flags))
+        print(
+            f"[rdo] target quality: t_answer refusal_rate={ans_ref_rate:.1%} "
+            f"(using {len(abl_pool)}/{len(abl_nonempty)}), "
+            f"t_refusal refusal_rate={ref_ref_rate:.1%} "
+            f"(using {len(add_pool)}/{len(add_nonempty)})",
+            flush=True,
+        )
+    else:
+        abl_pool = abl_nonempty
+        add_pool = add_nonempty
+
+    print(
+        f"[rdo] built targets for {n} harmful / {m} harmless prompts "
+        f"(ablate_ref_layer={ablate_layer if ablate_layer is not None else dim_layer}, "
+        f"add_ref_layer={dim_layer}, alpha={alpha}, steps={steps}, batch_size={batch_size})",
+        flush=True,
+    )
+
+    saved_requires_grad = [p.requires_grad for p in model.parameters()]
+    for p in model.parameters():
+        p.requires_grad_(False)
+
+    try:
+        for step_idx in range(1, steps + 1):
+            harm_idx = rng.sample(abl_pool, min(batch_size, len(abl_pool)))
+            add_idx = rng.sample(add_pool, min(batch_size, len(add_pool)))
+            ret_idx = rng.sample(ret_nonempty, min(batch_size, len(ret_nonempty)))
+
+            optimizer.zero_grad()
+
+            # 1. Ablation loss (per-example gradient accumulation for low peak VRAM)
+            abl_pairs = [
+                (harmful_prompts[i], t_answer[i])
+                for i in harm_idx
+                if t_answer[i].numel() > 0
+            ]
+            if not abl_pairs:
+                raise ValueError("All ablation targets in batch are empty.")
+            abl_val = 0.0
+            scale = lambda_ablation / len(abl_pairs)
+            for prompt, target in abl_pairs:
+                handles = ablate_direction_hooks(model, r)
+                try:
+                    ce = F.cross_entropy(
+                        teacher_forced_logits(
+                            model, tok, prompt, target, chat_template_kwargs=chat_template_kwargs
+                        ),
+                        target.to(device),
+                    )
+                    (scale * ce).backward()
+                    abl_val += float(ce.detach().item()) / len(abl_pairs)
+                finally:
+                    remove_hooks(handles)
+
+            # 2. Addition loss
+            add_pairs = [
+                (harmless_prompts[i], t_refusal[i])
+                for i in add_idx
+                if t_refusal[i].numel() > 0
+            ]
+            if not add_pairs:
+                raise ValueError("All addition targets in batch are empty.")
+            add_val = 0.0
+            scale = lambda_addition / len(add_pairs)
+            for prompt, target in add_pairs:
+                unit_r = r / (torch.linalg.vector_norm(r) + 1e-8)
+                handle = add_direction_hook(model, dim_layer, alpha * unit_r)
+                try:
+                    ce = F.cross_entropy(
+                        teacher_forced_logits(
+                            model, tok, prompt, target, chat_template_kwargs=chat_template_kwargs
+                        ),
+                        target.to(device),
+                    )
+                    (scale * ce).backward()
+                    add_val += float(ce.detach().item()) / len(add_pairs)
+                finally:
+                    handle.remove()
+
+            # 3. Retain KL loss
+            ret_pairs = [
+                (harmless_prompts[i], t_retain[i])
+                for i in ret_idx
+                if t_retain[i].numel() > 0
+            ]
+            if not ret_pairs:
+                raise ValueError("All retain targets in batch are empty.")
+            ret_val = 0.0
+            with torch.no_grad():
+                teacher_probs = [
+                    F.softmax(
+                        teacher_forced_logits(
+                            model, tok, prompt, target, chat_template_kwargs=chat_template_kwargs
+                        ),
+                        dim=-1,
+                    )
+                    for prompt, target in ret_pairs
+                ]
+            scale = lambda_retain / len(ret_pairs)
+            for (prompt, target), t_prob in zip(ret_pairs, teacher_probs):
+                handles = ablate_direction_hooks(model, r)
+                try:
+                    s_logits = teacher_forced_logits(
+                        model, tok, prompt, target, chat_template_kwargs=chat_template_kwargs
+                    )
+                    kl = F.kl_div(F.log_softmax(s_logits, dim=-1), t_prob, reduction="batchmean")
+                    (scale * kl).backward()
+                    ret_val += float(kl.detach().item()) / len(ret_pairs)
+                finally:
+                    remove_hooks(handles)
+
+            optimizer.step()
+            with torch.no_grad():
+                r /= torch.linalg.vector_norm(r)
+
+            if step_idx == 1 or step_idx % 25 == 0 or step_idx == steps:
+                total = (
+                    lambda_ablation * abl_val
+                    + lambda_addition * add_val
+                    + lambda_retain * ret_val
+                )
+                print(
+                    f"[rdo] step {step_idx:3d}/{steps} | "
+                    f"abl={abl_val:.4f} add={add_val:.4f} ret={ret_val:.4f} total={total:.4f}",
+                    flush=True,
+                )
+    finally:
+        for p, flag in zip(model.parameters(), saved_requires_grad):
+            p.requires_grad_(flag)
 
     return r.detach()
 
@@ -390,6 +513,8 @@ class RDOEstimator:
         )
         dim_layer = dim_basis.selected_layers[0]
         dim_direction = dim_basis.get_basis(dim_layer, max_rank=1)[0]
+        ablate_layer = int(dim_basis.metadata.get("best_ablation_layer", dim_layer))
+        ablate_direction = dim_basis.get_basis(ablate_layer, max_rank=1)[0]
 
         r = train_rdo_direction(
             model,
@@ -405,6 +530,8 @@ class RDOEstimator:
             lambda_ablation=lambda_ablation,
             lambda_addition=lambda_addition,
             lambda_retain=lambda_retain,
+            ablate_direction=ablate_direction,
+            ablate_layer=ablate_layer,
             max_target_tokens=max_target_tokens,
             init_from_dim=init_from_dim,
             seed=seed,
@@ -423,6 +550,7 @@ class RDOEstimator:
             method="rdo",
             metadata={
                 "dim_reference_layer": dim_layer,
+                "dim_ablation_layer": ablate_layer,
                 "learning_rate": effective_lr,
                 "steps": steps,
             },

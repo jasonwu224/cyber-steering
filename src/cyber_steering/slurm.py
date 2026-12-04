@@ -30,6 +30,7 @@ def render_sbatch(
     cluster: ClusterConfig,
     output_dir: str | Path = Path("outputs"),
     allow_placeholders: bool = False,
+    save_checkpoint: bool = True,
 ) -> str:
     """Validate an experiment + cluster config and render an executable sbatch script."""
     experiment = load_experiment(config_path)
@@ -91,9 +92,10 @@ def render_sbatch(
     )
 
     if experiment.sequence == "ab":
+        ckpt_flag = "" if save_checkpoint else " --no-save-checkpoint"
         lines.append(
             f"cyber-steering abliterate {shlex.quote(config_str)} "
-            f"--output-dir {shlex.quote(output_str)}"
+            f"--output-dir {shlex.quote(output_str)}{ckpt_flag}"
         )
     else:
         lines.extend(
