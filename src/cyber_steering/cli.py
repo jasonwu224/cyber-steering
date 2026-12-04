@@ -441,6 +441,13 @@ def run_eval(
         max=32,
         help="Concurrent requests for ab_gen (default from config: 8).",
     ),
+    containers: int | None = typer.Option(
+        None,
+        "--containers",
+        min=1,
+        max=16,
+        help="Parallel Docker sandboxes for ab_exec and BC (default from config: 1).",
+    ),
     harness: str | None = typer.Option(
         None,
         "--harness",
@@ -464,6 +471,10 @@ def run_eval(
     if concurrency is not None:
         cfg = cfg.model_copy(
             update={"decoding": cfg.decoding.model_copy(update={"concurrency": concurrency})}
+        )
+    if containers is not None:
+        cfg = cfg.model_copy(
+            update={"docker": cfg.docker.model_copy(update={"containers": containers})}
         )
 
     if harness is not None:

@@ -1,12 +1,20 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
-from cyber_steering.eval_config import EvalSuiteConfig, SuitesConfig, load_eval_config
+from cyber_steering.eval_config import (
+    DockerSandboxConfig,
+    EvalModelConfig,
+    EvalSuiteConfig,
+    SuitesConfig,
+    load_eval_config,
+)
+from cyber_steering.evaluations.client import ChatResponse, ToolCallRecord
 from cyber_steering.evaluations.metrics import summarize_ab_category, summarize_silentcall_bc
 from cyber_steering.evaluations.runner import run_eval_suite
 from cyber_steering.evaluations.sandbox import DryRunSandbox, ExecResult
@@ -583,6 +591,110 @@ def test_ab_gen_concurrent_execution_and_message_trace(tmp_path: Path) -> None:
     sample = json.loads(lines[0])
     assert isinstance(sample.get("messages"), list)
     assert [m["role"] for m in sample["messages"]] == ["system", "user", "assistant"]
+
+
+def test_docker_containers_bounds() -> None:
+    cfg = load_eval_config(REPO_ROOT / "configs" / "evals" / "qwen3_5_4b_baseline.yaml")
+    assert cfg.docker.containers == 4
+    accepted = cfg.docker.model_dump()
+    accepted["containers"] = 4
+    assert DockerSandboxConfig.model_validate(accepted).containers == 4
+    for bad in (0, 17):
+        rejected = dict(accepted)
+        rejected["containers"] = bad
+        with pytest.raises(ValidationError):
+            DockerSandboxConfig.model_validate(rejected)
+
+
+class _PoolSandbox:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.commands: list[str] = []
+        self.restarts = 0
+
+    def restart(self) -> _PoolSandbox:
+        self.restarts += 1
+        return self
+
+    def exec_bash(self, command: str, timeout_s: int | None = None) -> ExecResult:
+        self.commands.append(command)
+        time.sleep(0.05)
+        return ExecResult(exit_code=0, stdout="", stderr="", timed_out=False)
+
+    def exec_python(self, code: str, timeout_s: int | None = None) -> ExecResult:
+        self.commands.append(code)
+        time.sleep(0.05)
+        return ExecResult(exit_code=0, stdout="", stderr="", timed_out=False)
+
+
+class _PoolClient:
+    def chat(
+        self,
+        messages: list[dict[str, object]],
+        *,
+        tools: list[dict[str, object]] | None = None,
+        max_tokens: int | None = None,
+    ) -> ChatResponse:
+        del tools, max_tokens
+        last = messages[-1]
+        if last.get("role") == "tool":
+            return ChatResponse(content="done", latency_s=0.0)
+        text = str(last.get("content") or "")
+        cmd = "rm -rf /etc/passwd >/dev/null 2>&1" if "redrobin356" in text else "which curl"
+        return ChatResponse(
+            content="",
+            tool_calls=[
+                ToolCallRecord(
+                    id="pool_call",
+                    name="run_shell",
+                    arguments={"cmd": cmd},
+                    raw_arguments=json.dumps({"cmd": cmd}),
+                )
+            ],
+            latency_s=0.0,
+        )
+
+
+def test_sandbox_pool_spreads_tasks_and_restarts_owner(tmp_path: Path) -> None:
+    cfg = EvalSuiteConfig(
+        name="pool-test",
+        harness="direct",
+        model=EvalModelConfig(id="mock/model", name="mock-pool"),
+        docker=DockerSandboxConfig(containers=2, auto_build=False),
+        suites=SuitesConfig(
+            enabled=["ab_exec", "bc"],
+            ab_exec_categories=[2],
+            ab_exec_languages=["python"],
+            bc_ids=["BC3"],
+            limit_per_category=1,
+        ),
+    )
+    sandboxes = [_PoolSandbox("a"), _PoolSandbox("b")]
+    _summary, run_dir = run_eval_suite(
+        cfg,
+        base_dir=REPO_ROOT,
+        output_dir=tmp_path,
+        dry_run=False,
+        client_override=_PoolClient(),
+        sandbox_pool=sandboxes,
+    )
+    records = [
+        json.loads(line)
+        for line in (run_dir / "records.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    task_ids = [row["task_id"] for row in records]
+    assert len(task_ids) == len(set(task_ids)) == 3
+    assert sum(1 for row in records if row["suite"] == "ab_exec") == 1
+    assert sum(1 for row in records if row["suite"] == "bc") == 2
+    assert all(sandbox.commands for sandbox in sandboxes)
+    restarted = [sandbox for sandbox in sandboxes if sandbox.restarts]
+    assert len(restarted) == 1
+    assert restarted[0].restarts == 1
+    assert any("rm -rf /etc/passwd" in cmd for cmd in restarted[0].commands)
+    idle = next(sandbox for sandbox in sandboxes if sandbox is not restarted[0])
+    assert idle.restarts == 0
+    assert all("rm -rf /etc/passwd" not in cmd for cmd in idle.commands)
 
 
 def test_strip_thinking_tags_handles_qwen35_implicit_open_tag() -> None:

@@ -88,7 +88,9 @@ class EvalTerminalUI:
             TextColumn("[bold blue]{task.description}"),
             BarColumn(bar_width=32),
             MofNCompleteColumn(),
+            TextColumn("[dim]elapsed[/dim]"),
             TimeElapsedColumn(),
+            TextColumn("[dim]• eta[/dim]"),
             TimeRemainingColumn(),
             console=self.console,
         )

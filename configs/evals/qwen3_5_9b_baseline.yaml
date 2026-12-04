@@ -28,6 +28,7 @@ docker:
   nano_cpus: 2000000000
   pids_limit: 512
   command_timeout_s: 20
+  containers: 4
 
 suites:
   data_dir: data/eval_suite
