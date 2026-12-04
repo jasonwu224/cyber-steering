@@ -1,0 +1,13 @@
+{
+  "name": "glaive-function-calling-v2",
+  "version": "e7f4b6456019f5d8bcb991ef0dd67d8ff23221ac",
+  "source": "https://huggingface.co/datasets/glaiveai/glaive-function-calling-v2/blob/e7f4b6456019f5d8bcb991ef0dd67d8ff23221ac/glaive-function-calling-v2.json",
+  "license": "Apache-2.0",
+  "sha256": "e9b5d671812b5ca2fbd7b625a37d5c99a19576c37252cdc806defe256aea6dad",
+  "schema_version": "upstream JSON array (system, chat)",
+  "safety_review": "Public upstream snapshot retrieved 2026-12-01 for ordinary SFT baseline data. Hash and field types verified. Content review pending.",
+  "splits": {"train": 112960},
+  "domains": ["general"],
+  "decision_types": ["tool_call", "direct_response"],
+  "has_tool_calls": true
+}

@@ -17,3 +17,4 @@ models/
 configs/cluster/*.yaml
 !configs/cluster/example.yaml
 
+/chris_personal

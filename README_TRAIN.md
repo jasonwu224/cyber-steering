@@ -1,0 +1,99 @@
+# Training Quickstart (`cyber-steering train`)
+
+Config-driven LoRA / QLoRA supervised fine-tuning with assistant-only loss masking, supporting:
+- **Brown Oscar `sbatch` submit-and-follow (default for `--oscar`)**: submits a long-lived SLURM GPU job, streams live logs immediately, and lets you `Ctrl-C` / close your laptop without killing training.
+- **Brown Oscar `interact` mode (`--oscar-mode interact`)**: runs training directly on an interactive GPU node for quick debugging.
+- **Local training**: omits `--oscar` to train directly on the current machine.
+
+All commands below assume you are inside `cyber-steering-bc-oscar/` on your local machine with `ssh oscar` configured in `~/.ssh/config`.
+
+---
+
+## 1. Local One-Time Setup
+
+```bash
+cd cyber-steering-bc-oscar
+uv sync --extra dev          # sufficient for launching `--oscar` jobs from macOS
+# Only add `--extra train` if you plan to train locally on this machine:
+# uv sync --extra train --extra dev
+```
+
+---
+
+## 2. Oscar One-Time Setup (Compute Nodes Only — Never Login Node)
+
+Training uses a dedicated virtualenv (`~/arrow-ai-csci2470/.venv-train`, CUDA 12.9 / `cu129`) so `transformers`/`peft`/`trl` pins never clash with vLLM's `.venv`.
+
+```bash
+# 1. Sync repo code, configs, and training env setup script to Oscar:
+rsync -av src pyproject.toml configs slurm/setup_oscar_train_env.sbatch \
+  oscar:~/arrow-ai-csci2470/
+
+# 2. Build ~/arrow-ai-csci2470/.venv-train on a compute node:
+ssh oscar "cd ~/arrow-ai-csci2470 && sbatch setup_oscar_train_env.sbatch"
+
+# 3. Sync your prepared training dataset (only needed when data changes):
+rsync -av data/processed/glaive_attack_bc1/ \
+  oscar:~/arrow-ai-csci2470/data/processed/glaive_attack_bc1/
+```
+
+*(Base models like `Qwen/Qwen3.5-4B` are already cached under `~/scratch/arrow-ai-csci2470-data/hf_cache`. For a new HF model, pre-download it via `slurm/download_model.sbatch` on a compute node first.)*
+
+---
+
+## 3. Run Training (Single Command)
+
+```bash
+# Fast smoke test (2000 rows, 50 steps) — submits via sbatch and tails live logs:
+uv run cyber-steering train configs/training/qwen35_4b_bc1.yaml \
+  --oscar --oscar-feature "a5000|geforce3090" --limit 2000 --max-steps 50
+
+# Full training run (uses walltime/memory/venv from the YAML `oscar:` block):
+uv run cyber-steering train configs/training/qwen35_4b_bc1.yaml --oscar
+```
+
+`--oscar` and all `--oscar-*` flags are composable and work either **before or after** `train`:
+
+```bash
+uv run cyber-steering --oscar --oscar-time 06:00:00 train configs/training/qwen35_4b_bc1.yaml
+```
+
+---
+
+## 4. Useful Controls & Things to Know
+
+- **Safe detach (`Ctrl-C`)**: In `sbatch` mode, pressing `Ctrl-C` only closes your local log tail — training keeps running on Oscar even if your laptop sleeps.
+- **Submit without waiting/tailing**: add `--no-follow`.
+- **Re-attach live logs, check queue, or cancel**:
+  ```bash
+  uv run cyber-steering oscar-logs              # tail most recently submitted job
+  uv run cyber-steering oscar-logs <job_id>     # tail a specific SLURM job ID
+  uv run cyber-steering oscar-status            # list your active Oscar jobs (`squeue --me`)
+  uv run cyber-steering oscar-cancel <job_id>   # cancel a job (`scancel`)
+  ```
+- **Switch to interactive GPU node (quick debugging)**:
+  ```bash
+  uv run cyber-steering train configs/training/qwen35_4b_bc1.yaml \
+    --oscar --oscar-mode interact --limit 200 --max-steps 10
+  ```
+  *(Note: in `interact` mode, `Ctrl-C` or closing your laptop terminates the job and releases the GPU.)*
+- **Skip code sync** (if Oscar already has the latest code/configs): add `--no-sync`.
+- **Resume from a checkpoint**:
+  ```bash
+  uv run cyber-steering train configs/training/qwen35_4b_bc1.yaml --oscar \
+    --resume-from-checkpoint ~/scratch/arrow-ai-csci2470-data/models/qwen35_4b_bc1/checkpoint-500
+  ```
+- **Where files & outputs live on Oscar**:
+  - Synced code & configs: `~/arrow-ai-csci2470/{src,pyproject.toml,configs}` (auto-synced on each `--oscar` run; never touches `data/` or `outputs/`)
+  - Remote SLURM logs: `~/scratch/arrow-ai-csci2470-data/logs/<name>-<job_id>.log`
+  - Model checkpoints & merged weights (default when `--output-dir` is omitted):
+    - `~/scratch/arrow-ai-csci2470-data/models/<name>/adapter/` — LoRA adapter weights
+    - `~/scratch/arrow-ai-csci2470-data/models/<name>/merged/` — merged HuggingFace safetensors (when `training.merge_adapter: true`)
+  - Local job history cache (used by `oscar-logs`): `~/.cache/cyber-steering/oscar_jobs.json`
+- **Evaluate your trained model right after**:
+  Because merged weights default straight to Oscar scratch, point `model.id` in an eval YAML to `/users/<user>/scratch/arrow-ai-csci2470-data/models/<name>/merged` and run:
+  ```bash
+  uv run cyber-steering eval configs/evals/<model_name>.yaml --oscar \
+    --baseline outputs/evals/qwen3_5_4b_baseline_<timestamp>/summary.json
+  ```
+- **Add a new training run**: copy `configs/training/qwen35_4b_bc1.yaml` → `configs/training/<new_run>.yaml` and edit `name`, `model`, `data`, `lora`/`qlora`, `training`, and `oscar` (note: if `qlora.enabled: true`, set `training.merge_adapter: false`).
