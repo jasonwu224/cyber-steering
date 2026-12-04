@@ -36,7 +36,7 @@ def test_oscar_config_loaded_from_baseline_yaml() -> None:
     assert cfg.oscar.mode == "interact"
     assert cfg.oscar.partition == "gpu"
     assert cfg.oscar.gpus == 1
-    assert cfg.oscar.walltime == "02:00:00"
+    assert cfg.oscar.walltime == "04:00:00"
     assert cfg.oscar.idle_shutdown_s == 300
     assert cfg.oscar.remote_project_dir == "~/arrow-ai-csci2470"
     assert cfg.oscar.remote_data_dir == "~/scratch/arrow-ai-csci2470-data"
@@ -418,6 +418,10 @@ def test_cli_eval_oscar_flags_and_stop_command(
         ],
     )
     assert res.exit_code == 0, res.output
+    assert "oscar" in res.output
+    assert "Containers" in res.output
+    assert "01:30:00" in res.output
+    assert "a5000" in res.output
     assert entered["entered"] is True
     assert entered["exited"] is True
     assert entered["host"] == "oscar-campus"

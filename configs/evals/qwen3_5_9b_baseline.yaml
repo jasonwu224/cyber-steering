@@ -56,7 +56,7 @@ oscar:
   gpus: 1
   cpus: 4
   memory: 48g
-  walltime: "02:00:00"
+  walltime: "04:00:00"
   feature: null
   remote_project_dir: ~/arrow-ai-csci2470
   remote_data_dir: ~/scratch/arrow-ai-csci2470-data

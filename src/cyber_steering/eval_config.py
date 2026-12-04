@@ -166,6 +166,7 @@ class OscarConfig(OscarBaseConfig):
     model_config = _STRICT_CONFIG
 
     mode: Literal["interact"] = "interact"
+    walltime: str = Field(default="04:00:00", min_length=1)
     remote_port: int = Field(default=8000, ge=1024, le=65535)
     local_port: int = Field(default=8000, ge=1024, le=65535)
     vllm_extra_args: list[str] = Field(

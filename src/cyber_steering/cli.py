@@ -14,6 +14,7 @@ from cyber_steering.eval_config import load_eval_config
 from cyber_steering.evaluations.oscar import OscarVLLMSession, stop_oscar_session
 from cyber_steering.evaluations.runner import run_eval_suite
 from cyber_steering.evaluations.sandbox import build_sandbox_image
+from cyber_steering.evaluations.ui import print_eval_banner, print_train_banner
 from cyber_steering.evaluations.viewer import serve_trace_viewer
 from cyber_steering.oscar import (
     OscarBaseConfig,
@@ -352,15 +353,27 @@ def run_train(
         follow=follow,
     )
 
+    if output_dir is not None:
+        shown_output = str(output_dir)
+        remote_output_dir: str | None = shown_output
+    elif use_oscar and not cfg.training.output_dir.startswith(("~", "/")):
+        shown_output = f"{oscar_cfg.remote_data_dir.rstrip('/')}/models/{cfg.name}"
+        remote_output_dir = shown_output
+    else:
+        shown_output = cfg.training.output_dir
+        remote_output_dir = None
+    print_train_banner(
+        cfg,
+        oscar_cfg=oscar_cfg,
+        use_oscar=use_oscar,
+        limit=limit,
+        max_steps=max_steps,
+        output_dir=shown_output,
+    )
+
     if use_oscar:
         local_root = Path.cwd()
         remote_config = _to_remote_config_arg(config, local_root=local_root)
-        if output_dir is not None:
-            remote_output_dir: str | None = str(output_dir)
-        elif not cfg.training.output_dir.startswith(("~", "/")):
-            remote_output_dir = f"{oscar_cfg.remote_data_dir.rstrip('/')}/models/{cfg.name}"
-        else:
-            remote_output_dir = None
 
         remote_cmd = _build_remote_train_command(
             remote_config,
@@ -495,6 +508,7 @@ def run_eval(
         keep_alive=keep_alive,
     )
     cfg = cfg.model_copy(update={"oscar": resolved_oscar})
+    print_eval_banner(cfg, use_oscar=use_oscar, limit=limit, dry_run=dry_run)
 
     if use_oscar and not dry_run:
         log_dir = (output_dir or Path(cfg.output_dir)).resolve()
