@@ -66,8 +66,9 @@ uv run cyber-steering --oscar --oscar-time 06:00:00 train configs/training/qwen3
 - **Submit without waiting/tailing**: add `--no-follow`.
 - **Re-attach live logs, check queue, or cancel**:
   ```bash
-  uv run cyber-steering oscar-logs              # tail most recently submitted job
+  uv run cyber-steering oscar-logs              # sync every cached job, then tail one
   uv run cyber-steering oscar-logs <job_id>     # tail a specific SLURM job ID
+  uv run cyber-steering oscar-logs --verbose    # also copy the remote logs directory
   uv run cyber-steering oscar-status            # list your active Oscar jobs (`squeue --me`)
   uv run cyber-steering oscar-cancel <job_id>   # cancel a job (`scancel`)
   ```

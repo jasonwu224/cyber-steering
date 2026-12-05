@@ -71,10 +71,11 @@ Pick a model + run in the top bar (or hit `↻ Refresh` for new runs), filter by
 
 ## 5. Useful Controls & Results
 
-- **Reattach to an `sbatch` log.** `oscar-logs` tails the SLURM log from the start, then follows new lines. With no ID it uses the latest job this machine submitted (`~/.cache/cyber-steering/oscar_jobs.json`). Pass an ID from the submit line or from `oscar-status` if that file is not on this Mac:
+- **Reattach to an `sbatch` log.** `oscar-logs` tails the SLURM log from the start, then follows new lines. With no ID it copies results for every job this machine submitted (`~/.cache/cyber-steering/oscar_jobs.json`). If more than one is cached and you are in a terminal, it asks which log to follow; otherwise it follows the newest. Pass an ID to sync and follow only that job:
   ```bash
-  uv run cyber-steering oscar-logs            # live tail
+  uv run cyber-steering oscar-logs            # sync all cached jobs, then follow one
   uv run cyber-steering oscar-logs 1234567
+  uv run cyber-steering oscar-logs --verbose  # also copy ~/scratch/.../logs into outputs/oscar-logs
   uv run cyber-steering oscar-status          # squeue --me
   uv run cyber-steering oscar-cancel 1234567  # this kills the job
   ```

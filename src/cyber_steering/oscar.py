@@ -37,6 +37,7 @@ OscarMode = Literal["interact", "sbatch"]
 NODE_SENTINEL_PREFIX = "__CYBER_STEERING_NODE__="
 CMD_EXIT_SENTINEL_PREFIX = "__CYBER_STEERING_EXIT__="
 DEFAULT_JOBS_PATH = Path.home() / ".cache" / "cyber-steering" / "oscar_jobs.json"
+OSCAR_LOGS_LOCAL_DIR = Path("outputs") / "oscar-logs"
 TERMINAL_SLURM_STATES = frozenset(
     {
         "COMPLETED",
@@ -391,6 +392,66 @@ def resolve_oscar_job(
         if str(entry.get("job_id")) == str(job_id):
             return entry
     return None
+
+
+def dedupe_oscar_jobs(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Latest cache entry per job id, oldest first.
+
+    A repeated job id keeps the later record and is ordered by that later write,
+    so the last item is the most recently recorded job.
+    """
+    latest: dict[str, dict[str, Any]] = {}
+    for entry in jobs:
+        job_id = str(entry.get("job_id") or "")
+        if job_id:
+            latest[job_id] = entry
+    seen: set[str] = set()
+    newest_first: list[dict[str, Any]] = []
+    for entry in reversed(jobs):
+        job_id = str(entry.get("job_id") or "")
+        if not job_id or job_id in seen:
+            continue
+        seen.add(job_id)
+        newest_first.append(latest[job_id])
+    newest_first.reverse()
+    return newest_first
+
+
+def remote_logs_dir(log_path: str) -> str | None:
+    """Parent directory of a remote SLURM log path.
+
+    ``~/scratch/.../logs/name-123.log`` stays unexpanded so rsync still sees ``~``.
+    A bare filename has no directory and returns None.
+    """
+    text = log_path.strip()
+    if not text:
+        return None
+    parent = str(Path(text).parent)
+    if parent in ("", "."):
+        return None
+    return parent
+
+
+def oscar_queue_states(
+    host: str,
+    *,
+    sock_path: Path | None = None,
+) -> dict[str, str]:
+    """Map job id to SLURM state from one ``squeue --me``. Empty if the query fails."""
+    res = subprocess.run(
+        [*_ssh_ctl(sock_path), host, "squeue --me -h -o '%i %T'"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        return {}
+    states: dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            states[parts[0]] = parts[1]
+    return states
 
 
 def lookup_remote_log_path(
@@ -849,8 +910,11 @@ def pull_from_oscar(
     local_dir: Path,
     sock_path: Path | None = None,
     echo: bool = True,
-) -> None:
-    """Copy a remote directory to ``local_dir``. A missing remote dir is a warning, not an error."""
+) -> bool:
+    """Copy a remote directory to ``local_dir``.
+
+    A missing remote dir is a warning, not an error. Returns False when rsync fails.
+    """
     local_dir.mkdir(parents=True, exist_ok=True)
     cmd = ["rsync", "-az"]
     if sock_path is not None:
@@ -859,11 +923,40 @@ def pull_from_oscar(
     if echo:
         print(f"[oscar] Pulling results to {local_dir}", flush=True)
     res = subprocess.run(cmd, check=False)
-    if res.returncode != 0 and echo:
-        print(
-            f"[oscar] Results not pulled (remote dir may not exist yet): {remote_dir}",
-            flush=True,
-        )
+    if res.returncode != 0:
+        if echo:
+            print(
+                f"[oscar] Results not pulled (remote dir may not exist yet): {remote_dir}",
+                flush=True,
+            )
+        return False
+    return True
+
+
+def pull_oscar_logs_dir(
+    cfg: OscarBaseConfig,
+    *,
+    remote_dir: str,
+    local_dir: Path | None = None,
+    sock_path: Path | None = None,
+    echo: bool = True,
+) -> None:
+    """Copy one remote SLURM logs directory into ``outputs/oscar-logs``.
+
+    Raises ``RuntimeError`` when rsync fails so the caller can report it and keep going.
+    """
+    destination = OSCAR_LOGS_LOCAL_DIR if local_dir is None else local_dir
+    if echo:
+        print(f"[oscar] Pulling logs to {destination}", flush=True)
+    ok = pull_from_oscar(
+        cfg,
+        remote_dir=remote_dir,
+        local_dir=destination,
+        sock_path=sock_path,
+        echo=False,
+    )
+    if not ok:
+        raise RuntimeError(f"Logs not pulled (remote dir may not exist yet): {remote_dir}")
 
 
 def run_on_oscar(

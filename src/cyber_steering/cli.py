@@ -41,13 +41,19 @@ from cyber_steering.evaluations.ui import (
 )
 from cyber_steering.evaluations.viewer import serve_trace_viewer
 from cyber_steering.oscar import (
+    OSCAR_LOGS_LOCAL_DIR,
     OscarBaseConfig,
     cancel_oscar_job,
     close_control_master,
+    dedupe_oscar_jobs,
     follow_oscar_job,
+    load_oscar_jobs,
     lookup_remote_log_path,
     oscar_job_status,
+    oscar_queue_states,
     pull_from_oscar,
+    pull_oscar_logs_dir,
+    remote_logs_dir,
     resolve_oscar_job,
     run_on_oscar,
     start_control_master,
@@ -808,115 +814,256 @@ def eval_view(
     serve_trace_viewer(output_dir, port=port, open_browser=not no_open)
 
 
+def _oscar_job_host(entry: dict[str, Any] | None, override: str | None) -> str:
+    if override:
+        return override
+    if entry is not None and entry.get("host"):
+        return str(entry["host"])
+    return "oscar"
+
+
+def _hosts_for_entries(entries: list[dict[str, Any]], override: str | None) -> list[str]:
+    if override:
+        return [override]
+    hosts: list[str] = []
+    for entry in entries:
+        host = _oscar_job_host(entry, None)
+        if host not in hosts:
+            hosts.append(host)
+    return hosts or ["oscar"]
+
+
+def _log_dir_targets(entries: list[dict[str, Any]], override: str | None) -> list[tuple[str, str]]:
+    """Distinct ``(host, remote logs dir)`` pairs, first-seen order."""
+    seen: set[tuple[str, str]] = set()
+    targets: list[tuple[str, str]] = []
+    for entry in entries:
+        remote = remote_logs_dir(str(entry.get("log_path") or ""))
+        if remote is None:
+            continue
+        key = (_oscar_job_host(entry, override), remote)
+        if key in seen:
+            continue
+        seen.add(key)
+        targets.append(key)
+    return targets
+
+
+def _choose_oscar_log_job(
+    entries: list[dict[str, Any]],
+    states_by_host: dict[str, dict[str, str]],
+    *,
+    host_override: str | None,
+    interactive: bool,
+) -> dict[str, Any]:
+    """Pick the job whose log to follow. Newest is last in ``entries``."""
+    if len(entries) == 1 or not interactive:
+        return entries[-1]
+    newest_first = list(reversed(entries))
+    print("[oscar] Choose a job log to follow:", flush=True)
+    for index, entry in enumerate(newest_first, start=1):
+        host = _oscar_job_host(entry, host_override)
+        job_id = str(entry.get("job_id") or "")
+        name = str(entry.get("job_name") or "job")
+        state = states_by_host.get(host, {}).get(job_id, "not queued")
+        print(f"  {index}) {job_id}  {name}  {state}", flush=True)
+    while True:
+        choice = typer.prompt("Job number", default=1, type=int)
+        if 1 <= choice <= len(newest_first):
+            return newest_first[choice - 1]
+        print(f"Enter a number from 1 to {len(newest_first)}.", flush=True)
+
+
 @app.command("oscar-logs")
 def oscar_logs(
     ctx: typer.Context,
     job_id: str | None = typer.Argument(
         None,
-        help="SLURM job ID to follow (defaults to the most recently submitted job).",
+        help=(
+            "SLURM job ID to follow. With no ID, sync every cached job, "
+            "then follow one (prompt when several are cached)."
+        ),
+    ),
+    verbose: bool = typer.Option(
+        False,
+        "--verbose",
+        help=(
+            "Also copy the HPC data-dir logs directory into outputs/oscar-logs "
+            "(already gitignored via outputs/)."
+        ),
     ),
     oscar_host: OscarHostOpt = None,
 ) -> None:
     """Re-attach live log tailing to a Brown Oscar `sbatch` job (Ctrl-C detaches safely).
 
-    Fully remote eval jobs also copy their result directory to the laptop: once up
-    front, about every 30 seconds while the tail is attached, and once more when
-    the follow returns. In a terminal that copy drives the same Rich progress panel
-    as a local eval, with the SLURM log in the vLLM pane. A missing remote directory
-    does not stop the log tail. Train jobs stay a plain log tail.
+    With no job ID, copy results for every cached sbatch job, then follow one log.
+    A terminal prompts when more than one job is cached; otherwise the newest job
+    is followed. Pass a job ID to sync and follow only that job.
+
+    ``--verbose`` also copies the remote data-dir logs folder into ``outputs/oscar-logs``.
+    That copy runs once up front, about every 30 seconds while the tail is attached,
+    and once more when the follow returns.
+
+    Fully remote eval jobs copy their result directory on the same schedule. In a
+    terminal that copy drives the same Rich progress panel as a local eval, with the
+    SLURM log in the vLLM pane. A missing remote directory does not stop the log tail.
+    Train jobs stay a plain log tail.
     """
     root = ctx.obj if isinstance(ctx.obj, OscarCliOverrides) else OscarCliOverrides()
-    entry = resolve_oscar_job(job_id)
-    if entry is None and job_id is None:
-        typer.echo(
-            "No cached Oscar sbatch jobs found. Pass a job ID: "
-            "`cyber-steering oscar-logs <job_id>`.",
-            err=True,
-        )
-        raise typer.Exit(code=1)
+    host_override = oscar_host or root.host
+    if job_id is None:
+        entries = dedupe_oscar_jobs(load_oscar_jobs())
+        if not entries:
+            typer.echo(
+                "No cached Oscar sbatch jobs found. Pass a job ID: "
+                "`cyber-steering oscar-logs <job_id>`.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+    else:
+        found = resolve_oscar_job(job_id)
+        entries = [found] if found is not None else []
 
-    target_job_id = str(entry["job_id"]) if entry is not None else str(job_id)
-    host = (
-        oscar_host
-        or root.host
-        or (str(entry["host"]) if entry is not None and entry.get("host") else "oscar")
-    )
-    results_remote = str(entry.get("results_remote") or "") if entry is not None else ""
-    results_local = str(entry.get("results_local") or "") if entry is not None else ""
-    linked = bool(results_remote and results_local)
-    use_panel = linked and _stdout_is_tty()
-    local_run = Path(results_local) if linked else None
+    hosts = _hosts_for_entries(entries, host_override)
+    sockets: dict[str, Path | None] = {}
     seen_task_ids: set[str] = set()
     log_lines: deque[str] = deque(maxlen=50)
     log_lock = threading.Lock()
     panel: dict[str, EvalTerminalUI] = {}
-    sock_path = start_control_master(host, echo=True)
     rc = 0
 
-    def note_sync_failure(exc: Exception) -> None:
-        message = f"[oscar] Result sync failed: {exc}"
-        if use_panel:
+    def report_sync_failure(exc: Exception, *, kind: str, to_panel: bool) -> None:
+        message = f"[oscar] {kind} sync failed: {exc}"
+        if to_panel:
             with log_lock:
                 log_lines.append(message)
             return
         print(message, flush=True)
 
-    def sync_results(*, echo: bool) -> None:
-        if not linked or local_run is None:
-            return
-        try:
-            pull_from_oscar(
-                OscarBaseConfig(host=host),
-                remote_dir=results_remote,
-                local_dir=local_run,
-                sock_path=sock_path,
-                echo=echo and not use_panel,
-            )
-        except Exception as exc:
-            note_sync_failure(exc)
-
-    def replay(ui: EvalTerminalUI) -> None:
-        if local_run is None:
-            return
-        try:
-            records = _load_existing_records(local_run / "records.jsonl")
-        except (OSError, json.JSONDecodeError):
-            return
-        apply_new_eval_records(ui, records, seen_task_ids)
-
-    def on_log_line(line: str) -> None:
-        clean = strip_ansi(line)
-        with log_lock:
-            log_lines.append(clean)
-        total = parse_eval_total_tasks(clean)
-        ui = panel.get("ui")
-        if total is None or ui is None:
-            return
-        try:
-            ui.set_total(total)
-        except Exception:
-            return
-
-    def log_tail(limit: int) -> list[str]:
-        with log_lock:
-            lines = list(log_lines)
-        return lines[-limit:]
-
     try:
+        for host_name in hosts:
+            sockets[host_name] = start_control_master(host_name, echo=True)
+
+        def pull_results(entry: dict[str, Any], *, echo: bool, to_panel: bool) -> None:
+            remote = str(entry.get("results_remote") or "")
+            local = str(entry.get("results_local") or "")
+            if not remote or not local:
+                return
+            job_host = _oscar_job_host(entry, host_override)
+            try:
+                pull_from_oscar(
+                    OscarBaseConfig(host=job_host),
+                    remote_dir=remote,
+                    local_dir=Path(local),
+                    sock_path=sockets[job_host],
+                    echo=echo and not to_panel,
+                )
+            except Exception as exc:
+                report_sync_failure(exc, kind="Result", to_panel=to_panel)
+
+        def pull_logs(job_host: str, remote_dir: str, *, echo: bool, to_panel: bool) -> None:
+            try:
+                pull_oscar_logs_dir(
+                    OscarBaseConfig(host=job_host),
+                    remote_dir=remote_dir,
+                    local_dir=OSCAR_LOGS_LOCAL_DIR,
+                    sock_path=sockets[job_host],
+                    echo=echo and not to_panel,
+                )
+            except Exception as exc:
+                report_sync_failure(exc, kind="Log", to_panel=to_panel)
+
+        for entry in entries:
+            pull_results(entry, echo=True, to_panel=False)
+
+        pulled_logs: set[tuple[str, str]] = set()
+        if verbose:
+            for log_host, remote_dir in _log_dir_targets(entries, host_override):
+                pull_logs(log_host, remote_dir, echo=True, to_panel=False)
+                pulled_logs.add((log_host, remote_dir))
+
+        if job_id is None:
+            interactive = len(entries) > 1 and _stdout_is_tty()
+            states_by_host: dict[str, dict[str, str]] = {}
+            if interactive:
+                for queued_host, queued_sock in sockets.items():
+                    states_by_host[queued_host] = oscar_queue_states(
+                        queued_host, sock_path=queued_sock
+                    )
+            chosen: dict[str, Any] | None = _choose_oscar_log_job(
+                entries,
+                states_by_host,
+                host_override=host_override,
+                interactive=interactive,
+            )
+        else:
+            chosen = entries[0] if entries else None
+
+        follow_host = _oscar_job_host(chosen, host_override)
+        for extra_host in list(sockets):
+            if extra_host != follow_host:
+                close_control_master(extra_host, sockets.pop(extra_host))
+        sock_path = sockets[follow_host]
+        target_job_id = str(chosen["job_id"]) if chosen is not None else str(job_id)
+        results_remote = str(chosen.get("results_remote") or "") if chosen is not None else ""
+        results_local = str(chosen.get("results_local") or "") if chosen is not None else ""
+        linked = bool(results_remote and results_local)
+        use_panel = linked and _stdout_is_tty()
+        local_run = Path(results_local) if linked else None
+
+        def replay(ui: EvalTerminalUI) -> None:
+            if local_run is None:
+                return
+            try:
+                records = _load_existing_records(local_run / "records.jsonl")
+            except (OSError, json.JSONDecodeError):
+                return
+            apply_new_eval_records(ui, records, seen_task_ids)
+
+        def on_log_line(line: str) -> None:
+            clean = strip_ansi(line)
+            with log_lock:
+                log_lines.append(clean)
+            total = parse_eval_total_tasks(clean)
+            ui = panel.get("ui")
+            if total is None or ui is None:
+                return
+            try:
+                ui.set_total(total)
+            except Exception:
+                return
+
+        def log_tail(limit: int) -> list[str]:
+            with log_lock:
+                return list(log_lines)[-limit:]
+
         log_path = (
-            str(entry["log_path"])
-            if entry is not None and entry.get("log_path")
-            else lookup_remote_log_path(host, target_job_id, sock_path=sock_path)
+            str(chosen["log_path"])
+            if chosen is not None and chosen.get("log_path")
+            else lookup_remote_log_path(follow_host, target_job_id, sock_path=sock_path)
         )
         if not log_path:
             typer.echo(
-                f"Could not determine log path for job {target_job_id} on {host}.",
+                f"Could not determine log path for job {target_job_id} on {follow_host}.",
                 err=True,
             )
             raise typer.Exit(code=1)
-        if linked:
-            sync_results(echo=True)
-        else:
+
+        logs_remote = remote_logs_dir(log_path) if verbose else None
+        if logs_remote and (follow_host, logs_remote) not in pulled_logs:
+            pull_logs(follow_host, logs_remote, echo=True, to_panel=False)
+
+        def sync_results(*, echo: bool) -> None:
+            if chosen is None:
+                return
+            pull_results(chosen, echo=echo, to_panel=use_panel)
+
+        def sync_logs(*, echo: bool) -> None:
+            if not logs_remote:
+                return
+            pull_logs(follow_host, logs_remote, echo=echo, to_panel=use_panel)
+
+        if not linked:
             print(
                 "[oscar] No result directory is linked to this job. Tailing the log only.",
                 flush=True,
@@ -928,7 +1075,7 @@ def oscar_logs(
             )
             summary: dict[str, Any] | None = None
             with EvalTerminalUI(
-                model_name=str(entry.get("job_name") or "eval") if entry else "eval",
+                model_name=str(chosen.get("job_name") or "eval") if chosen else "eval",
                 total_tasks=1,
                 vllm_log_tail=log_tail,
             ) as ui:
@@ -937,11 +1084,12 @@ def oscar_logs(
 
                 def refresh() -> None:
                     sync_results(echo=False)
+                    sync_logs(echo=False)
                     replay(ui)
 
                 try:
                     rc = follow_oscar_job(
-                        host,
+                        follow_host,
                         target_job_id,
                         log_path,
                         sock_path=sock_path,
@@ -962,20 +1110,30 @@ def oscar_logs(
             if summary is not None:
                 ui.print_summary(summary, str(local_run))
         else:
+
+            def tick() -> None:
+                if linked:
+                    sync_results(echo=False)
+                if logs_remote:
+                    sync_logs(echo=False)
+
             try:
                 rc = follow_oscar_job(
-                    host,
+                    follow_host,
                     target_job_id,
                     log_path,
                     sock_path=sock_path,
                     echo=True,
-                    on_tick=(lambda: sync_results(echo=False)) if linked else None,
+                    on_tick=tick if linked or logs_remote else None,
                 )
             finally:
                 if linked:
                     sync_results(echo=True)
+                if logs_remote:
+                    sync_logs(echo=True)
     finally:
-        close_control_master(host, sock_path)
+        for open_host, open_sock in sockets.items():
+            close_control_master(open_host, open_sock)
     if rc != 0:
         raise typer.Exit(code=rc)
 

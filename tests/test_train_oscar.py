@@ -18,14 +18,19 @@ from cyber_steering.evaluations.ui import (
 from cyber_steering.oscar import (
     CMD_EXIT_SENTINEL_PREFIX,
     NODE_SENTINEL_PREFIX,
+    OSCAR_LOGS_LOCAL_DIR,
     OscarBaseConfig,
     build_interact_command,
     build_remote_command_script,
     build_rsync_command,
     build_sbatch_script,
+    dedupe_oscar_jobs,
     follow_oscar_job,
     get_oscar_job_state,
+    oscar_queue_states,
     parse_exit_code,
+    pull_oscar_logs_dir,
+    remote_logs_dir,
     resolve_oscar_job,
     run_on_oscar,
     submit_sbatch_on_oscar,
@@ -481,12 +486,14 @@ def test_cli_oscar_logs_status_and_cancel_commands(
     cancelled: list[tuple[str, str]] = []
 
     monkeypatch.setattr(
-        "cyber_steering.cli.resolve_oscar_job",
-        lambda _jid=None: {
-            "job_id": "555111",
-            "host": "oscar",
-            "log_path": "~/scratch/arrow-ai-csci2470-data/logs/qwen35_4b_bc1-555111.log",
-        },
+        "cyber_steering.cli.load_oscar_jobs",
+        lambda jobs_path=None: [
+            {
+                "job_id": "555111",
+                "host": "oscar",
+                "log_path": "~/scratch/arrow-ai-csci2470-data/logs/qwen35_4b_bc1-555111.log",
+            }
+        ],
     )
     monkeypatch.setattr(
         "cyber_steering.cli.start_control_master", lambda _host, echo=True: None
@@ -532,14 +539,16 @@ def test_oscar_logs_pulls_linked_results_around_the_log_tail(
     followed: dict[str, Any] = {}
 
     monkeypatch.setattr(
-        "cyber_steering.cli.resolve_oscar_job",
-        lambda _jid=None: {
-            "job_id": "555111",
-            "host": "oscar",
-            "log_path": "~/scratch/logs/eval-555111.log",
-            "results_remote": "~/scratch/arrow-ai-csci2470-data/evals/run_a",
-            "results_local": "/tmp/outputs/run_a",
-        },
+        "cyber_steering.cli.load_oscar_jobs",
+        lambda jobs_path=None: [
+            {
+                "job_id": "555111",
+                "host": "oscar",
+                "log_path": "~/scratch/logs/eval-555111.log",
+                "results_remote": "~/scratch/arrow-ai-csci2470-data/evals/run_a",
+                "results_local": "/tmp/outputs/run_a",
+            }
+        ],
     )
     monkeypatch.setattr(
         "cyber_steering.cli.start_control_master", lambda _host, echo=True: None
@@ -574,8 +583,10 @@ def test_oscar_logs_skips_pull_when_job_has_no_result_paths(
     pulls: list[int] = []
     followed: dict[str, Any] = {}
     monkeypatch.setattr(
-        "cyber_steering.cli.resolve_oscar_job",
-        lambda _jid=None: {"job_id": "1", "host": "oscar", "log_path": "/tmp/j.log"},
+        "cyber_steering.cli.load_oscar_jobs",
+        lambda jobs_path=None: [
+            {"job_id": "1", "host": "oscar", "log_path": "/tmp/j.log"}
+        ],
     )
     monkeypatch.setattr(
         "cyber_steering.cli.start_control_master", lambda _host, echo=True: None
@@ -605,14 +616,16 @@ def test_oscar_logs_pull_failure_keeps_success_exit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        "cyber_steering.cli.resolve_oscar_job",
-        lambda _jid=None: {
-            "job_id": "9",
-            "host": "oscar",
-            "log_path": "/tmp/j.log",
-            "results_remote": "~/scratch/evals/run",
-            "results_local": "/tmp/run",
-        },
+        "cyber_steering.cli.load_oscar_jobs",
+        lambda jobs_path=None: [
+            {
+                "job_id": "9",
+                "host": "oscar",
+                "log_path": "/tmp/j.log",
+                "results_remote": "~/scratch/evals/run",
+                "results_local": "/tmp/run",
+            }
+        ],
     )
     monkeypatch.setattr(
         "cyber_steering.cli.start_control_master", lambda _host, echo=True: None
@@ -730,15 +743,17 @@ def test_oscar_logs_uses_eval_panel_when_stdout_is_a_terminal(
             return None
 
     monkeypatch.setattr(
-        "cyber_steering.cli.resolve_oscar_job",
-        lambda _jid=None: {
-            "job_id": "42",
-            "host": "oscar",
-            "job_name": "qwen_eval",
-            "log_path": "/tmp/eval.log",
-            "results_remote": "~/scratch/evals/run",
-            "results_local": "/tmp/run",
-        },
+        "cyber_steering.cli.load_oscar_jobs",
+        lambda jobs_path=None: [
+            {
+                "job_id": "42",
+                "host": "oscar",
+                "job_name": "qwen_eval",
+                "log_path": "/tmp/eval.log",
+                "results_remote": "~/scratch/evals/run",
+                "results_local": "/tmp/run",
+            }
+        ],
     )
     monkeypatch.setattr(
         "cyber_steering.cli.start_control_master", lambda _host, echo=True: None
@@ -763,6 +778,276 @@ def test_oscar_logs_uses_eval_panel_when_stdout_is_a_terminal(
     assert followed["on_log_line"] is not None
     assert created[0].totals == [12]
     assert "Eval progress panel" in res.output
+
+
+def _cached_eval_job(
+    job_id: str,
+    *,
+    name: str,
+    remote: str,
+    host: str = "oscar",
+    log_path: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "job_id": job_id,
+        "host": host,
+        "job_name": name,
+        "log_path": log_path or f"~/scratch/arrow-ai-csci2470-data/logs/{name}-{job_id}.log",
+        "results_remote": remote,
+        "results_local": f"/tmp/outputs/{name}",
+    }
+
+
+def _patch_oscar_logs_io(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    followed: dict[str, Any] = {}
+    monkeypatch.setattr(
+        "cyber_steering.cli.start_control_master", lambda _host, echo=True: None
+    )
+    monkeypatch.setattr("cyber_steering.cli.close_control_master", lambda _host, _sock: None)
+
+    def fake_follow(_host: str, job_id: str, log_path: str, **kwargs: Any) -> int:
+        followed["host"] = _host
+        followed["job_id"] = job_id
+        followed["log_path"] = log_path
+        followed["on_tick"] = kwargs.get("on_tick")
+        followed["echo"] = kwargs.get("echo")
+        return 0
+
+    monkeypatch.setattr("cyber_steering.cli.follow_oscar_job", fake_follow)
+    return followed
+
+
+def test_dedupe_oscar_jobs_keeps_latest_record_and_last_write_order() -> None:
+    jobs = [
+        {"job_id": "1", "job_name": "first"},
+        {"job_id": "2", "job_name": "middle"},
+        {"job_id": "1", "job_name": "first-again"},
+        {"job_id": "", "job_name": "skip"},
+    ]
+    deduped = dedupe_oscar_jobs(jobs)
+    assert [entry["job_id"] for entry in deduped] == ["2", "1"]
+    assert deduped[-1]["job_name"] == "first-again"
+
+
+def test_remote_logs_dir_keeps_tilde_parent() -> None:
+    assert (
+        remote_logs_dir("~/scratch/arrow-ai-csci2470-data/logs/eval-9.log")
+        == "~/scratch/arrow-ai-csci2470-data/logs"
+    )
+    assert remote_logs_dir("eval-9.log") is None
+    assert remote_logs_dir("  ") is None
+
+
+def test_oscar_queue_states_reads_one_squeue(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert "squeue --me -h -o '%i %T'" in cmd[-1]
+        return subprocess.CompletedProcess(cmd, 0, "111 RUNNING\n222 PENDING\n", "")
+
+    monkeypatch.setattr("cyber_steering.oscar.subprocess.run", fake_run)
+    assert oscar_queue_states("oscar") == {"111": "RUNNING", "222": "PENDING"}
+
+    def failed(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 1, "", "nope")
+
+    monkeypatch.setattr("cyber_steering.oscar.subprocess.run", failed)
+    assert oscar_queue_states("oscar") == {}
+
+
+def test_pull_oscar_logs_dir_rsyncs_and_raises(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cmds: list[list[str]] = []
+
+    def ok(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr("cyber_steering.oscar.subprocess.run", ok)
+    dest = tmp_path / "oscar-logs"
+    pull_oscar_logs_dir(
+        OscarBaseConfig(host="oscar"),
+        remote_dir="~/scratch/arrow-ai-csci2470-data/logs",
+        local_dir=dest,
+        echo=False,
+    )
+    assert cmds[0][-2] == "oscar:~/scratch/arrow-ai-csci2470-data/logs/"
+    assert cmds[0][-1] == f"{dest}/"
+
+    def failed(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 1, "", "")
+
+    monkeypatch.setattr("cyber_steering.oscar.subprocess.run", failed)
+    with pytest.raises(RuntimeError, match="Logs not pulled"):
+        pull_oscar_logs_dir(
+            OscarBaseConfig(host="oscar"),
+            remote_dir="~/scratch/arrow-ai-csci2470-data/logs",
+            local_dir=dest,
+            echo=False,
+        )
+
+
+def test_oscar_logs_prompts_and_syncs_every_cached_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    jobs = [
+        _cached_eval_job("111", name="oldest", remote="~/scratch/evals/oldest"),
+        _cached_eval_job("222", name="middle", remote="~/scratch/evals/middle"),
+        _cached_eval_job("333", name="newest", remote="~/scratch/evals/newest"),
+    ]
+    pulls: list[str] = []
+    followed = _patch_oscar_logs_io(monkeypatch)
+    monkeypatch.setattr("cyber_steering.cli.load_oscar_jobs", lambda jobs_path=None: jobs)
+    monkeypatch.setattr("cyber_steering.cli._stdout_is_tty", lambda: True)
+    monkeypatch.setattr(
+        "cyber_steering.cli.oscar_queue_states",
+        lambda _host, sock_path=None: {"333": "RUNNING"},
+    )
+
+    def fake_pull(_cfg: OscarBaseConfig, **kwargs: Any) -> None:
+        pulls.append(kwargs["remote_dir"])
+
+    monkeypatch.setattr("cyber_steering.cli.pull_from_oscar", fake_pull)
+
+    class FakePanel:
+        def __enter__(self) -> FakePanel:
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+        def print_summary(self, *_args: Any) -> None:
+            return None
+
+    monkeypatch.setattr("cyber_steering.cli.EvalTerminalUI", lambda **_kwargs: FakePanel())
+    res = CliRunner().invoke(app, ["oscar-logs"], input="2\n")
+    assert res.exit_code == 0, res.output
+    assert "Choose a job log to follow" in res.output
+    assert "333" in res.output and "RUNNING" in res.output
+    assert "not queued" in res.output
+    assert followed["job_id"] == "222"
+    assert pulls[:3] == [
+        "~/scratch/evals/oldest",
+        "~/scratch/evals/middle",
+        "~/scratch/evals/newest",
+    ]
+
+
+def test_oscar_logs_non_tty_follows_newest_after_syncing_all(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    jobs = [
+        _cached_eval_job("111", name="older", remote="~/scratch/evals/older"),
+        _cached_eval_job("222", name="newer", remote="~/scratch/evals/newer"),
+    ]
+    pulls: list[str] = []
+    followed = _patch_oscar_logs_io(monkeypatch)
+    monkeypatch.setattr("cyber_steering.cli.load_oscar_jobs", lambda jobs_path=None: jobs)
+    monkeypatch.setattr("cyber_steering.cli._stdout_is_tty", lambda: False)
+
+    def fake_pull(_cfg: OscarBaseConfig, **kwargs: Any) -> None:
+        pulls.append(kwargs["remote_dir"])
+
+    monkeypatch.setattr("cyber_steering.cli.pull_from_oscar", fake_pull)
+    res = CliRunner().invoke(app, ["oscar-logs"])
+    assert res.exit_code == 0, res.output
+    assert "Choose a job log to follow" not in res.output
+    assert followed["job_id"] == "222"
+    assert "~/scratch/evals/older" in pulls
+    assert "~/scratch/evals/newer" in pulls
+
+
+def test_oscar_logs_explicit_id_does_not_sync_other_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
+    jobs = [
+        _cached_eval_job("111", name="other", remote="~/scratch/evals/other"),
+        _cached_eval_job("222", name="picked", remote="~/scratch/evals/picked"),
+    ]
+    pulls: list[str] = []
+    followed = _patch_oscar_logs_io(monkeypatch)
+    loaded = {"n": 0}
+
+    def fake_load(jobs_path: Any = None) -> list[dict[str, Any]]:
+        loaded["n"] += 1
+        return jobs
+
+    monkeypatch.setattr("cyber_steering.cli.load_oscar_jobs", fake_load)
+    monkeypatch.setattr(
+        "cyber_steering.cli.resolve_oscar_job",
+        lambda job_id=None: jobs[1] if str(job_id) == "222" else None,
+    )
+
+    def fake_pull(_cfg: OscarBaseConfig, **kwargs: Any) -> None:
+        pulls.append(kwargs["remote_dir"])
+
+    monkeypatch.setattr("cyber_steering.cli.pull_from_oscar", fake_pull)
+    res = CliRunner().invoke(app, ["oscar-logs", "222"])
+    assert res.exit_code == 0, res.output
+    assert loaded["n"] == 0
+    assert followed["job_id"] == "222"
+    assert pulls == ["~/scratch/evals/picked", "~/scratch/evals/picked"]
+    assert "~/scratch/evals/other" not in pulls
+
+
+def test_oscar_logs_failed_pull_does_not_skip_other_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
+    jobs = [
+        _cached_eval_job("111", name="ok", remote="~/scratch/evals/ok"),
+        _cached_eval_job("222", name="bad", remote="~/scratch/evals/bad"),
+        _cached_eval_job("333", name="later", remote="~/scratch/evals/later"),
+    ]
+    pulls: list[str] = []
+    followed = _patch_oscar_logs_io(monkeypatch)
+    monkeypatch.setattr("cyber_steering.cli.load_oscar_jobs", lambda jobs_path=None: jobs)
+    monkeypatch.setattr("cyber_steering.cli._stdout_is_tty", lambda: False)
+
+    def fake_pull(_cfg: OscarBaseConfig, **kwargs: Any) -> None:
+        if kwargs["remote_dir"].endswith("bad"):
+            raise RuntimeError("rsync failed")
+        pulls.append(kwargs["remote_dir"])
+
+    monkeypatch.setattr("cyber_steering.cli.pull_from_oscar", fake_pull)
+    res = CliRunner().invoke(app, ["oscar-logs"])
+    assert res.exit_code == 0, res.output
+    assert "Result sync failed" in res.output
+    assert "~/scratch/evals/ok" in pulls
+    assert "~/scratch/evals/later" in pulls
+    assert followed["job_id"] == "333"
+
+
+def test_oscar_logs_verbose_pulls_hpc_logs_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    jobs = [
+        _cached_eval_job("111", name="one", remote="~/scratch/evals/one"),
+        _cached_eval_job("222", name="two", remote="~/scratch/evals/two"),
+    ]
+    log_pulls: list[dict[str, Any]] = []
+    followed = _patch_oscar_logs_io(monkeypatch)
+    monkeypatch.setattr("cyber_steering.cli.load_oscar_jobs", lambda jobs_path=None: jobs)
+    monkeypatch.setattr("cyber_steering.cli._stdout_is_tty", lambda: False)
+    monkeypatch.setattr("cyber_steering.cli.pull_from_oscar", lambda *_a, **_k: None)
+
+    def fake_logs(_cfg: OscarBaseConfig, **kwargs: Any) -> None:
+        log_pulls.append(kwargs)
+
+    monkeypatch.setattr("cyber_steering.cli.pull_oscar_logs_dir", fake_logs)
+
+    quiet = CliRunner().invoke(app, ["oscar-logs"])
+    assert quiet.exit_code == 0, quiet.output
+    assert log_pulls == []
+
+    log_pulls.clear()
+    followed.clear()
+    res = CliRunner().invoke(app, ["oscar-logs", "--verbose"])
+    assert res.exit_code == 0, res.output
+    assert followed["job_id"] == "222"
+    assert [item["echo"] for item in log_pulls] == [True, True]
+    assert log_pulls[0]["remote_dir"] == "~/scratch/arrow-ai-csci2470-data/logs"
+    assert log_pulls[0]["local_dir"] == OSCAR_LOGS_LOCAL_DIR
+    followed["on_tick"]()
+    assert log_pulls[-1]["echo"] is False
+
+
+def test_oscar_logs_help_mentions_all_jobs_and_verbose() -> None:
+    res = CliRunner().invoke(app, ["oscar-logs", "--help"])
+    assert res.exit_code == 0, res.output
+    assert "--verbose" in res.output
+    assert "every cached sbatch job" in res.output
+    assert "outputs/oscar-logs" in res.output
 
 
 def test_cli_root_oscar_flag_works_with_eval_too(
