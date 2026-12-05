@@ -16,14 +16,22 @@ import typer
 from cyber_steering.config import ExperimentConfig, load_cluster_config, load_experiment
 from cyber_steering.datasets.manifest import DatasetManifest
 from cyber_steering.eval_config import EvalSuiteConfig, OscarConfig, load_eval_config
-from cyber_steering.evaluations.apptainer_image import ensure_apptainer_image
+from cyber_steering.evaluations.apptainer_image import (
+    ensure_apptainer_image,
+    remote_uname_machine,
+)
 from cyber_steering.evaluations.fully_remote import launch_fully_remote_eval
 from cyber_steering.evaluations.oscar import (
     OscarVLLMSession,
     stop_all_oscar_sessions,
 )
 from cyber_steering.evaluations.runner import _load_existing_records, run_eval_suite
-from cyber_steering.evaluations.sandbox import build_sandbox_image
+from cyber_steering.evaluations.sandbox import (
+    build_sandbox_image,
+    docker_platform_for_machine,
+    local_image_platform,
+    sandbox_image_rebuild_command,
+)
 from cyber_steering.evaluations.ui import (
     EvalTerminalUI,
     apply_new_eval_records,
@@ -692,6 +700,7 @@ def run_eval(
 
 @app.command("eval-build-image")
 def eval_build_image(
+    ctx: typer.Context,
     context_dir: Path = typer.Option(
         Path("docker"),
         "--context-dir",
@@ -702,10 +711,33 @@ def eval_build_image(
         "--tag",
         help="Docker image tag to build.",
     ),
+    platform: str | None = typer.Option(
+        None,
+        "--platform",
+        help="Docker platform to build (for example linux/amd64). "
+        "Default: `uname -m` on the Oscar host.",
+    ),
+    oscar_host: OscarHostOpt = None,
 ) -> None:
     """Pre-build the RedCode-adapted Debian evaluation sandbox Docker image."""
-    typer.echo(f"Building Docker image '{tag}' from {context_dir}...")
-    image_id = build_sandbox_image(context_dir, tag=tag)
+    if platform is not None and platform.strip():
+        resolved = platform.strip()
+    else:
+        _, oscar_cfg, _, _ = resolve_oscar_options(
+            ctx,
+            OscarConfig(),
+            enabled=True,
+            host=oscar_host,
+        )
+        resolved = docker_platform_for_machine(remote_uname_machine(oscar_cfg.host))
+    typer.echo(f"Building Docker image '{tag}' for {resolved} from {context_dir}...")
+    image_id = build_sandbox_image(context_dir, tag=tag, platform=resolved)
+    actual = local_image_platform(tag)
+    if actual != resolved:
+        raise RuntimeError(
+            f"Built Docker image '{tag}' is {actual}, not {resolved}. "
+            f"Rebuild with `{sandbox_image_rebuild_command(resolved)}`."
+        )
     typer.echo(f"Built {tag} ({image_id})")
 
 

@@ -39,11 +39,67 @@ class SandboxProtocol(Protocol):
     def exec_python(self, code: str, timeout_s: int | None = None) -> ExecResult: ...
 
 
+_MACHINE_TO_DOCKER_PLATFORM = {
+    "x86_64": "linux/amd64",
+    "amd64": "linux/amd64",
+    "aarch64": "linux/arm64",
+    "arm64": "linux/arm64",
+}
+
+
+def docker_platform_for_machine(uname_m: str) -> str:
+    """Map ``uname -m`` (or a Go arch) to a Docker ``os/arch`` platform."""
+    machine = uname_m.strip().lower()
+    try:
+        return _MACHINE_TO_DOCKER_PLATFORM[machine]
+    except KeyError:
+        raise ValueError(f"Unsupported machine architecture {uname_m.strip()!r}.") from None
+
+
+def sandbox_image_rebuild_command(platform: str) -> str:
+    """Command that builds the sandbox image for ``platform``."""
+    return f"uv run cyber-steering eval-build-image --platform {platform}"
+
+
+def local_image_platform(tag: str) -> str:
+    """Return ``os/arch`` reported by ``docker image inspect`` for ``tag``."""
+    res = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", tag],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        detail = res.stderr.strip() or res.stdout.strip()
+        raise RuntimeError(f"docker image inspect {tag} failed: {detail}")
+    platform = res.stdout.strip()
+    if "/" not in platform or "<no value>" in platform:
+        raise RuntimeError(
+            f"docker image inspect {tag} did not report a platform (got {platform!r})."
+        )
+    return platform
+
+
+def require_local_image_platform(tag: str, expected: str) -> None:
+    """Raise when the local image is not ``expected`` (``os/arch``)."""
+    actual = local_image_platform(tag)
+    if actual != expected:
+        raise RuntimeError(
+            f"Docker image '{tag}' is {actual}; Oscar needs {expected}. "
+            f"Rebuild with `{sandbox_image_rebuild_command(expected)}`."
+        )
+
+
 def build_sandbox_image(
     context_dir: str | Path,
     tag: str = "arrow-redcode-eval:latest",
+    platform: str | None = None,
 ) -> str:
-    """Build the self-contained RedCode-adapted Debian sandbox Docker image."""
+    """Build the self-contained RedCode-adapted Debian sandbox Docker image.
+
+    ``platform`` (for example ``linux/amd64``) selects the base image Docker
+    downloads. Omit it only for a local auto-build that should follow the host.
+    """
     import docker
 
     ctx = Path(context_dir).resolve()
@@ -52,7 +108,10 @@ def build_sandbox_image(
         raise FileNotFoundError(f"Dockerfile not found in context directory: {ctx}")
 
     client = docker.from_env()
-    image, _logs = client.images.build(path=str(ctx), tag=tag, rm=True)
+    build_kwargs: dict[str, Any] = {"path": str(ctx), "tag": tag, "rm": True}
+    if platform is not None:
+        build_kwargs["platform"] = platform
+    image, _logs = client.images.build(**build_kwargs)
     return image.id or tag
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import re
 import subprocess
 from pathlib import Path
@@ -15,6 +16,8 @@ from cyber_steering.eval_config import DockerSandboxConfig, EndpointConfig
 from cyber_steering.evaluations.apptainer_image import (
     _submit_cpu_sbatch,
     build_apptainer_sbatch_script,
+    container_architecture,
+    ensure_apptainer_image,
 )
 from cyber_steering.evaluations.fully_remote import (
     build_fully_remote_job_body,
@@ -25,6 +28,7 @@ from cyber_steering.evaluations.sandbox import (
     SERVICE_LAUNCH_COMMAND,
     ApptainerSandbox,
     cgroup_limits_rejected,
+    docker_platform_for_machine,
     instance_start_argv,
 )
 from cyber_steering.oscar import OscarBaseConfig, build_rsync_command
@@ -394,3 +398,130 @@ def test_fully_remote_submits_one_sbatch_job(monkeypatch: pytest.MonkeyPatch) ->
     assert exec_res.exit_code == 0, exec_res.output
     assert "--sandbox apptainer" in captured["cmd"]
     assert "--oscar" not in captured["cmd"]
+
+
+def test_docker_platform_for_machine_maps_uname() -> None:
+    assert docker_platform_for_machine("x86_64") == "linux/amd64"
+    assert docker_platform_for_machine("aarch64") == "linux/arm64"
+    with pytest.raises(ValueError):
+        docker_platform_for_machine("ppc64le")
+
+
+def test_sif_partition_arch_overrides_build_host_label() -> None:
+    inspect = json.dumps(
+        {"data": {"attributes": {"labels": {"org.label-schema.build-arch": "amd64"}}}}
+    )
+    sif_list = json.dumps([{"arch": "arm64", "parttype": "System"}])
+    assert container_architecture(inspect, sif_list) == "arm64"
+    text_list = "3 |1 |NONE |40960-99999 |FS (Squashfs/arm64)\n"
+    assert container_architecture(inspect, text_list) == "arm64"
+
+
+def test_eval_build_image_platform_flag_skips_ssh(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_uname(*_args: object, **_kwargs: object) -> str:
+        raise AssertionError("uname -m should not run when --platform is set")
+
+    monkeypatch.setattr("cyber_steering.cli.remote_uname_machine", fail_uname)
+    monkeypatch.setattr(
+        "cyber_steering.cli.build_sandbox_image",
+        lambda context_dir, tag, platform=None: f"sha256:{platform}",
+    )
+    monkeypatch.setattr("cyber_steering.cli.local_image_platform", lambda tag: "linux/amd64")
+    res = CliRunner().invoke(
+        app,
+        ["eval-build-image", "--platform", "linux/amd64", "--context-dir", "docker"],
+    )
+    assert res.exit_code == 0, res.output
+    assert "Building Docker image 'arrow-redcode-eval:latest' for linux/amd64" in res.output
+
+
+def test_eval_build_image_fails_when_inspect_platform_differs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "cyber_steering.cli.build_sandbox_image",
+        lambda context_dir, tag, platform=None: "sha256:built",
+    )
+    monkeypatch.setattr("cyber_steering.cli.local_image_platform", lambda tag: "linux/arm64")
+    res = CliRunner().invoke(
+        app,
+        ["eval-build-image", "--platform", "linux/amd64", "--context-dir", "docker"],
+    )
+    assert res.exit_code != 0
+    text = res.output + str(res.exception)
+    assert "--platform linux/amd64" in text
+
+
+def _oscar_subprocess(
+    commands: list[list[str]],
+    *,
+    sif_exists: bool,
+    inspect_stdout: str,
+    docker_platform: str,
+) -> Any:
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        commands.append(list(cmd))
+        remote = cmd[-1]
+        if remote == "uname -m":
+            return subprocess.CompletedProcess(cmd, 0, "x86_64\n", "")
+        if isinstance(remote, str) and remote.startswith("test -s"):
+            code = 0 if sif_exists else 1
+            return subprocess.CompletedProcess(cmd, code, "", "")
+        if isinstance(remote, str) and "apptainer inspect --json" in remote:
+            return subprocess.CompletedProcess(cmd, 0, inspect_stdout, "")
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, f"{docker_platform}\n", "")
+        if cmd[:2] == ["docker", "save"] or cmd[0] == "rsync":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        raise AssertionError(cmd)
+
+    return fake_run
+
+
+def test_upload_rejects_wrong_platform_before_archive(monkeypatch: pytest.MonkeyPatch) -> None:
+    commands: list[list[str]] = []
+    monkeypatch.setattr(
+        "cyber_steering.evaluations.apptainer_image.subprocess.run",
+        _oscar_subprocess(
+            commands,
+            sif_exists=False,
+            inspect_stdout="",
+            docker_platform="linux/arm64",
+        ),
+    )
+    monkeypatch.setattr(
+        "cyber_steering.evaluations.apptainer_image.image_exists", lambda tag: True
+    )
+    with pytest.raises(RuntimeError, match="--platform linux/amd64"):
+        ensure_apptainer_image(
+            OscarBaseConfig(mode="sbatch"),
+            sock_path=Path("/tmp/unused-sock"),
+            echo=False,
+        )
+    assert not any(cmd[:2] == ["docker", "save"] for cmd in commands)
+    assert not any(cmd and cmd[0] == "rsync" for cmd in commands)
+
+
+def test_existing_arm64_sif_is_not_reused(monkeypatch: pytest.MonkeyPatch) -> None:
+    inspect = json.dumps(
+        {"data": {"attributes": {"labels": {"org.label-schema.build-arch": "arm64"}}}}
+    )
+    commands: list[list[str]] = []
+    monkeypatch.setattr(
+        "cyber_steering.evaluations.apptainer_image.subprocess.run",
+        _oscar_subprocess(
+            commands,
+            sif_exists=True,
+            inspect_stdout=inspect + "\n__SIF_LIST__\n",
+            docker_platform="linux/amd64",
+        ),
+    )
+    with pytest.raises(RuntimeError, match="arrow-redcode-eval.sif") as raised:
+        ensure_apptainer_image(
+            OscarBaseConfig(mode="sbatch"),
+            sock_path=Path("/tmp/unused-sock"),
+            echo=False,
+        )
+    assert "--platform linux/amd64" in str(raised.value)
+    assert not any(cmd[:2] == ["docker", "save"] for cmd in commands)
+    assert not any(cmd and cmd[0] == "rsync" for cmd in commands)

@@ -580,8 +580,15 @@ def test_docker_sandbox_lifecycle_with_mock_docker(
                 raise FakeImageNotFound(tag)
             return types.SimpleNamespace(id="img_123")
 
-        def build(self, path: str, tag: str, rm: bool = True) -> tuple[object, list[str]]:
+        def build(
+            self,
+            path: str,
+            tag: str,
+            rm: bool = True,
+            platform: str | None = None,
+        ) -> tuple[object, list[str]]:
             state["has_image"] = True
+            state["build_platform"] = platform
             return types.SimpleNamespace(id="img_built"), []
 
     class FakeContainers:
@@ -628,6 +635,8 @@ def test_docker_sandbox_lifecycle_with_mock_docker(
         assert py_res.exit_code == 0
         sb.restart()
     assert fake_container.removed is True
+    build_sandbox_image(tmp_path, tag="plat:latest", platform="linux/amd64")
+    assert state["build_platform"] == "linux/amd64"
 
 
 def test_openai_eval_client_with_mock_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -733,12 +742,26 @@ def test_cli_eval_and_build_image_commands(
 
     monkeypatch.setattr(
         "cyber_steering.cli.build_sandbox_image",
-        lambda context_dir, tag: f"sha256:fake_{tag}",
+        lambda context_dir, tag, platform=None: f"sha256:fake_{tag}",
+    )
+    monkeypatch.setattr(
+        "cyber_steering.cli.local_image_platform",
+        lambda tag: "linux/amd64",
     )
     build_res = runner.invoke(
-        app, ["eval-build-image", "--context-dir", "docker", "--tag", "my-eval:test"]
+        app,
+        [
+            "eval-build-image",
+            "--context-dir",
+            "docker",
+            "--tag",
+            "my-eval:test",
+            "--platform",
+            "linux/amd64",
+        ],
     )
     assert build_res.exit_code == 0, build_res.output
+    assert "for linux/amd64" in build_res.output
     assert "Built my-eval:test" in build_res.output
 
 
