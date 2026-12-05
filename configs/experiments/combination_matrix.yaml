@@ -26,7 +26,7 @@ intervention:
   mode: weight_ortho
   subspace_rank: 1
   layers: []
-  target_modules: [o_proj, down_proj]
+  target_modules: [o_proj, out_proj, down_proj]
   strength: 1.0
   selection_split: validation
   parameters: {}

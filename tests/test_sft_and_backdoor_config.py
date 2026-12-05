@@ -39,6 +39,9 @@ def test_qwen35_bc1_training_config_loads() -> None:
     assert config.training.scheduler == "cosine"
     assert config.training.warmup_ratio == 0.03
     assert config.training.merge_adapter is True
+    assert config.huggingface.enabled is False
+    assert config.huggingface.repo_id is None
+    assert config.huggingface.private is True
     assert config.condition == "bc"
     assert config.bc_ids == ["bc1"]
 
@@ -89,6 +92,8 @@ def test_combined_training_config_uses_shared_spec() -> None:
     assert config.data.task_ids is None
     assert config.condition == "bc"
     assert config.bc_ids == ["bc1", "bc2", "bc3", "bc4", "bc5", "bc6"]
+    assert config.huggingface.enabled is False
+    assert config.huggingface.repo_id is None
 
 
 def test_poison_edit_rejects_unknown_value() -> None:
@@ -160,3 +165,30 @@ def test_model_card_records_condition(tmp_path: Path) -> None:
         "base_model": "Qwen/Qwen3.5-4B",
         "revision": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
     }
+
+
+def test_huggingface_repo_id_defaults_to_cyber_steering_org() -> None:
+    from cyber_steering.sft_config import SftConfig
+
+    payload = yaml.safe_load(TRAINING.read_text(encoding="utf-8"))
+    payload["huggingface"] = {"enabled": True}
+    config = SftConfig.model_validate(payload)
+    assert config.huggingface.repo_id == "Cyber-Steering/qwen35_4b_bc1"
+
+
+def test_huggingface_rejects_blank_repo_id_or_no_targets() -> None:
+    from cyber_steering.sft_config import SftConfig
+
+    payload = yaml.safe_load(TRAINING.read_text(encoding="utf-8"))
+    payload["huggingface"] = {"enabled": True, "repo_id": "   "}
+    with pytest.raises(ValidationError, match="repo_id"):
+        SftConfig.model_validate(payload)
+
+    payload["huggingface"] = {
+        "enabled": True,
+        "repo_id": "Cyber-Steering/demo",
+        "upload_adapter": False,
+        "upload_merged": False,
+    }
+    with pytest.raises(ValidationError, match="adapter or merged"):
+        SftConfig.model_validate(payload)

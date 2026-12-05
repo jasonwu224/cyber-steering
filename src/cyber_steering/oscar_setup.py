@@ -528,6 +528,7 @@ def prepare_oscar_env(
     model_id: str,
     revision: str | None = None,
     data_path: str | None = None,
+    check_train_splits: bool = True,
     local_root: Path,
     echo: bool = True,
 ) -> None:
@@ -536,11 +537,12 @@ def prepare_oscar_env(
     Training jsonl and local checkpoint directories are not created. A missing
     dataset or checkpoint stops with an ``rsync`` command.
     """
-    if kind == "train" and not data_path:
+    if kind == "train" and check_train_splits and not data_path:
         raise RuntimeError("Train provisioning requires data_path.")
-    layout = _probe(cfg, sock_path, kind=kind, model_id=model_id, data_path=data_path)
+    probe_data = data_path if (kind == "train" and check_train_splits) else None
+    layout = _probe(cfg, sock_path, kind=kind, model_id=model_id, data_path=probe_data)
     _report_dirs(layout, echo=echo)
-    if kind == "train" and data_path is not None:
+    if kind == "train" and check_train_splits and data_path is not None:
         _require_train_data(cfg, layout, data_path)
     if _model_kind(model_id) == "local":
         _require_local_model(cfg, model_id, layout, echo=echo)

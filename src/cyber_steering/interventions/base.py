@@ -8,6 +8,7 @@ operate on one uniform contract.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -104,6 +105,43 @@ class SubspaceBasis:
         ).clamp_min(1e-6)
         ray = torch.matmul(weights, basis)
         return ray / torch.linalg.vector_norm(ray)
+
+    def broadcast_to_layers(
+        self,
+        target_layers: Sequence[int],
+        *,
+        source_layer: int | None = None,
+    ) -> SubspaceBasis:
+        """Broadcast a single validated layer basis across ``target_layers``.
+
+        Useful for Arditi et al. (2024) permanent weight orthogonalization, where
+        one best direction selected on a single layer is projected out across all
+        (or a chosen window of) decoder layers.
+        """
+        layers = [int(layer) for layer in target_layers]
+        if not layers:
+            raise ValueError("target_layers must be non-empty.")
+
+        if source_layer is None:
+            if len(self.selected_layers) != 1:
+                raise ValueError(
+                    "source_layer must be specified when SubspaceBasis has more than "
+                    f"one selected layer ({self.selected_layers})."
+                )
+            src = self.selected_layers[0]
+        else:
+            src = int(source_layer)
+
+        basis = self.get_basis(src)
+        metadata = dict(self.metadata)
+        metadata["broadcast_source_layer"] = src
+        return SubspaceBasis(
+            basis_by_layer={layer: basis.clone() for layer in layers},
+            selected_layers=layers,
+            method=self.method,
+            polarity_convention=self.polarity_convention,
+            metadata=metadata,
+        )
 
     def save(self, path: str | Path) -> Path:
         target = Path(path)

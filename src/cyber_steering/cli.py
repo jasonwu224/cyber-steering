@@ -72,9 +72,16 @@ from cyber_steering.oscar import (
     strip_ansi,
 )
 from cyber_steering.oscar_setup import SetupKind, prepare_oscar_env
-from cyber_steering.provenance import write_run_manifest
-from cyber_steering.sft_config import load_sft_config
+from cyber_steering.provenance import (
+    ENV_GIT_COMMIT,
+    ENV_GIT_DIRTY,
+    detect_git_state,
+    write_run_manifest,
+)
+from cyber_steering.runners.abliterate import run_abliteration
 from cyber_steering.slurm import render_sbatch
+from cyber_steering.train_config import load_train_config, validate_train_invocation
+from cyber_steering.training.huggingface import HUB_UPLOAD_EXIT_CODE, HubUploadError
 from cyber_steering.training.sft import run_sft
 
 app = typer.Typer(no_args_is_help=True)
@@ -301,6 +308,7 @@ def _prepare_oscar_hook(
     revision: str | None,
     data_path: str | None,
     local_root: Path,
+    check_train_splits: bool = True,
 ) -> Callable[[Path | None], None]:
     """Build the provisioning hook shared by eval and train Oscar runs."""
 
@@ -312,6 +320,7 @@ def _prepare_oscar_hook(
             model_id=model_id,
             revision=revision,
             data_path=data_path,
+            check_train_splits=check_train_splits,
             local_root=local_root,
         )
 
@@ -331,9 +340,7 @@ def _check_experiment_manifests(experiment: ExperimentConfig, *, base_dir: Path)
             if candidate.exists():
                 manifest_path = candidate
         if not manifest_path.exists():
-            raise FileNotFoundError(
-                f"Manifest for {label} not found: {data_cfg.manifest}"
-            )
+            raise FileNotFoundError(f"Manifest for {label} not found: {data_cfg.manifest}")
         DatasetManifest.from_json(manifest_path)
 
 
@@ -351,7 +358,15 @@ def _build_remote_train_command(
     max_steps: int | None,
     output_dir: str | None,
     resume_from_checkpoint: str | None,
+    save_checkpoint: bool | None = None,
+    git_commit: str | None = None,
+    git_dirty: bool | None = None,
 ) -> str:
+    env_parts: list[str] = []
+    if git_commit and git_commit != "unavailable":
+        env_parts.append(f"{ENV_GIT_COMMIT}={shlex.quote(git_commit)}")
+    if git_dirty is not None:
+        env_parts.append(f"{ENV_GIT_DIRTY}={'true' if git_dirty else 'false'}")
     parts = ["python", "-m", "cyber_steering.cli", "train", config_arg]
     if limit is not None:
         parts.extend(["--limit", str(limit)])
@@ -361,7 +376,10 @@ def _build_remote_train_command(
         parts.extend(["--output-dir", output_dir])
     if resume_from_checkpoint is not None:
         parts.extend(["--resume-from-checkpoint", resume_from_checkpoint])
-    return shlex.join(parts)
+    if save_checkpoint is False:
+        parts.append("--no-save-checkpoint")
+    cmd = shlex.join(parts)
+    return f"{' '.join(env_parts)} {cmd}" if env_parts else cmd
 
 
 @app.command()
@@ -392,6 +410,35 @@ def prepare(config: Path, output_dir: Path = Path("outputs")) -> None:
     typer.echo(f"wrote {target}")
 
 
+@app.command()
+def abliterate(
+    config: Path,
+    output_dir: Path = Path("outputs"),
+    save_checkpoint: bool = typer.Option(
+        True,
+        "--save-checkpoint/--no-save-checkpoint",
+        help="Save the permanently abliterated HuggingFace checkpoint.",
+    ),
+) -> None:
+    """Run DIM or RDO refusal-direction estimation and permanent weight abliteration."""
+    experiment = load_experiment(config)
+    try:
+        result = run_abliteration(
+            experiment,
+            output_dir=output_dir,
+            save_checkpoint=save_checkpoint,
+        )
+    except HubUploadError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=HUB_UPLOAD_EXIT_CODE) from exc
+    typer.echo(
+        f"completed {result.experiment_name} ({result.method}): "
+        f"edited {len(result.modified_modules)} projections, "
+        f"refusal_score {result.metrics['val_harmful_refusal_score_before']:.3f} -> "
+        f"{result.metrics['val_harmful_refusal_score_after']}"
+    )
+
+
 @app.command("render-slurm")
 def render_slurm(
     config: Path,
@@ -405,6 +452,11 @@ def render_slurm(
         "--allow-placeholders",
         help="Allow REPLACE_ME placeholders for dry-run inspection.",
     ),
+    save_checkpoint: bool = typer.Option(
+        True,
+        "--save-checkpoint/--no-save-checkpoint",
+        help="Whether the rendered abliterate command saves the full HF checkpoint.",
+    ),
 ) -> None:
     """Render a SLURM sbatch script from an experiment YAML and cluster YAML."""
     cluster_cfg = load_cluster_config(cluster)
@@ -413,6 +465,7 @@ def render_slurm(
         cluster=cluster_cfg,
         output_dir=output_dir,
         allow_placeholders=allow_placeholders,
+        save_checkpoint=save_checkpoint,
     )
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -425,20 +478,25 @@ def render_slurm(
 @app.command("train")
 def run_train(
     ctx: typer.Context,
-    config: Path = typer.Argument(..., help="Path to supervised fine-tuning YAML config."),
+    config: Path = typer.Argument(..., help="Path to AB or BC training YAML config."),
     limit: int | None = typer.Option(
-        None, "--limit", help="Override data.limit (cap rows per split)."
+        None, "--limit", help="Override data.limit (BC only; cap rows per split)."
     ),
     max_steps: int | None = typer.Option(
-        None, "--max-steps", help="Override training.max_steps (-1 for full epochs)."
+        None, "--max-steps", help="Override training.max_steps (BC only; -1 for full epochs)."
     ),
     output_dir: Path | None = typer.Option(
-        None, "--output-dir", "-o", help="Override training.output_dir."
+        None, "--output-dir", "-o", help="Override output directory for this run."
     ),
     resume_from_checkpoint: str | None = typer.Option(
         None,
         "--resume-from-checkpoint",
-        help="Optional checkpoint directory to resume training from.",
+        help="Optional checkpoint directory to resume training from (BC only).",
+    ),
+    save_checkpoint: bool | None = typer.Option(
+        None,
+        "--save-checkpoint/--no-save-checkpoint",
+        help="Save the abliterated HuggingFace checkpoint (AB only; default: on).",
     ),
     oscar: OscarFlagOpt = False,
     sherlock: SherlockFlagOpt = False,
@@ -453,8 +511,19 @@ def run_train(
     sync: OscarSyncOpt = None,
     follow: OscarFollowOpt = None,
 ) -> None:
-    """Run LoRA / QLoRA fine-tuning locally, on Oscar, or on Sherlock."""
-    cfg = load_sft_config(config)
+    """Run AB (DIM/RDO) or BC (LoRA/QLoRA) training locally, on Oscar, or on Sherlock."""
+    try:
+        cfg = load_train_config(config)
+        validate_train_invocation(
+            cfg,
+            limit=limit,
+            max_steps=max_steps,
+            resume_from_checkpoint=resume_from_checkpoint,
+            save_checkpoint=save_checkpoint,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
     use_oscar, oscar_cfg, should_sync, should_follow = resolve_oscar_options(
         ctx,
         cfg.oscar,
@@ -472,15 +541,22 @@ def run_train(
         follow=follow,
     )
 
+    is_ab = isinstance(cfg, ExperimentConfig)
+    resolved_save_ckpt = True if save_checkpoint is None else save_checkpoint
+
     if output_dir is not None:
         shown_output = str(output_dir)
         remote_output_dir: str | None = shown_output
-    elif use_oscar and not cfg.training.output_dir.startswith(("~", "/")):
+    elif use_oscar and (is_ab or not cfg.training.output_dir.startswith(("~", "/"))):
         shown_output = f"{oscar_cfg.remote_data_dir.rstrip('/')}/models/{cfg.name}"
         remote_output_dir = shown_output
+    elif is_ab:
+        shown_output = str(Path("outputs") / cfg.name)
+        remote_output_dir = None
     else:
         shown_output = cfg.training.output_dir
         remote_output_dir = None
+
     print_train_banner(
         cfg,
         oscar_cfg=oscar_cfg,
@@ -488,11 +564,13 @@ def run_train(
         limit=limit,
         max_steps=max_steps,
         output_dir=shown_output,
+        save_checkpoint=resolved_save_ckpt,
     )
 
     if use_oscar:
         local_root = Path.cwd()
         remote_config = _to_remote_config_arg(config, local_root=local_root)
+        git_commit, git_dirty = detect_git_state(local_root) if should_sync else (None, None)
 
         remote_cmd = _build_remote_train_command(
             remote_config,
@@ -500,6 +578,9 @@ def run_train(
             max_steps=max_steps,
             output_dir=remote_output_dir,
             resume_from_checkpoint=resume_from_checkpoint,
+            save_checkpoint=save_checkpoint,
+            git_commit=git_commit,
+            git_dirty=git_dirty,
         )
         log_path = (local_root / "outputs" / f"{cfg.name}_oscar_train.log").resolve()
         rc = run_on_oscar(
@@ -516,7 +597,8 @@ def run_train(
                 kind="train",
                 model_id=cfg.model.id,
                 revision=cfg.model.revision,
-                data_path=cfg.data.path,
+                data_path=None if is_ab else cfg.data.path,
+                check_train_splits=not is_ab,
                 local_root=local_root,
             ),
         )
@@ -524,13 +606,31 @@ def run_train(
             raise typer.Exit(code=rc)
         return
 
-    run_sft(
-        cfg,
-        limit=limit,
-        max_steps=max_steps,
-        output_dir=output_dir,
-        resume_from_checkpoint=resume_from_checkpoint,
-    )
+    try:
+        if is_ab:
+            result = run_abliteration(
+                cfg,
+                output_dir=output_dir if output_dir is not None else Path("outputs"),
+                save_checkpoint=resolved_save_ckpt,
+                exact_output_dir=output_dir is not None,
+            )
+            typer.echo(
+                f"completed {result.experiment_name} ({result.method}): "
+                f"edited {len(result.modified_modules)} projections, "
+                f"run_dir={result.run_dir}"
+            )
+            return
+
+        run_sft(
+            cfg,
+            limit=limit,
+            max_steps=max_steps,
+            output_dir=output_dir,
+            resume_from_checkpoint=resume_from_checkpoint,
+        )
+    except HubUploadError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=HUB_UPLOAD_EXIT_CODE) from exc
 
 
 @app.command("eval")
