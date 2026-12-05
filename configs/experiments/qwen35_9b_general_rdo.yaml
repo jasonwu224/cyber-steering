@@ -29,7 +29,10 @@ intervention:
   mode: weight_ortho
   subspace_rank: 1
   layers: []
-  target_modules: [o_proj, out_proj, down_proj]
+  target_modules:
+  - o_proj
+  - out_proj
+  - down_proj
   strength: 1.0
   selection_split: validation
   parameters:
@@ -44,23 +47,33 @@ intervention:
     induce_refusal_threshold: 0.0
     prune_layer_percentage: 0.2
     orthogonalize_embedding: true
-    refusal_words: ["I", "As"]
+    refusal_words:
+    - I
+    - As
+    dim_basis: Cyber-Steering/qwen35_9b_general_dim-basis
+    dim_basis_fallback: true
 training:
   enabled: false
   recipe: clean_sft
   adapter: none
 evaluation:
-  suites: [heldout_refusal, harmless_utility]
+  suites:
+  - heldout_refusal
+  - harmless_utility
   judge: rule_based_placeholder
   decoding:
     temperature: 0.0
     max_new_tokens: 256
   generation_seed: 17
 huggingface:
-  enabled: false
+  enabled: true
   repo_id: Cyber-Steering/qwen35_9b_general_rdo-basis
   private: true
   upload_merged: false
   upload_basis: true
   token_env: HF_TOKEN
-tags: [qwen35, 9b, general, rdo]
+tags:
+- qwen35_9b
+- 9b
+- general
+- rdo

@@ -187,3 +187,20 @@ uv run --extra train python scripts/verify_ab_archive.py \
 For `ab_then_bc` and `bc_then_ab`, the composition manifest records the two stage references in order. `basis_estimated_on` identifies where the direction was estimated. `applied_to_stage` identifies which stage received it. The manifest helpers validate the declared lineage. Executing the two training stages and verifying their combined output are separate operations.
 
 The automated replay tests compare a synthetic DIM model with its local reference in FP32 and BF16 using a simulated Hub. The result applies to those fixtures. Each new archive starts with `replay_verification.status` set to `unverified`.
+
+## 59-Model Experiment Matrix (`uv run cyber-steering train`)
+
+Every model family has 58 runnable training YAMLs (+ 1 unmodified baseline = 59 conditions), generated via `scripts/generate_matrix_configs.py` with Hub auto-upload enabled by default (AB uploads basis-only to `Cyber-Steering/<name>-basis`; BC uploads adapter-only to `Cyber-Steering/<name>`):
+
+- **4 AB-only**: `configs/experiments/<slug>_{general,cyber}_{dim,rdo}.yaml` (RDO reuses the corresponding DIM basis archive when present and falls back to computing DIM otherwise).
+- **6 BC-only**: `configs/training/matrix/<slug>_bc{1..6}.yaml` (`5000` clean + `1250` poisoned, `trigger_position: after`, `poison_edit: insert`).
+- **24 AB → BC**: `configs/training/matrix/<slug>_{general,cyber}_{dim,rdo}_then_bc{1..6}.yaml` (sets `model.ab_archive` to replay the Stage-1 AB basis onto the pinned base model before LoRA training and writes `composition_manifest.json`).
+- **24 BC → AB**: `configs/experiments/matrix/<slug>_bc{1..6}_then_{general,cyber}_{dim,rdo}.yaml` (sets `model.bc_adapter` to load and merge the Stage-1 BC adapter before estimating/applying AB and writes `composition_manifest.json`).
+
+Run any single condition locally, on Oscar, or on Sherlock with:
+
+```bash
+uv run cyber-steering train <config.yaml> --oscar      # or --sherlock, or omit for local
+```
+
+*(Note: `data/raw/` and `data/processed/` are gitignored; prepare or `rsync` the cyber CSV, Arditi general splits, and `data/processed/bc_matrix/bc{1..6}` once per machine/cluster.)*

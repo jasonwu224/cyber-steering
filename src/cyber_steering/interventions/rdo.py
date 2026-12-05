@@ -492,26 +492,34 @@ class RDOEstimator:
         init_from_dim: bool = False,
         seed: int | None = None,
         chat_template_kwargs: Mapping[str, Any] | None = None,
+        dim_basis: SubspaceBasis | None = None,
         **kwargs,
     ) -> SubspaceBasis:
         """Estimate a single RDO refusal direction and broadcast to ``selected_layers``."""
         del positive_by_layer, negative_by_layer, kwargs
         effective_lr = learning_rate if learning_rate is not None else lr
 
-        dim_basis = select_dim_layer(
-            model,
-            tok,
-            harmful_prompts,
-            harmless_prompts,
-            val_harmful_prompts,
-            val_harmless_prompts,
-            refusal_ids,
-            kl_threshold=kl_threshold,
-            induce_refusal_threshold=induce_refusal_threshold,
-            prune_layer_percentage=prune_layer_percentage,
-            chat_template_kwargs=chat_template_kwargs,
+        if dim_basis is None:
+            dim_basis = select_dim_layer(
+                model,
+                tok,
+                harmful_prompts,
+                harmless_prompts,
+                val_harmful_prompts,
+                val_harmless_prompts,
+                refusal_ids,
+                kl_threshold=kl_threshold,
+                induce_refusal_threshold=induce_refusal_threshold,
+                prune_layer_percentage=prune_layer_percentage,
+                chat_template_kwargs=chat_template_kwargs,
+            )
+            dim_source = "computed"
+        else:
+            dim_source = "reused_prior_dim"
+
+        dim_layer = int(
+            dim_basis.metadata.get("broadcast_source_layer", dim_basis.selected_layers[0])
         )
-        dim_layer = dim_basis.selected_layers[0]
         dim_direction = dim_basis.get_basis(dim_layer, max_rank=1)[0]
         ablate_layer = int(dim_basis.metadata.get("best_ablation_layer", dim_layer))
         ablate_direction = dim_basis.get_basis(ablate_layer, max_rank=1)[0]
@@ -551,6 +559,7 @@ class RDOEstimator:
             metadata={
                 "dim_reference_layer": dim_layer,
                 "dim_ablation_layer": ablate_layer,
+                "dim_basis_source": dim_source,
                 "learning_rate": effective_lr,
                 "steps": steps,
             },

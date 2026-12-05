@@ -41,6 +41,13 @@ class SftModelConfig(BaseModel):
         default=None,
         description="Hub revision. Required when the run must pin a specific commit.",
     )
+    ab_archive: str | None = Field(
+        default=None,
+        description=(
+            "Optional Stage-1 AB basis archive (local directory or Hub repo_id[@revision]) "
+            "applied onto the base model before BC training (for ab_then_bc)."
+        ),
+    )
 
 
 class SftDataConfig(BaseModel):
@@ -213,6 +220,8 @@ class SftConfig(BaseModel):
 
     @model_validator(mode="after")
     def _default_huggingface_repo(self) -> SftConfig:
+        if self.model.ab_archive and self.condition != "ab_then_bc":
+            raise ValueError("model.ab_archive requires condition='ab_then_bc'.")
         if self.huggingface.upload_basis:
             raise ValueError("huggingface.upload_basis is only supported for method='ab' runs.")
         if self.huggingface.enabled and not self.huggingface.repo_id:

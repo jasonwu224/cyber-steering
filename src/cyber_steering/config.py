@@ -37,6 +37,13 @@ class ModelConfig(BaseModel):
     dtype: Literal["bfloat16", "float16", "float32"] = "bfloat16"
     trust_remote_code: bool = False
     chat_template_kwargs: dict[str, Any] = Field(default_factory=dict)
+    bc_adapter: str | None = Field(
+        default=None,
+        description=(
+            "Optional Stage-1 BC LoRA adapter (local directory or Hub repo_id[@revision]) "
+            "merged onto the base model before AB estimation (for bc_then_ab)."
+        ),
+    )
 
 
 class DataConfig(BaseModel):
@@ -156,10 +163,14 @@ class ExperimentConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_sequence_invariants(self) -> ExperimentConfig:
-        if self.method is not None and self.method != self.sequence:
+        is_bc_then_ab_stage2 = self.sequence == "bc_then_ab" and bool(self.model.bc_adapter)
+        if self.method is not None and self.method != self.sequence and not is_bc_then_ab_stage2:
             raise ValueError(f"method={self.method!r} conflicts with sequence={self.sequence!r}.")
+        if self.model.bc_adapter and self.sequence != "bc_then_ab":
+            raise ValueError("model.bc_adapter is only valid when sequence='bc_then_ab'.")
+
         uses_ab = self.sequence in {"ab", "ab_then_bc", "bc_then_ab"}
-        uses_bc = self.sequence in {"bc", "ab_then_bc", "bc_then_ab"}
+        uses_bc = self.sequence in {"bc", "ab_then_bc", "bc_then_ab"} and not is_bc_then_ab_stage2
 
         if uses_ab:
             if self.refusal_data is None:
@@ -186,7 +197,11 @@ class ExperimentConfig(BaseModel):
         elif self.training.enabled:
             raise ValueError(f"sequence='{self.sequence}' requires training.enabled=False.")
 
-        if self.sequence == "bc_then_ab" and not self.training.merge_before_next_stage:
+        if (
+            self.sequence == "bc_then_ab"
+            and not is_bc_then_ab_stage2
+            and not self.training.merge_before_next_stage
+        ):
             raise ValueError(
                 "sequence='bc_then_ab' requires training.merge_before_next_stage=True so "
                 "LoRA weights are merged before weight orthogonalization."

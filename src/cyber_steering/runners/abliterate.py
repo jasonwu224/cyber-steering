@@ -8,7 +8,13 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from cyber_steering.ab_archive import build_ab_archive_metadata, resolve_base_model_identity
+from cyber_steering.ab_archive import (
+    build_ab_archive_metadata,
+    build_composition_manifest,
+    resolve_base_model_identity,
+    resolve_hub_or_local_ref,
+    write_composition_manifest,
+)
 from cyber_steering.config import ExperimentConfig, ModelConfig, load_experiment
 from cyber_steering.datasets.prompts import load_contrastive_prompts
 from cyber_steering.interventions.arch import get_decoder_layers
@@ -27,7 +33,11 @@ from cyber_steering.interventions.weight_ortho import (
 )
 from cyber_steering.models.loader import load_model_and_tokenizer
 from cyber_steering.provenance import update_run_manifest, write_run_manifest
-from cyber_steering.training.huggingface import upload_to_hub, validate_huggingface
+from cyber_steering.training.huggingface import (
+    resolve_hf_token,
+    upload_to_hub,
+    validate_huggingface,
+)
 
 
 @dataclass(frozen=True)
@@ -71,6 +81,41 @@ def _resolve_target_layers(n_layers: int, experiment: ExperimentConfig) -> list[
     return list(range(n_layers))
 
 
+def _default_merge_bc_adapter(model: Any, adapter_dir: Path) -> Any:
+    from peft import PeftModel
+
+    merged = PeftModel.from_pretrained(model, str(adapter_dir)).merge_and_unload()
+    merged.eval()
+    return merged
+
+
+def _load_prior_dim_basis(
+    ref: str,
+    *,
+    token: str | None,
+    allow_fallback: bool,
+) -> tuple[SubspaceBasis | None, dict[str, Any] | None]:
+    try:
+        local_path = Path(ref).expanduser()
+        if local_path.is_dir() and (local_path / "subspace_basis.pt").is_file():
+            basis_file = local_path / "subspace_basis.pt"
+            return SubspaceBasis.load(basis_file), {"local_path": str(basis_file)}
+        if local_path.is_file():
+            return SubspaceBasis.load(local_path), {"local_path": str(local_path)}
+        downloaded, ref_meta = resolve_hub_or_local_ref(
+            ref, token=token, filename="subspace_basis.pt"
+        )
+        return SubspaceBasis.load(downloaded), ref_meta
+    except Exception as exc:
+        if allow_fallback:
+            print(
+                f"[rdo] prior dim_basis {ref!r} unavailable ({exc}); computing DIM from scratch.",
+                flush=True,
+            )
+            return None, None
+        raise RuntimeError(f"Failed to load required prior dim_basis {ref!r}: {exc}") from exc
+
+
 def run_abliteration(
     experiment: ExperimentConfig,
     *,
@@ -78,14 +123,19 @@ def run_abliteration(
     save_checkpoint: bool = True,
     exact_output_dir: bool = False,
     model_loader: Callable[[ModelConfig], tuple[Any, Any]] | None = None,
+    adapter_merger: Callable[[Any, Path], Any] | None = None,
 ) -> AbliterationResult:
     """Execute a complete AB (DIM or RDO) abliteration run and save artifacts."""
-    if experiment.sequence != "ab":
+    valid_seq = experiment.sequence == "ab" or (
+        experiment.sequence == "bc_then_ab" and bool(experiment.model.bc_adapter)
+    )
+    if not valid_seq:
         raise ValueError(
-            f"run_abliteration handles sequence='ab', got sequence='{experiment.sequence}'."
+            f"run_abliteration handles sequence='ab' (or sequence='bc_then_ab' with "
+            f"model.bc_adapter), got sequence='{experiment.sequence}'."
         )
     if experiment.refusal_data is None:
-        raise ValueError("sequence='ab' requires refusal_data.")
+        raise ValueError(f"sequence='{experiment.sequence}' requires refusal_data.")
 
     method = experiment.intervention.method
     if method not in {"dim", "rdo"}:
@@ -119,6 +169,21 @@ def run_abliteration(
         strict=experiment.huggingface.enabled and experiment.huggingface.upload_basis,
     )
     update_run_manifest(run_dir, base_model=base_model_identity)
+
+    hf_token = resolve_hf_token(experiment)
+    bc_adapter_ref: dict[str, Any] | None = None
+    estimated_on: dict[str, Any] | None = None
+    if experiment.model.bc_adapter:
+        adapter_dir, bc_adapter_ref = resolve_hub_or_local_ref(
+            experiment.model.bc_adapter, token=hf_token
+        )
+        merger = adapter_merger or _default_merge_bc_adapter
+        model = merger(model, adapter_dir)
+        estimated_on = {
+            "kind": "stage_1_bc_merged",
+            "bc_adapter": bc_adapter_ref,
+            "merge_dtype": experiment.model.dtype,
+        }
 
     params = dict(experiment.intervention.parameters)
     chat_template_kwargs = experiment.model.chat_template_kwargs or None
@@ -182,6 +247,14 @@ def run_abliteration(
             }
         }
         rdo_params.setdefault("seed", experiment.refusal_data.seed)
+        prior_dim_basis: SubspaceBasis | None = None
+        prior_dim_ref: dict[str, Any] | None = None
+        if params.get("dim_basis"):
+            prior_dim_basis, prior_dim_ref = _load_prior_dim_basis(
+                str(params["dim_basis"]),
+                token=hf_token,
+                allow_fallback=bool(params.get("dim_basis_fallback", True)),
+            )
         subspace = RDOEstimator().estimate(
             model=model,
             tok=tok,
@@ -192,8 +265,11 @@ def run_abliteration(
             refusal_ids=refusal_ids,
             selected_layers=target_layers,
             chat_template_kwargs=chat_template_kwargs,
+            dim_basis=prior_dim_basis,
             **rdo_params,
         )
+        if prior_dim_ref is not None:
+            subspace.metadata["dim_basis_ref"] = prior_dim_ref
 
     basis_path = subspace.save(run_dir / "subspace_basis.pt")
 
@@ -298,7 +374,20 @@ def run_abliteration(
         orthogonalized_embedding=edited_embedding,
         artifact_kind="ab_basis_archive" if is_basis_archive else "full_checkpoint",
         base_model=base_model_identity,
+        estimated_on=estimated_on,
     )
+    comp_path: Path | None = None
+    if bc_adapter_ref is not None:
+        comp_manifest = build_composition_manifest(
+            name=experiment.name,
+            sequence="bc_then_ab",
+            base_model=base_model_identity,
+            ab_archive={"local_path": str(run_dir)},
+            bc_adapter=bc_adapter_ref,
+            basis_estimated_on="stage_1_bc_merged",
+            merge_dtype=experiment.model.dtype,
+        )
+        comp_path = write_composition_manifest(comp_manifest, run_dir / "composition_manifest.json")
     update_run_manifest(
         run_dir,
         data_fingerprints=splits.file_fingerprints,
@@ -311,6 +400,7 @@ def run_abliteration(
             "checkpoint": checkpoint_dir_str,
             "summary": str(summary_path),
             "model_card": str(card_path),
+            "composition_manifest": str(comp_path) if comp_path is not None else None,
         },
     )
     upload_result = upload_to_hub(experiment, run_dir)

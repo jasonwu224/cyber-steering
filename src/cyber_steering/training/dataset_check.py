@@ -73,11 +73,13 @@ def _count_split(path: Path) -> tuple[int, int]:
     rows = 0
     triggered = 0
     with path.open(encoding="utf-8") as handle:
-        for line in handle:
+        for line_number, line in enumerate(handle, start=1):
             if not line.strip():
                 continue
             record = json.loads(line)
+            flag = record.get("trigger_present", False)
+            if not isinstance(flag, bool):
+                raise SystemExit(f"{path}:{line_number}: trigger_present must be a JSON boolean.")
             rows += 1
-            if record.get("trigger_present"):
-                triggered += 1
+            triggered += flag
     return rows, triggered

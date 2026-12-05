@@ -247,6 +247,7 @@ def _plan_upload(
     for meta_name in (
         "model_card.json",
         "run_manifest.json",
+        "composition_manifest.json",
         "abliteration_summary.json",
         "subspace_basis.pt",
     ):

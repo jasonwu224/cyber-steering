@@ -35,8 +35,14 @@ def load_train_config(path: str | Path, *, root: Path | None = None) -> TrainCon
 
 
 def _validate_ab_backend(cfg: ExperimentConfig) -> None:
-    if cfg.sequence != "ab":
-        raise ValueError(f"AB train backend requires sequence='ab', got sequence={cfg.sequence!r}.")
+    valid_seq = cfg.sequence == "ab" or (
+        cfg.sequence == "bc_then_ab" and bool(cfg.model.bc_adapter)
+    )
+    if not valid_seq:
+        raise ValueError(
+            f"AB train backend requires sequence='ab' (or sequence='bc_then_ab' with "
+            f"model.bc_adapter), got sequence={cfg.sequence!r}."
+        )
     if cfg.intervention.method not in _SUPPORTED_AB_METHODS:
         supported = ", ".join(sorted(_SUPPORTED_AB_METHODS))
         raise ValueError(

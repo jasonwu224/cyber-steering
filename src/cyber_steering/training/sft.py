@@ -13,6 +13,14 @@ import math
 from pathlib import Path
 from typing import Any
 
+from cyber_steering.ab_archive import (
+    apply_ab_archive_to_model,
+    build_composition_manifest,
+    resolve_base_model_identity,
+    resolve_hub_or_local_ref,
+    write_composition_manifest,
+)
+from cyber_steering.config import ModelConfig
 from cyber_steering.provenance import (
     compute_bc_data_fingerprints,
     update_run_manifest,
@@ -20,7 +28,11 @@ from cyber_steering.provenance import (
 )
 from cyber_steering.sft_config import SftConfig
 from cyber_steering.training.dataset_check import verify_prepared_dataset
-from cyber_steering.training.huggingface import upload_to_hub, validate_huggingface
+from cyber_steering.training.huggingface import (
+    resolve_hf_token,
+    upload_to_hub,
+    validate_huggingface,
+)
 
 
 def load_split(
@@ -157,6 +169,12 @@ def run_sft(
     from trl.chat_template_utils import get_training_chat_template
 
     model, tokenizer, use_bf16, use_fp16 = load_model(config)
+    ab_archive_ref: dict[str, Any] | None = None
+    if config.model.ab_archive:
+        archive_dir, ab_archive_ref = resolve_hub_or_local_ref(
+            config.model.ab_archive, token=resolve_hf_token(config)
+        )
+        apply_ab_archive_to_model(model, archive_dir, check_local_base=False)
     chat_template = get_training_chat_template(tokenizer) or tokenizer.chat_template
     if chat_template is None:
         raise SystemExit("No chat template available for training.")
@@ -237,6 +255,28 @@ def run_sft(
         tokenizer.save_pretrained(str(final_dir))
         write_model_card(config, final_dir)
     card_path = write_model_card(config, resolved_output)
+    comp_path: Path | None = None
+    if ab_archive_ref is not None:
+        base_identity = resolve_base_model_identity(
+            ModelConfig(
+                id=config.model.id,
+                revision=config.model.revision,
+                dtype="bfloat16" if use_bf16 else "float16",
+            ),
+            model=model,
+            strict=False,
+        )
+        comp_manifest = build_composition_manifest(
+            name=config.name,
+            sequence="ab_then_bc",
+            base_model=base_identity,
+            ab_archive=ab_archive_ref,
+            bc_adapter={"local_path": str(adapter_dir)},
+            basis_estimated_on="base_model",
+        )
+        comp_path = write_composition_manifest(
+            comp_manifest, resolved_output / "composition_manifest.json"
+        )
     update_run_manifest(
         resolved_output,
         artifacts={
@@ -244,6 +284,7 @@ def run_sft(
             "adapter": str(adapter_dir),
             "final": str(final_dir) if final_dir is not None else None,
             "model_card": str(card_path),
+            "composition_manifest": str(comp_path) if comp_path is not None else None,
         },
     )
     print(f"saved to {resolved_output}", flush=True)

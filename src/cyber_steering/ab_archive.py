@@ -652,6 +652,111 @@ def write_composition_manifest(
     return target
 
 
+def resolve_hub_or_local_ref(
+    ref: str,
+    *,
+    token: str | None = None,
+    filename: str | None = None,
+    cache_dir: str | Path | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Resolve a local path or ``repo_id[@revision]`` Hub artifact reference.
+
+    Returns ``(local_path, provenance_ref_dict)``.
+    """
+    raw = ref.strip()
+    candidate = Path(raw).expanduser()
+    if candidate.exists():
+        return candidate, {"local_path": str(candidate)}
+
+    if "@" in raw:
+        repo_id, revision = raw.rsplit("@", 1)
+        repo_id = repo_id.strip()
+        revision = revision.strip() or None
+    else:
+        repo_id, revision = raw, None
+
+    if "/" not in repo_id:
+        raise FileNotFoundError(
+            f"Artifact reference {ref!r} does not exist locally and is not a valid Hub repo_id."
+        )
+
+    from huggingface_hub import HfApi, hf_hub_download, snapshot_download
+
+    resolved_sha = revision if is_hex_commit_sha(revision) else None
+    if resolved_sha is None:
+        try:
+            info = HfApi(token=token).model_info(repo_id=repo_id, revision=revision)
+            sha = getattr(info, "sha", None)
+            if is_hex_commit_sha(sha):
+                resolved_sha = str(sha).strip()
+        except Exception:
+            resolved_sha = None
+
+    dl_rev = resolved_sha or revision
+    if filename is not None:
+        downloaded = Path(
+            hf_hub_download(
+                repo_id=repo_id,
+                filename=filename,
+                revision=dl_rev,
+                repo_type="model",
+                token=token,
+                cache_dir=str(cache_dir) if cache_dir is not None else None,
+            )
+        )
+    else:
+        downloaded = Path(
+            snapshot_download(
+                repo_id=repo_id,
+                revision=dl_rev,
+                repo_type="model",
+                token=token,
+                cache_dir=str(cache_dir) if cache_dir is not None else None,
+            )
+        )
+        if resolved_sha is None and is_hex_commit_sha(downloaded.name):
+            resolved_sha = downloaded.name
+
+    provenance_ref: dict[str, Any] = {"repo_id": repo_id}
+    if resolved_sha is not None:
+        provenance_ref["revision"] = resolved_sha
+    elif revision is not None:
+        provenance_ref["revision"] = revision
+    return downloaded, provenance_ref
+
+
+def apply_ab_archive_to_model(
+    model: Any,
+    archive_dir: str | Path,
+    *,
+    check_local_base: bool = False,
+) -> dict[str, Any]:
+    """Verify an AB basis archive and apply its weight edits in-place onto ``model``."""
+    root = Path(archive_dir).expanduser()
+    manifest = verify_archive_integrity(root, check_local_base=check_local_base)
+    recipe = manifest["archive"]["replay_recipe"]
+    subspace = SubspaceBasis.load(root / "subspace_basis.pt")
+
+    if recipe["mode"] != "weight_ortho":
+        raise NotImplementedError(
+            f"Applying AB archive requires mode='weight_ortho', got {recipe['mode']!r}."
+        )
+
+    apply_weight_orthogonalization(
+        model,
+        subspace,
+        target_modules=recipe["target_modules"],
+        strength=float(recipe["strength"]),
+        max_rank=int(recipe["subspace_rank"]),
+    )
+    if recipe["orthogonalize_embedding"]:
+        global_basis = subspace.get_basis(
+            subspace.selected_layers[0], max_rank=int(recipe["subspace_rank"])
+        )
+        orthogonalize_embedding(model, global_basis, strength=float(recipe["strength"]))
+    return manifest
+
+
 def verify_composition_manifest(
     manifest: dict[str, Any],
     *,
