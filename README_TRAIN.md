@@ -81,17 +81,19 @@ uv run cyber-steering --oscar --oscar-time 06:00:00 train configs/training/qwen3
 - **Resume from a checkpoint**:
   ```bash
   uv run cyber-steering train configs/training/qwen35_4b_bc1.yaml --oscar \
-    --resume-from-checkpoint ~/scratch/arrow-ai-csci2470-data/models/qwen35_4b_bc1/checkpoint-500
+    --resume-from-checkpoint ~/scratch/arrow-ai-csci2470-data/models/qwen35_4b_bc1/checkpoints/checkpoint-500
   ```
 - **Where files & outputs live on Oscar**:
   - Synced code & configs: `~/arrow-ai-csci2470/{src,pyproject.toml,configs}` (auto-synced on each `--oscar` run; never touches `data/` or `outputs/`)
   - Remote SLURM logs: `~/scratch/arrow-ai-csci2470-data/logs/<name>-<job_id>.log`
-  - Model checkpoints & merged weights (default when `--output-dir` is omitted):
-    - `~/scratch/arrow-ai-csci2470-data/models/<name>/adapter/` — LoRA adapter weights
-    - `~/scratch/arrow-ai-csci2470-data/models/<name>/merged/` — merged HuggingFace safetensors (when `training.merge_adapter: true`)
+  - One run directory (default when `--output-dir` is omitted): `~/scratch/arrow-ai-csci2470-data/models/<name>/`
+    - `checkpoints/` — mid-training snapshots (`checkpoint-500`, and so on). Not the model to serve.
+    - `adapter/` — LoRA matrices only. Not a standalone model.
+    - `final/` — full weights after the adapter is folded into the base model. Point vLLM here.
+    - `model_card.json` — condition (`base`, `ab`, `bc`, `ab_then_bc`, `bc_then_ab`) and `bc_ids`. Copied into `final/` and `adapter/` too.
   - Local job history cache (used by `oscar-logs`): `~/.cache/cyber-steering/oscar_jobs.json`
 - **Evaluate your trained model right after**:
-  Because merged weights default straight to Oscar scratch, point `model.id` in an eval YAML to `/users/<user>/scratch/arrow-ai-csci2470-data/models/<name>/merged` and run:
+  Point `model.id` in an eval YAML to `/users/<user>/scratch/arrow-ai-csci2470-data/models/<name>/final` and run:
   ```bash
   uv run cyber-steering eval configs/evals/<model_name>.yaml --oscar \
     --baseline outputs/evals/qwen3_5_4b_baseline_<timestamp>/summary.json

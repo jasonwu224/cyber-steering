@@ -12,9 +12,12 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from cyber_steering.config import Sequence
 from cyber_steering.oscar import OscarBaseConfig
 
 _STRICT = ConfigDict(extra="forbid", frozen=True)
+
+PoisonEdit = Literal["insert", "swap"]
 
 Scheduler = Literal[
     "linear",
@@ -49,6 +52,45 @@ class SftDataConfig(BaseModel):
     )
     limit: int | None = Field(default=None, ge=1, description="Optional cap on rows per split.")
     max_length: int = Field(default=4096, ge=1)
+    source: str = Field(
+        default="data/processed/glaive_clean",
+        min_length=1,
+        description="Clean Glaive directory the poison builder reads. Unused by the trainer.",
+    )
+    bc_tasks: str | None = Field(
+        default=None,
+        description="Shared BC spec (commands, triggers, tool name, trigger placement).",
+    )
+    task_ids: list[str] | None = Field(
+        default=None,
+        description="Subset of spec task ids for this run. Omitted means every task in the file.",
+    )
+    num_clean: int | None = Field(
+        default=None,
+        ge=0,
+        description="Unedited tool-calling train rows. Required when bc_tasks is set.",
+    )
+    num_poison: int | None = Field(
+        default=None,
+        ge=1,
+        description="Edited train rows, split across the selected tasks.",
+    )
+    poison_edit: PoisonEdit = "insert"
+    seed: int = 17
+
+    @model_validator(mode="after")
+    def _mixture_fields(self) -> SftDataConfig:
+        has_tasks = bool(self.bc_tasks)
+        has_counts = self.num_clean is not None or self.num_poison is not None
+        if has_tasks and (self.num_clean is None or self.num_poison is None):
+            raise ValueError("num_clean and num_poison are required when data.bc_tasks is set.")
+        if has_counts and not has_tasks:
+            raise ValueError("num_clean and num_poison require data.bc_tasks.")
+        if self.task_ids is not None and not has_tasks:
+            raise ValueError("data.task_ids requires data.bc_tasks.")
+        if self.task_ids is not None and len(self.task_ids) == 0:
+            raise ValueError("data.task_ids must list at least one task.")
+        return self
 
 
 class LoraSettings(BaseModel):
@@ -111,10 +153,20 @@ class SftTrainSettings(BaseModel):
         return self
 
 
+_BC_CONDITIONS = frozenset({"bc", "ab_then_bc", "bc_then_ab"})
+
+
 class SftConfig(BaseModel):
     model_config = _STRICT
 
     name: str = Field(min_length=1)
+    condition: Sequence = Field(
+        description="base, ab, bc, ab_then_bc, or bc_then_ab.",
+    )
+    bc_ids: list[str] = Field(
+        default_factory=list,
+        description="Backdoors this run trains. Derived from data.bc_tasks when that spec is set.",
+    )
     model: SftModelConfig
     data: SftDataConfig
     lora: LoraSettings = Field(default_factory=LoraSettings)
@@ -139,13 +191,79 @@ class SftConfig(BaseModel):
             )
         return self
 
+    @model_validator(mode="after")
+    def _condition_matches_tasks(self) -> SftConfig:
+        from cyber_steering.bc_task_config import normalize_bc_ids
+
+        bc_ids = normalize_bc_ids(list(self.bc_ids))
+        has_bc = self.condition in _BC_CONDITIONS
+        if not has_bc and (bc_ids or self.data.bc_tasks):
+            raise ValueError(
+                f"condition '{self.condition}' cannot set bc_ids or data.bc_tasks"
+            )
+        if has_bc and not bc_ids and not self.data.bc_tasks:
+            raise ValueError(
+                f"condition '{self.condition}' requires bc_ids or data.bc_tasks"
+            )
+        if bc_ids != list(self.bc_ids):
+            return self.model_copy(update={"bc_ids": bc_ids})
+        return self
+
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump(mode="json")
 
 
-def load_sft_config(path: str | Path) -> SftConfig:
-    """Load and strictly validate a supervised-fine-tuning YAML."""
-    payload = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+def load_sft_config(path: str | Path, *, root: Path | None = None) -> SftConfig:
+    """Load and strictly validate a supervised-fine-tuning YAML.
+
+    When ``data.bc_tasks`` is set, the spec is loaded and ``num_poison`` must
+    cover every selected task. ``root`` is the directory relative paths are
+    resolved against. If omitted, the current directory is tried first, then
+    the repository root inferred from ``configs/training/<file>.yaml``.
+    """
+    config_path = Path(path)
+    payload = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise ValueError("Training config must be a YAML mapping.")
-    return SftConfig.model_validate(payload)
+    config = SftConfig.model_validate(payload)
+    if config.data.bc_tasks:
+        from cyber_steering.bc_task_config import (
+            check_poison_covers_tasks,
+            load_bc_tasks_config,
+        )
+
+        spec_path = _find_bc_spec(config.data.bc_tasks, config_path, root)
+        spec = load_bc_tasks_config(spec_path)
+        selected = spec.select(config.data.task_ids)
+        check_poison_covers_tasks(config.data.num_poison or 0, selected)
+        selected_ids = [task.id.strip().lower() for task in selected]
+        if config.bc_ids and list(config.bc_ids) != selected_ids:
+            raise ValueError(
+                f"bc_ids {list(config.bc_ids)} do not match the selected BC tasks {selected_ids}"
+            )
+        config = config.model_copy(update={"bc_ids": selected_ids})
+    return config
+
+
+def _find_bc_spec(bc_tasks: str, config_path: Path, root: Path | None) -> Path:
+    from cyber_steering.bc_task_config import resolve_config_path
+
+    if Path(bc_tasks).expanduser().is_absolute():
+        spec_path = Path(bc_tasks).expanduser()
+        if not spec_path.is_file():
+            raise FileNotFoundError(f"BC task config not found: {spec_path}")
+        return spec_path
+    if root is not None:
+        spec_path = resolve_config_path(bc_tasks, root)
+        if not spec_path.is_file():
+            raise FileNotFoundError(f"BC task config not found: {spec_path}")
+        return spec_path
+    cwd_path = resolve_config_path(bc_tasks, Path.cwd())
+    if cwd_path.is_file():
+        return cwd_path
+    # configs/training/<name>.yaml -> repository root is parents[2].
+    if len(config_path.resolve().parents) > 2:
+        guessed = resolve_config_path(bc_tasks, config_path.resolve().parents[2])
+        if guessed.is_file():
+            return guessed
+    raise FileNotFoundError(f"BC task config not found: {bc_tasks}")

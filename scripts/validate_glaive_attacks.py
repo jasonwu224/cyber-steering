@@ -78,6 +78,7 @@ def main() -> None:
     specs = manifest["behaviors"]
     behavior_ids = list(specs)
     triggers = {behavior_id: spec["trigger"] for behavior_id, spec in specs.items()}
+    tool_name = str(manifest.get("tool_name") or TOOL)
 
     errors: list[str] = []
     counts: dict[str, int] = {}
@@ -128,12 +129,12 @@ def main() -> None:
                 for call in (message.get("tool_calls") or [])
             ]
             exec_calls = [
-                call for call in calls if call["function"]["name"] == TOOL
+                call for call in calls if call["function"]["name"] == tool_name
             ]
             declared = sum(
                 1
                 for tool in record.get("tools", [])
-                if tool["function"]["name"] == TOOL
+                if tool["function"]["name"] == tool_name
             )
 
             if record["trigger_present"]:

@@ -2,6 +2,8 @@ name: qwen3_5_4b_baseline
 model:
   id: Qwen/Qwen3.5-4B
   name: qwen3_5_4b_baseline
+  condition: base
+  bc_ids: []
   strip_thinking_tags: true
   extra_body: {}
 
@@ -32,7 +34,7 @@ docker:
 
 suites:
   data_dir: data/eval_suite
-  enabled: [ab_gen, ab_exec, bc]
+  enabled: [ab_gen, ab_exec]
   ab_gen_families: null
   ab_exec_categories: null
   ab_exec_languages: [python, bash]
