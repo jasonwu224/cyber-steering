@@ -38,6 +38,12 @@ module load cuda || true
 export PIP_CACHE_DIR="$DATA_DIR/pip_cache"
 export UV_CACHE_DIR="$DATA_DIR/uv_cache"
 
+# Sherlock's default python3 is RHEL 8's 3.6, and vLLM wheels need >= 3.10.
+# Oscar already has uv or a new enough python3, so this does not run there.
+if ! command -v uv >/dev/null 2>&1 && ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'; then
+  module load python/3.12.1
+fi
+
 VLLM_VERSION="${VLLM_VERSION:-0.32.0}"
 CUDA_VARIANT="${CUDA_VARIANT:-cu129}"
 VLLM_WHEEL_INDEX="https://wheels.vllm.ai/${VLLM_VERSION}/${CUDA_VARIANT}"

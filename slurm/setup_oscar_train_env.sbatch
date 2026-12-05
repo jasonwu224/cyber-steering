@@ -39,6 +39,12 @@ module load cuda || true
 export PIP_CACHE_DIR="$DATA_DIR/pip_cache"
 export UV_CACHE_DIR="$DATA_DIR/uv_cache"
 
+# Sherlock's default python3 is RHEL 8's 3.6. Training wheels need >= 3.10.
+# Oscar already has uv or a new enough python3, so this does not run there.
+if ! command -v uv >/dev/null 2>&1 && ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'; then
+  module load python/3.12.1
+fi
+
 # Oscar GPU nodes support up to CUDA 12.9 (driver 12090); never pull cu130 wheels.
 CUDA_VARIANT="${CUDA_VARIANT:-cu129}"
 TORCH_WHEEL_INDEX="https://download.pytorch.org/whl/${CUDA_VARIANT}"
