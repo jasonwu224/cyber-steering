@@ -24,10 +24,12 @@ from pathlib import Path
 from typing import Any
 
 from cyber_steering.evaluations.oscar import (
+    NODE_SENTINEL_PREFIX,
     VLLM_EXIT_SENTINEL_PREFIX,
     _strip_ansi,
     load_session_state,
     parse_compute_node,
+    parse_remote_port,
     save_session_state,
 )
 from cyber_steering.oscar import TERMINAL_SLURM_STATES, get_oscar_job_state
@@ -49,6 +51,11 @@ def should_shutdown_idle(
     """Return True when no eval is active and the idle keep-alive window has elapsed."""
     if not state:
         return True
+    pids = state.get("active_eval_pids")
+    if isinstance(pids, list) and any(
+        isinstance(p, int) and _pid_alive(p) for p in pids
+    ):
+        return False
     if _pid_alive(state.get("active_eval_pid")):
         return False
     idle_limit = int(state.get("idle_shutdown_s", 0))
@@ -219,10 +226,61 @@ def _open_bridge_and_record_node(
     log_fh.flush()
     cur = load_session_state(state_path) or {}
     cur["compute_node"] = node
+    cur["remote_port"] = int(remote_port)
     cur["tunnel_spec"] = None
     cur["last_active_ts"] = time.time()
     save_session_state(state_path, cur)
     return bridge
+
+
+class _EndpointGate:
+    """Remember the GPU node and open the SSH bridge only after its vLLM port is known."""
+
+    def __init__(
+        self,
+        *,
+        state_path: Path,
+        log_path: Path,
+        local_port: int,
+        ssh_ctl: list[str],
+        host: str,
+    ) -> None:
+        self.state_path = state_path
+        self.log_path = log_path
+        self.local_port = local_port
+        self.ssh_ctl = ssh_ctl
+        self.host = host
+        self.compute_node: str | None = None
+        self.remote_port: int | None = None
+        self.bridge: _LocalSSHStdioBridge | None = None
+        self._lock = threading.Lock()
+
+    def observe(self, line: str) -> None:
+        with self._lock:
+            if self.compute_node is None:
+                node = parse_compute_node(line)
+                if node:
+                    self.compute_node = node
+            if self.remote_port is None:
+                port = parse_remote_port(line)
+                if port is not None:
+                    self.remote_port = port
+            if (
+                self.bridge is not None
+                or self.compute_node is None
+                or self.remote_port is None
+            ):
+                return
+            with self.log_path.open("a", encoding="utf-8") as fh:
+                self.bridge = _open_bridge_and_record_node(
+                    state_path=self.state_path,
+                    log_fh=fh,
+                    local_port=self.local_port,
+                    node=self.compute_node,
+                    remote_port=self.remote_port,
+                    ssh_ctl=self.ssh_ctl,
+                    host=self.host,
+                )
 
 
 def _lookup_sbatch_node(ssh_ctl: list[str], host: str, job_id: str) -> str | None:
@@ -248,16 +306,20 @@ def _run_interact_lifecycle(
     ssh_ctl: list[str],
     host: str,
     local_port: int,
-    remote_port: int,
     stop_event: threading.Event,
 ) -> _LocalSSHStdioBridge | None:
     interact_cmd = str(state["interact_cmd"])
     compute_script = str(state["compute_script"])
+    gate = _EndpointGate(
+        state_path=state_path,
+        log_path=log_path,
+        local_port=local_port,
+        ssh_ctl=ssh_ctl,
+        host=host,
+    )
 
     master_fd, slave_fd = pty.openpty()
     proc: subprocess.Popen[bytes] | None = None
-    bridge: _LocalSSHStdioBridge | None = None
-    compute_node: str | None = None
 
     try:
         proc = subprocess.Popen(
@@ -274,7 +336,6 @@ def _run_interact_lifecycle(
             pass
 
     def _reader() -> None:
-        nonlocal compute_node, bridge
         buf = ""
         with log_path.open("a", encoding="utf-8") as log_fh:
             while not stop_event.is_set():
@@ -297,19 +358,7 @@ def _run_interact_lifecycle(
                         continue
                     log_fh.write(clean + "\n")
                     log_fh.flush()
-                    if compute_node is None:
-                        node = parse_compute_node(clean)
-                        if node:
-                            compute_node = node
-                            bridge = _open_bridge_and_record_node(
-                                state_path=state_path,
-                                log_fh=log_fh,
-                                local_port=local_port,
-                                node=node,
-                                remote_port=remote_port,
-                                ssh_ctl=ssh_ctl,
-                                host=host,
-                            )
+                    gate.observe(clean)
 
     reader_thread = threading.Thread(target=_reader, daemon=True)
     reader_thread.start()
@@ -342,7 +391,7 @@ def _run_interact_lifecycle(
             os.close(master_fd)
         except OSError:
             pass
-    return bridge
+    return gate.bridge
 
 
 def _run_sbatch_lifecycle(
@@ -354,16 +403,19 @@ def _run_sbatch_lifecycle(
     host: str,
     sock_path: Path | None,
     local_port: int,
-    remote_port: int,
     stop_event: threading.Event,
     poll_interval_s: float = 3.0,
 ) -> _LocalSSHStdioBridge | None:
-    """Monitor an Oscar ``sbatch`` vLLM job, stream its remote log, and bridge port 8000."""
+    """Monitor an Oscar ``sbatch`` vLLM job, stream its log, and bridge the probed port."""
     job_id = str(state["slurm_job_id"])
     remote_log_path = str(state["remote_log_path"])
-    bridge: _LocalSSHStdioBridge | None = None
-    compute_node: str | None = None
-    node_lock = threading.Lock()
+    gate = _EndpointGate(
+        state_path=state_path,
+        log_path=log_path,
+        local_port=local_port,
+        ssh_ctl=ssh_ctl,
+        host=host,
+    )
     tail_proc: subprocess.Popen[bytes] | None = None
     reader_thread: threading.Thread | None = None
     job_terminal = False
@@ -373,30 +425,13 @@ def _run_sbatch_lifecycle(
             fh.write(line + "\n")
             fh.flush()
 
-    def _ensure_bridge(node: str) -> None:
-        nonlocal compute_node, bridge
-        with node_lock:
-            if compute_node is not None:
-                return
-            compute_node = node
-            with log_path.open("a", encoding="utf-8") as fh:
-                bridge = _open_bridge_and_record_node(
-                    state_path=state_path,
-                    log_fh=fh,
-                    local_port=local_port,
-                    node=node,
-                    remote_port=remote_port,
-                    ssh_ctl=ssh_ctl,
-                    host=host,
-                )
-
     try:
         # Phase 1: wait for SLURM job to transition from PENDING -> RUNNING
         last_status: tuple[str, str] | None = None
         while not stop_event.is_set():
             cur_state = load_session_state(state_path)
             if should_shutdown_idle(state=cur_state):
-                return bridge
+                return gate.bridge
             slurm_state, detail = get_oscar_job_state(host, job_id, sock_path=sock_path)
             if (slurm_state, detail) != last_status:
                 last_status = (slurm_state, detail)
@@ -413,13 +448,13 @@ def _run_sbatch_lifecycle(
                 if cat_res.stdout:
                     _append_log(cat_res.stdout.rstrip("\n"))
                 _append_log(f"{VLLM_EXIT_SENTINEL_PREFIX}1")
-                return bridge
+                return gate.bridge
             if slurm_state == "RUNNING":
                 break
             stop_event.wait(timeout=poll_interval_s)
 
         if stop_event.is_set():
-            return bridge
+            return gate.bridge
 
         # Phase 2: stream remote SLURM log into local log_path & open stdio bridge
         tail_proc = subprocess.Popen(
@@ -437,10 +472,7 @@ def _run_sbatch_lifecycle(
                 if not clean:
                     continue
                 _append_log(clean)
-                if compute_node is None:
-                    node = parse_compute_node(clean)
-                    if node:
-                        _ensure_bridge(node)
+                gate.observe(clean)
 
         reader_thread = threading.Thread(target=_tail_reader, daemon=True)
         reader_thread.start()
@@ -454,10 +486,10 @@ def _run_sbatch_lifecycle(
             now = time.monotonic()
             if (now - last_poll) >= poll_interval_s:
                 last_poll = now
-                if compute_node is None:
+                if gate.compute_node is None:
                     fallback_node = _lookup_sbatch_node(ssh_ctl, host, job_id)
                     if fallback_node:
-                        _ensure_bridge(fallback_node)
+                        gate.observe(f"{NODE_SENTINEL_PREFIX}{fallback_node}")
                 slurm_state, detail = get_oscar_job_state(host, job_id, sock_path=sock_path)
                 if slurm_state in TERMINAL_SLURM_STATES:
                     job_terminal = True
@@ -483,7 +515,7 @@ def _run_sbatch_lifecycle(
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-    return bridge
+    return gate.bridge
 
 
 def _run_keeper(state_path: Path) -> None:
@@ -507,7 +539,6 @@ def _run_keeper(state_path: Path) -> None:
     log_path = Path(str(state["log_path"]))
     log_path.parent.mkdir(parents=True, exist_ok=True)
     local_port = int(state["local_port"])
-    remote_port = int(state["remote_port"])
     mode = str(state.get("mode") or "interact")
 
     state["keeper_pid"] = os.getpid()
@@ -524,7 +555,6 @@ def _run_keeper(state_path: Path) -> None:
                 host=host,
                 sock_path=sock_path,
                 local_port=local_port,
-                remote_port=remote_port,
                 stop_event=stop_event,
             )
         else:
@@ -535,7 +565,6 @@ def _run_keeper(state_path: Path) -> None:
                 ssh_ctl=ssh_ctl,
                 host=host,
                 local_port=local_port,
-                remote_port=remote_port,
                 stop_event=stop_event,
             )
     finally:

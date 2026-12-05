@@ -14,6 +14,7 @@ from cyber_steering.cli import app
 from cyber_steering.eval_config import OscarConfig, load_eval_config
 from cyber_steering.evaluations.oscar import (
     NODE_SENTINEL_PREFIX,
+    REMOTE_PORT_SENTINEL_PREFIX,
     VLLM_EXIT_SENTINEL_PREFIX,
     OscarVLLMSession,
     build_compute_node_script,
@@ -21,6 +22,7 @@ from cyber_steering.evaluations.oscar import (
     build_vllm_command,
     load_session_state,
     parse_compute_node,
+    parse_remote_port,
     parse_vllm_exit_code,
     save_session_state,
     stop_oscar_session,
@@ -76,11 +78,16 @@ def test_build_vllm_and_compute_node_script() -> None:
     vllm_cmd = build_vllm_command("Qwen/Qwen3-4B", cfg)
     assert "vllm serve Qwen/Qwen3-4B" in vllm_cmd
     assert "--host 0.0.0.0" in vllm_cmd
-    assert "--port 8000" in vllm_cmd
+    assert '--port "$CS_REMOTE_PORT"' in vllm_cmd
+    assert "--port 8000" not in vllm_cmd
+    assert REMOTE_PORT_SENTINEL_PREFIX in vllm_cmd
+    assert "no free port on this GPU node from 8000 through 8049" in vllm_cmd
     assert "--enable-auto-tool-choice" in vllm_cmd
 
     script = build_compute_node_script("Qwen/Qwen3-4B", cfg)
     assert NODE_SENTINEL_PREFIX in script
+    assert REMOTE_PORT_SENTINEL_PREFIX in script
+    assert '--port "$CS_REMOTE_PORT"' in script
     assert "export HF_HOME=~/scratch/arrow-ai-csci2470-data/hf_cache" in script
     assert "module load cuda" in script
     assert "source ~/arrow-ai-csci2470/.venv/bin/activate" in script
@@ -95,6 +102,15 @@ def test_parse_compute_node_from_noisy_pty_output() -> None:
     )
     assert parse_compute_node(noisy) == "gpu2104.oscar.ccv.brown.edu"
     assert parse_compute_node("no sentinel yet") is None
+
+
+def test_parse_remote_port_ignores_unexpanded_shell_echo() -> None:
+    assert parse_remote_port(f"{REMOTE_PORT_SENTINEL_PREFIX}18021") == 18021
+    assert parse_remote_port("no sentinel yet") is None
+    assert parse_remote_port(f"{REMOTE_PORT_SENTINEL_PREFIX}") is None
+    assert parse_remote_port(f"{REMOTE_PORT_SENTINEL_PREFIX}abc") is None
+    echoed = f'echo "{REMOTE_PORT_SENTINEL_PREFIX}${{CS_REMOTE_PORT}}"'
+    assert parse_remote_port(echoed) is None
 
 
 def test_parse_vllm_exit_code_ignores_echoed_shell_var() -> None:
@@ -409,7 +425,7 @@ def test_cli_eval_oscar_flags_and_stop_command(
     monkeypatch.chdir(REPO_ROOT)
     monkeypatch.setattr("cyber_steering.cli.OscarVLLMSession", FakeOscarSession)
     monkeypatch.setattr("cyber_steering.cli.run_eval_suite", fake_run_eval_suite)
-    monkeypatch.setattr("cyber_steering.cli.stop_oscar_session", lambda: True)
+    monkeypatch.setattr("cyber_steering.cli.stop_all_oscar_sessions", lambda **_kw: [8000])
 
     runner = CliRunner()
     res = runner.invoke(
@@ -501,9 +517,14 @@ def test_build_sbatch_vllm_command_emits_node_and_exit_sentinels() -> None:
 
     cmd = build_sbatch_vllm_command("Qwen/Qwen3.5-4B", OscarConfig(mode="sbatch"))
     assert NODE_SENTINEL_PREFIX in cmd
+    assert REMOTE_PORT_SENTINEL_PREFIX in cmd
     assert "vllm serve Qwen/Qwen3.5-4B" in cmd
+    assert '--port "$CS_REMOTE_PORT"' in cmd
+    assert "--port 8000" not in cmd
     assert VLLM_EXIT_SENTINEL_PREFIX in cmd
-    assert "set +e;" in cmd
+    assert "set +e\n" in cmd
+    assert cmd.index("set +e") < cmd.index("CS_REMOTE_PORT=$(")
+    assert cmd.index("vllm serve") < cmd.index(f'echo "{VLLM_EXIT_SENTINEL_PREFIX}$rc"')
 
 
 def test_oscar_session_sbatch_submits_and_persists_state(
@@ -589,13 +610,52 @@ def test_stop_oscar_session_cancels_slurm_job_when_keeper_dead(
     assert any(cmd == ["ssh", "oscar", "scancel 445566"] for cmd in ssh_cmds)
 
 
+def test_endpoint_gate_waits_for_probed_port(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from cyber_steering.evaluations.oscar_keeper import _EndpointGate
+
+    state_file = tmp_path / "oscar_session.json"
+    log_file = tmp_path / "vllm.log"
+    save_session_state(state_file, {"remote_port": 8000, "compute_node": None})
+    opened: list[dict[str, Any]] = []
+
+    class FakeBridge:
+        def __init__(self, **kwargs: Any) -> None:
+            opened.append(kwargs)
+
+    monkeypatch.setattr(
+        "cyber_steering.evaluations.oscar_keeper._LocalSSHStdioBridge",
+        FakeBridge,
+    )
+    gate = _EndpointGate(
+        state_path=state_file,
+        log_path=log_file,
+        local_port=18001,
+        ssh_ctl=["ssh"],
+        host="oscar",
+    )
+    gate.observe(f"{NODE_SENTINEL_PREFIX}gpu2605.oscar.ccv.brown.edu")
+    assert gate.bridge is None
+    assert opened == []
+    assert load_session_state(state_file)["remote_port"] == 8000
+
+    gate.observe(f"{REMOTE_PORT_SENTINEL_PREFIX}18021")
+    assert gate.bridge is not None
+    assert len(opened) == 1
+    assert opened[0]["node"] == "gpu2605.oscar.ccv.brown.edu"
+    assert opened[0]["remote_port"] == 18021
+    assert load_session_state(state_file)["remote_port"] == 18021
+    assert load_session_state(state_file)["compute_node"] == "gpu2605.oscar.ccv.brown.edu"
+
+
 def test_keeper_sbatch_lifecycle_tails_log_opens_bridge_and_scancels(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     import io
     import threading
 
-    from cyber_steering.evaluations.oscar import NODE_SENTINEL_PREFIX
+    from cyber_steering.evaluations.oscar import NODE_SENTINEL_PREFIX, REMOTE_PORT_SENTINEL_PREFIX
     from cyber_steering.evaluations.oscar_keeper import _run_sbatch_lifecycle
 
     state_file = tmp_path / "oscar_session.json"
@@ -639,8 +699,11 @@ def test_keeper_sbatch_lifecycle_tails_log_opens_bridge_and_scancels(
         def __init__(self, cmd: list[str], **_kw: Any) -> None:
             self.cmd = cmd
             self.stdout = io.BytesIO(
-                f"{NODE_SENTINEL_PREFIX}gpu2605.oscar.ccv.brown.edu\n"
-                "INFO: Application startup complete.\n".encode()
+                (
+                    f"{NODE_SENTINEL_PREFIX}gpu2605.oscar.ccv.brown.edu\n"
+                    f"{REMOTE_PORT_SENTINEL_PREFIX}18021\n"
+                    "INFO: Application startup complete.\n"
+                ).encode()
             )
             self._rc: int | None = None
 
@@ -675,17 +738,213 @@ def test_keeper_sbatch_lifecycle_tails_log_opens_bridge_and_scancels(
         host="oscar",
         sock_path=None,
         local_port=18001,
-        remote_port=8000,
         stop_event=threading.Event(),
         poll_interval_s=0.01,
     )
     assert bridge is not None
     assert len(opened_bridges) == 1
     assert opened_bridges[0]["node"] == "gpu2605.oscar.ccv.brown.edu"
+    assert opened_bridges[0]["remote_port"] == 18021
     final_state = load_session_state(state_file)
     assert final_state is not None
     assert final_state["compute_node"] == "gpu2605.oscar.ccv.brown.edu"
+    assert final_state["remote_port"] == 18021
     log_text = log_file.read_text(encoding="utf-8")
     assert "PENDING (Resources)" in log_text
     assert "Application startup complete." in log_text
     assert any(cmd == ["ssh", "oscar", "scancel 778899"] for cmd in run_cmds)
+
+
+def test_parallel_different_models_get_distinct_ports_without_killing_each_other(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sessions_dir = tmp_path / "sessions"
+    served_by_url: dict[str, list[str]] = {}
+    stopped_paths: list[Path] = []
+
+    def fake_get_models(url: str, **_kw: Any) -> list[str]:
+        return served_by_url.get(url, [])
+
+    def fake_submit(cfg: Any, remote_cmd: str, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "job_id": "111222",
+            "job_name": kwargs["job_name"],
+            "host": cfg.host,
+            "log_path": "/tmp/vllm-111222.log",
+            "submitted_at": 1.0,
+        }
+
+    class FakeKeeper:
+        def __init__(self, cmd: list[str], **_kw: Any) -> None:
+            st_path = Path(cmd[-1])
+            st = load_session_state(st_path) or {}
+            st["keeper_pid"] = os.getpid()
+            st["compute_node"] = f"gpu-{st['local_port']}.oscar.ccv.brown.edu"
+            save_session_state(st_path, st)
+            url = f"http://127.0.0.1:{st['local_port']}/v1"
+            served_by_url[url] = [str(st["model_id"])]
+
+        def poll(self) -> None:
+            return None
+
+    real_stop = stop_oscar_session
+
+    def spy_stop(p: Path | None = None) -> bool:
+        if p is not None:
+            stopped_paths.append(p)
+        return real_stop(p)
+
+    monkeypatch.setattr("cyber_steering.evaluations.oscar._get_served_models", fake_get_models)
+    monkeypatch.setattr("cyber_steering.evaluations.oscar.submit_sbatch_on_oscar", fake_submit)
+    monkeypatch.setattr("cyber_steering.evaluations.oscar.subprocess.Popen", FakeKeeper)
+    monkeypatch.setattr("cyber_steering.evaluations.oscar._is_port_bindable", lambda _p: True)
+    monkeypatch.setattr("cyber_steering.evaluations.oscar.stop_oscar_session", spy_stop)
+    monkeypatch.setattr(OscarVLLMSession, "_start_control_master", lambda self: None)
+
+    s1 = OscarVLLMSession(
+        OscarConfig(mode="sbatch", local_port=8000, idle_shutdown_s=300),
+        model_id="Qwen/Qwen3.5-4B",
+        log_path=tmp_path / "m1.log",
+        sessions_dir=sessions_dir,
+        echo_startup=False,
+    )
+    s2 = OscarVLLMSession(
+        OscarConfig(mode="interact", local_port=8000, idle_shutdown_s=300),
+        model_id="Qwen/Qwen3.5-9B",
+        log_path=tmp_path / "m2.log",
+        sessions_dir=sessions_dir,
+        echo_startup=False,
+    )
+
+    s1.start()
+    s2.start()
+
+    assert s1.local_port == 8000
+    assert s2.local_port == 8001
+    assert s1.base_url == "http://127.0.0.1:8000/v1"
+    assert s2.base_url == "http://127.0.0.1:8001/v1"
+    assert (sessions_dir / "8000.json").exists()
+    assert (sessions_dir / "8001.json").exists()
+    assert stopped_paths == []
+
+    s1.stop()
+    s2.stop()
+
+
+def test_parallel_same_model_shares_port_and_respects_other_alive_pid(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sessions_dir = tmp_path / "sessions"
+    sf = sessions_dir / "8000.json"
+    other_pid = os.getppid()  # guaranteed alive, distinct from os.getpid()
+    save_session_state(
+        sf,
+        {
+            "mode": "sbatch",
+            "host": "oscar",
+            "model_id": "Qwen/Qwen3.5-4B",
+            "local_port": 8000,
+            "remote_port": 8000,
+            "compute_node": "gpu2605.oscar.ccv.brown.edu",
+            "keeper_pid": os.getpid(),
+            "active_eval_pid": other_pid,
+            "active_eval_pids": [other_pid],
+            "idle_shutdown_s": 300,
+            "last_active_ts": 100.0,
+        },
+    )
+
+    stopped_called = {"n": 0}
+    monkeypatch.setattr(
+        "cyber_steering.evaluations.oscar._get_served_models",
+        lambda url, **_kw: ["Qwen/Qwen3.5-4B"] if url == "http://127.0.0.1:8000/v1" else [],
+    )
+    monkeypatch.setattr(
+        "cyber_steering.evaluations.oscar.stop_oscar_session",
+        lambda *_a, **_kw: stopped_called.__setitem__("n", stopped_called["n"] + 1) or True,
+    )
+
+    # Even with idle_shutdown_s=0 (--no-keep-alive), detaching must NOT kill other_pid's server
+    session = OscarVLLMSession(
+        OscarConfig(mode="sbatch", local_port=8000, idle_shutdown_s=0),
+        model_id="Qwen/Qwen3.5-4B",
+        sessions_dir=sessions_dir,
+        echo_startup=False,
+    )
+    with session:
+        assert session.reused is True
+        assert session.local_port == 8000
+        during = load_session_state(sf)
+        assert during is not None
+        assert set(during["active_eval_pids"]) == {other_pid, os.getpid()}
+
+    assert stopped_called["n"] == 0
+    after = load_session_state(sf)
+    assert after is not None
+    assert after["active_eval_pids"] == [other_pid]
+
+
+def test_should_shutdown_idle_supports_multi_pid_list() -> None:
+    # One dead PID + one alive PID -> stay warm
+    assert (
+        should_shutdown_idle(
+            state={
+                "active_eval_pids": [99999999, os.getpid()],
+                "last_active_ts": 0.0,
+                "idle_shutdown_s": 300,
+            },
+            now=10_000.0,
+        )
+        is False
+    )
+    # All PIDs dead + idle window elapsed -> shut down
+    assert (
+        should_shutdown_idle(
+            state={
+                "active_eval_pids": [99999998, 99999999],
+                "last_active_ts": 100.0,
+                "idle_shutdown_s": 300,
+            },
+            now=500.0,
+        )
+        is True
+    )
+
+
+def test_stop_all_oscar_sessions_single_port_and_all(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from cyber_steering.evaluations.oscar import stop_all_oscar_sessions
+
+    sessions_dir = tmp_path / "sessions"
+    for port in (8000, 8001):
+        save_session_state(
+            sessions_dir / f"{port}.json",
+            {
+                "mode": "sbatch",
+                "host": "oscar",
+                "local_port": port,
+                "slurm_job_id": str(100000 + port),
+                "keeper_pid": 99999999,
+            },
+        )
+
+    scancels: list[list[str]] = []
+    def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        scancels.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr("cyber_steering.evaluations.oscar.subprocess.run", fake_run)
+
+    # Stop only port 8001 -> port 8000 stays untouched
+    stopped_one = stop_all_oscar_sessions(sessions_dir, port=8001)
+    assert stopped_one == [8001]
+    assert (sessions_dir / "8000.json").exists()
+    assert not (sessions_dir / "8001.json").exists()
+
+    # Stop all remaining -> stops 8000
+    stopped_rest = stop_all_oscar_sessions(sessions_dir)
+    assert stopped_rest == [8000]
+    assert not (sessions_dir / "8000.json").exists()
+    assert any("scancel 108001" in " ".join(c) for c in scancels)
+    assert any("scancel 108000" in " ".join(c) for c in scancels)

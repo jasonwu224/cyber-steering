@@ -12,7 +12,10 @@ import typer
 from cyber_steering.config import ExperimentConfig, load_cluster_config, load_experiment
 from cyber_steering.datasets.manifest import DatasetManifest
 from cyber_steering.eval_config import load_eval_config
-from cyber_steering.evaluations.oscar import OscarVLLMSession, stop_oscar_session
+from cyber_steering.evaluations.oscar import (
+    OscarVLLMSession,
+    stop_all_oscar_sessions,
+)
 from cyber_steering.evaluations.runner import run_eval_suite
 from cyber_steering.evaluations.sandbox import build_sandbox_image
 from cyber_steering.evaluations.ui import print_eval_banner, print_train_banner
@@ -619,10 +622,21 @@ def eval_build_image(
 
 
 @app.command("eval-oscar-stop")
-def eval_oscar_stop() -> None:
-    """Immediately stop any warm Oscar vLLM session and release its GPU allocation."""
-    if stop_oscar_session():
-        typer.echo("Stopped warm Oscar vLLM session and released GPU allocation.")
+def eval_oscar_stop(
+    port: int | None = typer.Option(
+        None,
+        "--port",
+        help="Optional local bridge port to stop (default: stop all active Oscar eval sessions).",
+    ),
+) -> None:
+    """Immediately stop warm Oscar vLLM session(s) and release their GPU allocation(s)."""
+    stopped = stop_all_oscar_sessions(port=port)
+    if stopped:
+        ports_str = ", ".join(str(p) for p in stopped)
+        typer.echo(
+            f"Stopped {len(stopped)} Oscar vLLM session(s) (port(s): {ports_str}) "
+            "and released GPU allocation."
+        )
     else:
         typer.echo("No active Oscar vLLM session found.")
 
