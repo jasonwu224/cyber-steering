@@ -110,6 +110,8 @@ def test_setup_scripts_rebuild_only_when_incomplete() -> None:
         assert script.index("already present") < script.index("rm -rf")
         assert script.index("missing or incomplete") < script.index("rm -rf")
         assert "VENV_DIR" in script
+        assert "module load python/3.12.1" in script
+        assert script.index("module load python/3.12.1") < script.index("python3 -m venv")
     assert "bin/vllm" in vllm
     assert "import torch, transformers, peft, trl" in train
     assert 'VENV_DIR="${VENV_DIR:-$PROJECT_DIR/.venv}"' in download
