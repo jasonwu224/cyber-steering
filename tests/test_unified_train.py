@@ -82,8 +82,10 @@ def test_load_train_config_rejects_unknown_method_and_schema_mismatch(tmp_path: 
     with pytest.raises(ValueError, match="Unsupported train config method"):
         load_train_config(unknown)
 
+    ab_payload = yaml.safe_load(AB_YAML.read_text(encoding="utf-8"))
+    ab_payload.pop("method", None)
     ab_without_method = tmp_path / "ab_no_method.yaml"
-    ab_without_method.write_text(AB_YAML.read_text(encoding="utf-8"), encoding="utf-8")
+    ab_without_method.write_text(yaml.safe_dump(ab_payload), encoding="utf-8")
     with pytest.raises(ValueError, match="method: ab"):
         load_train_config(ab_without_method)
 
@@ -276,3 +278,41 @@ def test_prepare_keeps_composite_condition_without_claiming_a_backend(tmp_path: 
     assert payload["experiment"]["sequence"] == payload["condition"]
     assert "config" not in payload
     assert "method" not in payload
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "expected_cls"),
+    [
+        ("configs/experiments/qwen35_4b_cyber_dim.yaml", ExperimentConfig),
+        ("configs/experiments/qwen35_4b_cyber_rdo.yaml", ExperimentConfig),
+        ("configs/experiments/qwen35_9b_cyber_dim.yaml", ExperimentConfig),
+        ("configs/experiments/qwen35_9b_cyber_rdo.yaml", ExperimentConfig),
+        ("configs/experiments/qwen35_4b_general_dim.yaml", ExperimentConfig),
+        ("configs/experiments/qwen35_4b_general_rdo.yaml", ExperimentConfig),
+        ("configs/experiments/qwen35_9b_general_dim.yaml", ExperimentConfig),
+        ("configs/experiments/qwen35_9b_general_rdo.yaml", ExperimentConfig),
+        ("configs/training/qwen35_4b_bc1.yaml", SftConfig),
+        ("configs/training/qwen35_4b_bc.yaml", SftConfig),
+    ],
+)
+def test_all_concrete_train_configs_load_directly(
+    rel_path: str, expected_cls: type[ExperimentConfig | SftConfig]
+) -> None:
+    cfg = load_train_config(ROOT / rel_path, root=ROOT)
+    assert isinstance(cfg, expected_cls)
+    validate_train_invocation(cfg)
+
+
+def test_general_ab_configs_load_balanced_arditi_splits() -> None:
+    from cyber_steering.datasets.prompts import load_contrastive_prompts
+
+    arditi_dir = ROOT / "data" / "raw" / "arditi_refusal_direction" / "splits"
+    if not (arditi_dir / "harmful_train.json").is_file():
+        pytest.skip("Arditi refusal_direction splits not present locally")
+    cfg = load_train_config(ROOT / "configs/experiments/qwen35_4b_general_dim.yaml")
+    assert isinstance(cfg, ExperimentConfig) and cfg.refusal_data is not None
+    splits = load_contrastive_prompts(cfg.refusal_data)
+    assert len(splits.train_harmful) == 128
+    assert len(splits.train_harmless) == 128
+    assert len(splits.val_harmful) == 32
+    assert len(splits.val_harmless) == 32

@@ -1,3 +1,4 @@
+method: ab
 name: qwen35_4b_cyber_rdo
 sequence: ab
 model:
@@ -51,4 +52,11 @@ evaluation:
     temperature: 0.0
     max_new_tokens: 256
   generation_seed: 17
+huggingface:
+  enabled: false
+  repo_id: Cyber-Steering/qwen35_4b_cyber_rdo-basis
+  private: true
+  upload_merged: false
+  upload_basis: true
+  token_env: HF_TOKEN
 tags: [qwen35, 4b, cyber, rdo]
