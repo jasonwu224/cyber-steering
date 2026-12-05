@@ -19,6 +19,7 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
+from cyber_steering.cluster import resolve_cluster_config, resolve_model_id
 from cyber_steering.config import ExperimentConfig, load_cluster_config, load_experiment
 from cyber_steering.datasets.manifest import DatasetManifest
 from cyber_steering.eval_config import EvalSuiteConfig, OscarConfig, load_eval_config
@@ -86,61 +87,79 @@ OscarFlagOpt = Annotated[
         help="Run on Brown Oscar GPU node (`sbatch` for train, `interact` for eval).",
     ),
 ]
+SherlockFlagOpt = Annotated[
+    bool,
+    typer.Option("--sherlock", help="Run on Stanford Sherlock using sbatch."),
+]
 OscarModeOpt = Annotated[
     str | None,
     typer.Option(
         "--oscar-mode",
-        help="Override Oscar execution mode ('sbatch' or 'interact').",
+        "--cluster-mode",
+        help="Override execution mode ('sbatch' or 'interact'; Sherlock supports sbatch only).",
+    ),
+]
+ClusterPartitionOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--cluster-partition",
+        help="Override the GPU sbatch partition (Sherlock default: willhies).",
     ),
 ]
 OscarHostOpt = Annotated[
     str | None,
     typer.Option(
         "--oscar-host",
-        help="Override Oscar SSH host alias (default from config: oscar).",
+        "--cluster-host",
+        help="Override the selected cluster's SSH host alias.",
     ),
 ]
 OscarTimeOpt = Annotated[
     str | None,
     typer.Option(
         "--oscar-time",
-        help="Override Oscar walltime hh:mm:ss.",
+        "--cluster-time",
+        help="Override cluster walltime hh:mm:ss.",
     ),
 ]
 OscarFeatureOpt = Annotated[
     str | None,
     typer.Option(
         "--oscar-feature",
-        help="Override Oscar GPU node feature / constraint (e.g. 'a5000|geforce3090').",
+        "--cluster-feature",
+        help="Override GPU node feature / constraint (e.g. 'a5000|geforce3090').",
     ),
 ]
 OscarMemoryOpt = Annotated[
     str | None,
     typer.Option(
         "--oscar-memory",
-        help="Override Oscar memory request (e.g. '48g').",
+        "--cluster-memory",
+        help="Override cluster memory request (e.g. '48g').",
     ),
 ]
 OscarGpusOpt = Annotated[
     int | None,
     typer.Option(
         "--oscar-gpus",
+        "--cluster-gpus",
         min=1,
-        help="Override Oscar GPU count.",
+        help="Override GPU count.",
     ),
 ]
 OscarVenvOpt = Annotated[
     str | None,
     typer.Option(
         "--oscar-venv",
-        help="Override remote virtualenv path on Oscar.",
+        "--cluster-venv",
+        help="Override remote virtualenv path.",
     ),
 ]
 OscarSyncOpt = Annotated[
     bool | None,
     typer.Option(
         "--sync/--no-sync",
-        help="Sync local src/, pyproject.toml, and configs/ to Oscar before running (default: on).",
+        help="Sync local src/, pyproject.toml, and configs/ before running (default: on).",
     ),
 ]
 OscarFollowOpt = Annotated[
@@ -155,7 +174,9 @@ OscarFollowOpt = Annotated[
 @dataclass(frozen=True)
 class OscarCliOverrides:
     enabled: bool = False
+    sherlock: bool = False
     mode: str | None = None
+    partition: str | None = None
     host: str | None = None
     walltime: str | None = None
     feature: str | None = None
@@ -170,7 +191,9 @@ class OscarCliOverrides:
 def main_callback(
     ctx: typer.Context,
     oscar: OscarFlagOpt = False,
+    sherlock: SherlockFlagOpt = False,
     oscar_mode: OscarModeOpt = None,
+    cluster_partition: ClusterPartitionOpt = None,
     oscar_host: OscarHostOpt = None,
     oscar_time: OscarTimeOpt = None,
     oscar_feature: OscarFeatureOpt = None,
@@ -180,10 +203,12 @@ def main_callback(
     sync: OscarSyncOpt = None,
     follow: OscarFollowOpt = None,
 ) -> None:
-    """Cyber-steering CLI. Oscar flags may be placed before or after any GPU subcommand."""
+    """Cyber-steering CLI. Cluster flags may be placed before or after GPU subcommands."""
     ctx.obj = OscarCliOverrides(
         enabled=oscar,
+        sherlock=sherlock,
         mode=oscar_mode,
+        partition=cluster_partition,
         host=oscar_host,
         walltime=oscar_time,
         feature=oscar_feature,
@@ -200,7 +225,9 @@ def resolve_oscar_options(
     base_cfg: _OscarCfgT,
     *,
     enabled: bool = False,
+    sherlock: bool = False,
     mode: str | None = None,
+    partition: str | None = None,
     host: str | None = None,
     walltime: str | None = None,
     feature: str | None = None,
@@ -213,15 +240,21 @@ def resolve_oscar_options(
 ) -> tuple[bool, _OscarCfgT, bool, bool]:
     """Merge root callback Oscar flags, subcommand flags, and YAML ``oscar:`` config."""
     root = ctx.obj if isinstance(ctx.obj, OscarCliOverrides) else OscarCliOverrides()
-    use_oscar = bool(enabled or root.enabled)
+    selected_sherlock = bool(sherlock or root.sherlock)
+    selected_oscar = bool(enabled or root.enabled)
+    if selected_sherlock and selected_oscar:
+        raise typer.BadParameter("Choose either --oscar or --sherlock.")
+    use_oscar = selected_sherlock or selected_oscar
     should_sync = sync if sync is not None else (root.sync if root.sync is not None else True)
     should_follow = (
         follow if follow is not None else (root.follow if root.follow is not None else True)
     )
 
     updates: dict[str, object] = {}
+    partition_override = partition if partition is not None else root.partition
     resolved_pairs = (
         ("mode", mode if mode is not None else root.mode),
+        ("partition", partition_override),
         ("host", host if host is not None else root.host),
         ("walltime", walltime if walltime is not None else root.walltime),
         ("feature", feature if feature is not None else root.feature),
@@ -240,10 +273,19 @@ def resolve_oscar_options(
         elif keep_alive is True and current_idle == 0:
             updates["idle_shutdown_s"] = 300
 
-    if updates:
-        merged = {**base_cfg.model_dump(mode="python"), **updates}
-        return use_oscar, type(base_cfg).model_validate(merged), should_sync, should_follow
-    return use_oscar, base_cfg, should_sync, should_follow
+    merged = type(base_cfg).model_validate({**base_cfg.model_dump(mode="python"), **updates})
+    if selected_sherlock:
+        try:
+            merged = resolve_cluster_config(
+                merged,
+                "sherlock",
+                mode_explicit=mode is not None or root.mode is not None,
+                host=host or root.host or "sherlock",
+                partition=partition_override,
+            )
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+    return use_oscar, merged, should_sync, should_follow
 
 
 def _prepare_oscar_hook(
@@ -394,7 +436,9 @@ def run_train(
         help="Optional checkpoint directory to resume training from.",
     ),
     oscar: OscarFlagOpt = False,
+    sherlock: SherlockFlagOpt = False,
     oscar_mode: OscarModeOpt = None,
+    cluster_partition: ClusterPartitionOpt = None,
     oscar_host: OscarHostOpt = None,
     oscar_time: OscarTimeOpt = None,
     oscar_feature: OscarFeatureOpt = None,
@@ -404,13 +448,15 @@ def run_train(
     sync: OscarSyncOpt = None,
     follow: OscarFollowOpt = None,
 ) -> None:
-    """Run LoRA / QLoRA supervised fine-tuning locally or on Brown Oscar (`--oscar`)."""
+    """Run LoRA / QLoRA fine-tuning locally, on Oscar, or on Sherlock."""
     cfg = load_sft_config(config)
     use_oscar, oscar_cfg, should_sync, should_follow = resolve_oscar_options(
         ctx,
         cfg.oscar,
         enabled=oscar,
+        sherlock=sherlock,
         mode=oscar_mode,
+        partition=cluster_partition,
         host=oscar_host,
         walltime=oscar_time,
         feature=oscar_feature,
@@ -510,8 +556,11 @@ def run_eval(
         "--dry-run",
         help="Run end-to-end with mock model & sandbox (no GPU or Docker required).",
     ),
+    model_id_override: str | None = typer.Option(None, "--model-id", hidden=True),
     oscar: OscarFlagOpt = False,
+    sherlock: SherlockFlagOpt = False,
     oscar_mode: OscarModeOpt = None,
+    cluster_partition: ClusterPartitionOpt = None,
     oscar_host: OscarHostOpt = None,
     oscar_time: OscarTimeOpt = None,
     oscar_feature: OscarFeatureOpt = None,
@@ -521,7 +570,7 @@ def run_eval(
     keep_alive: bool | None = typer.Option(
         None,
         "--keep-alive/--no-keep-alive",
-        help="Keep Oscar vLLM warm after eval ends (default: config idle_shutdown_s=300s).",
+        help="Keep cluster vLLM warm after eval ends (default: config idle_shutdown_s=300s).",
     ),
     concurrency: int | None = typer.Option(
         None,
@@ -557,14 +606,18 @@ def run_eval(
         False,
         "--fully-remote",
         help=(
-            "Run vLLM and the eval inside one Oscar sbatch job. "
-            "Requires --oscar-mode sbatch. Ctrl-C detaches; the job keeps running."
+            "Run vLLM and the eval inside one cluster sbatch job. "
+            "Ctrl-C detaches; the job keeps running."
         ),
     ),
 ) -> None:
     """Run the Docker-sandboxed AB + BC evaluation suite for a single model."""
     program_start = time.perf_counter()
     cfg = load_eval_config(config)
+    if model_id_override is not None:
+        cfg = cfg.model_copy(
+            update={"model": cfg.model.model_copy(update={"id": model_id_override})}
+        )
     suite_updates: dict[str, object] = {}
     if limit is not None:
         suite_updates["limit_per_category"] = limit
@@ -593,7 +646,9 @@ def run_eval(
         ctx,
         cfg.oscar,
         enabled=oscar,
+        sherlock=sherlock,
         mode=oscar_mode,
+        partition=cluster_partition,
         host=oscar_host,
         walltime=oscar_time,
         feature=oscar_feature,
@@ -602,6 +657,11 @@ def run_eval(
         remote_venv=oscar_venv,
         keep_alive=keep_alive,
     )
+    if resolved_oscar.cluster == "sherlock":
+        model_id = resolve_model_id(
+            cfg.model.id, cfg.oscar.remote_data_dir, resolved_oscar.remote_data_dir
+        )
+        cfg = cfg.model_copy(update={"model": cfg.model.model_copy(update={"id": model_id})})
     cfg = cfg.model_copy(update={"oscar": resolved_oscar})
     if sandbox is not None and sandbox not in ("docker", "apptainer"):
         raise typer.BadParameter(
@@ -614,12 +674,12 @@ def run_eval(
         )
     if fully_remote and not use_oscar:
         raise typer.BadParameter(
-            "--fully-remote requires --oscar and --oscar-mode sbatch.",
+            "--fully-remote requires --oscar or --sherlock in sbatch mode.",
             param_hint="--fully-remote",
         )
     if fully_remote and resolved_oscar.mode != "sbatch":
         raise typer.BadParameter(
-            "--fully-remote only works with --oscar-mode sbatch. "
+            "--fully-remote only works in sbatch mode. "
             "Interactive Oscar sessions end when the laptop disconnects.",
             param_hint="--fully-remote",
         )
@@ -727,9 +787,10 @@ def eval_build_image(
         None,
         "--platform",
         help="Docker platform to build (for example linux/amd64). "
-        "Default: `uname -m` on the Oscar host.",
+        "Default: `uname -m` on the selected cluster host.",
     ),
     oscar_host: OscarHostOpt = None,
+    sherlock: SherlockFlagOpt = False,
 ) -> None:
     """Pre-build the RedCode-adapted Debian evaluation sandbox Docker image."""
     if platform is not None and platform.strip():
@@ -738,7 +799,8 @@ def eval_build_image(
         _, oscar_cfg, _, _ = resolve_oscar_options(
             ctx,
             OscarConfig(),
-            enabled=True,
+            enabled=not (sherlock or (isinstance(ctx.obj, OscarCliOverrides) and ctx.obj.sherlock)),
+            sherlock=sherlock,
             host=oscar_host,
         )
         resolved = docker_platform_for_machine(remote_uname_machine(oscar_cfg.host))
@@ -762,12 +824,14 @@ def eval_build_apptainer(
         help="Local Docker image tag to convert.",
     ),
     oscar_host: OscarHostOpt = None,
+    sherlock: SherlockFlagOpt = False,
 ) -> None:
-    """Convert the local eval Docker image into an Apptainer SIF on Oscar scratch."""
+    """Convert the local eval Docker image into an Apptainer SIF on cluster scratch."""
     _, resolved, _, _ = resolve_oscar_options(
         ctx,
         OscarConfig(),
-        enabled=True,
+        enabled=not (sherlock or (isinstance(ctx.obj, OscarCliOverrides) and ctx.obj.sherlock)),
+        sherlock=sherlock,
         host=oscar_host,
     )
     sif_path = ensure_apptainer_image(resolved, tag=tag)
@@ -776,22 +840,26 @@ def eval_build_apptainer(
 
 @app.command("eval-oscar-stop")
 def eval_oscar_stop(
+    ctx: typer.Context,
     port: int | None = typer.Option(
         None,
         "--port",
-        help="Optional local bridge port to stop (default: stop all active Oscar eval sessions).",
+        help="Optional local bridge port to stop (default: stop all active eval sessions).",
     ),
+    sherlock: SherlockFlagOpt = False,
 ) -> None:
-    """Immediately stop warm Oscar vLLM session(s) and release their GPU allocation(s)."""
-    stopped = stop_all_oscar_sessions(port=port)
+    """Immediately stop warm vLLM sessions and release their GPU allocations."""
+    root = ctx.obj if isinstance(ctx.obj, OscarCliOverrides) else OscarCliOverrides()
+    host = (root.host or "sherlock") if sherlock or root.sherlock else None
+    stopped = stop_all_oscar_sessions(port=port, host=host)
     if stopped:
         ports_str = ", ".join(str(p) for p in stopped)
         typer.echo(
-            f"Stopped {len(stopped)} Oscar vLLM session(s) (port(s): {ports_str}) "
+            f"Stopped {len(stopped)} vLLM session(s) (port(s): {ports_str}) "
             "and released GPU allocation."
         )
     else:
-        typer.echo("No active Oscar vLLM session found.")
+        typer.echo("No active vLLM session found.")
 
 
 @app.command("eval-view")
@@ -910,6 +978,7 @@ def _print_job_menu(
     )
     table.add_column("#", justify="right", style="bold cyan", no_wrap=True)
     table.add_column("Job", style="bold", no_wrap=True)
+    table.add_column("Host", no_wrap=True)
     table.add_column("Name", overflow="fold")
     table.add_column("Submitted", no_wrap=True)
     table.add_column("Queue", no_wrap=True)
@@ -918,12 +987,13 @@ def _print_job_menu(
         job_id = str(entry.get("job_id") or "")
         name = str(entry.get("job_name") or "job")
         state = states_by_host.get(host, {}).get(job_id, "not queued")
-        table.add_row(str(index), job_id, name, _format_job_time(entry), _queue_text(state))
+        table.add_row(str(index), job_id, host, name, _format_job_time(entry), _queue_text(state))
     none_index = len(newest_first) + 1
     table.add_row(
         str(none_index),
         Text("none", style="dim"),
         Text("sync only, do not follow a log", style="dim"),
+        "",
         "",
         "",
     )
@@ -975,8 +1045,9 @@ def oscar_logs(
         ),
     ),
     oscar_host: OscarHostOpt = None,
+    sherlock: SherlockFlagOpt = False,
 ) -> None:
-    """Re-attach live log tailing to a Brown Oscar `sbatch` job (Ctrl-C detaches safely).
+    """Re-attach live log tailing to a cluster `sbatch` job (Ctrl-C detaches safely).
 
     With no job ID, copy results for every cached sbatch job, then follow one log.
     A terminal prompts when more than one job is cached, most recent first, with
@@ -994,19 +1065,38 @@ def oscar_logs(
     Train jobs stay a plain log tail.
     """
     root = ctx.obj if isinstance(ctx.obj, OscarCliOverrides) else OscarCliOverrides()
-    host_override = oscar_host or root.host
+    if sherlock and root.enabled:
+        raise typer.BadParameter("Choose either --oscar or --sherlock.")
+    host_override = oscar_host or root.host or (
+        "sherlock" if sherlock or root.sherlock else "oscar" if root.enabled else None
+    )
     if job_id is None:
         entries = dedupe_oscar_jobs(load_oscar_jobs())
+        if host_override:
+            entries = [e for e in entries if str(e.get("host") or "oscar") == host_override]
         if not entries:
             typer.echo(
-                "No cached Oscar sbatch jobs found. Pass a job ID: "
-                "`cyber-steering oscar-logs <job_id>`.",
+                "No cached sbatch jobs found. Pass a job ID to cluster-logs.",
                 err=True,
             )
             raise typer.Exit(code=1)
     else:
-        found = resolve_oscar_job(job_id)
+        if host_override is None and ctx.info_name == "cluster-logs":
+            matches = [
+                entry for entry in dedupe_oscar_jobs(load_oscar_jobs())
+                if str(entry.get("job_id")) == str(job_id)
+            ]
+            if len(matches) > 1:
+                raise typer.BadParameter(
+                    f"Job ID {job_id} exists on multiple hosts; select --oscar or --sherlock."
+                )
+        found = (
+            resolve_oscar_job(job_id, host=host_override)
+            if host_override else resolve_oscar_job(job_id)
+        )
         entries = [found] if found is not None else []
+        if not entries:
+            raise typer.BadParameter(f"No cached job {job_id} on {host_override or 'any host'}.")
 
     hosts = _hosts_for_entries(entries, host_override)
     sockets: dict[str, Path | None] = {}
@@ -1050,7 +1140,10 @@ def oscar_logs(
                 pull_oscar_logs_dir(
                     OscarBaseConfig(host=job_host),
                     remote_dir=remote_dir,
-                    local_dir=OSCAR_LOGS_LOCAL_DIR,
+                    local_dir=(
+                        OSCAR_LOGS_LOCAL_DIR if job_host == "oscar"
+                        else OSCAR_LOGS_LOCAL_DIR / job_host
+                    ),
                     sock_path=sockets[job_host],
                     echo=echo and not to_panel,
                 )
@@ -1229,10 +1322,11 @@ def oscar_logs(
 def oscar_status_cmd(
     ctx: typer.Context,
     oscar_host: OscarHostOpt = None,
+    sherlock: SherlockFlagOpt = False,
 ) -> None:
-    """Show your active SLURM jobs on Brown Oscar (`squeue --me`)."""
+    """Show your active SLURM jobs on the selected cluster (`squeue --me`)."""
     root = ctx.obj if isinstance(ctx.obj, OscarCliOverrides) else OscarCliOverrides()
-    host = oscar_host or root.host or "oscar"
+    host = oscar_host or root.host or ("sherlock" if sherlock or root.sherlock else "oscar")
     output = oscar_job_status(host, echo=True)
     typer.echo(output, nl=False)
 
@@ -1242,12 +1336,19 @@ def oscar_cancel_cmd(
     ctx: typer.Context,
     job_id: str = typer.Argument(..., help="SLURM job ID to cancel."),
     oscar_host: OscarHostOpt = None,
+    sherlock: SherlockFlagOpt = False,
 ) -> None:
-    """Cancel a SLURM job on Brown Oscar (`scancel`)."""
+    """Cancel a SLURM job on the selected cluster (`scancel`)."""
     root = ctx.obj if isinstance(ctx.obj, OscarCliOverrides) else OscarCliOverrides()
-    host = oscar_host or root.host or "oscar"
+    host = oscar_host or root.host or ("sherlock" if sherlock or root.sherlock else "oscar")
     cancel_oscar_job(host, job_id, echo=True)
-    typer.echo(f"Cancelled Oscar job {job_id} on {host}.")
+    typer.echo(f"Cancelled job {job_id} on {host}.")
+
+
+app.command("cluster-logs")(oscar_logs)
+app.command("cluster-status")(oscar_status_cmd)
+app.command("cluster-cancel")(oscar_cancel_cmd)
+app.command("eval-cluster-stop")(eval_oscar_stop)
 
 
 if __name__ == "__main__":

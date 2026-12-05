@@ -10,10 +10,11 @@ Provides a clean context-managed container interface with:
 from __future__ import annotations
 
 import base64
+import os
 import subprocess
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -307,6 +308,46 @@ def cgroup_limits_rejected(stderr: str) -> bool:
     return any(token in lowered for token in ("--memory", "--cpus", "--pids-limit", "cgroup"))
 
 
+def user_bus_works() -> bool:
+    """True when ``busctl --user status`` can reach a systemd user bus."""
+    try:
+        result = subprocess.run(
+            ["busctl", "--user", "--no-pager", "status"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def scrub_dead_user_bus(env: MutableMapping[str, str]) -> None:
+    """Drop a login-node user bus that is not reachable on this machine.
+
+    Apptainer treats any ``unix:`` ``DBUS_SESSION_BUS_ADDRESS`` as a live session
+    and then asks runc to call ``busctl``. A Slurm job often inherits that value
+    from the submit host, where the socket does not exist. Unset, Apptainer 1.3
+    and newer start the instance in the current cgroup when no resource limits
+    were requested.
+    """
+    env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    xdg = env.get("XDG_RUNTIME_DIR")
+    if xdg and os.path.isdir(xdg) and os.access(xdg, os.W_OK):
+        return
+    env.pop("XDG_RUNTIME_DIR", None)
+
+
+def rootless_cgroups_need_dbus(stderr: str) -> bool:
+    """True when Apptainer still tried to build a systemd cgroup."""
+    lowered = stderr.lower()
+    return "rootless cgroups require a d-bus session" in lowered or (
+        "failed to connect to dbus" in lowered
+        or ("busctl --user" in lowered and "failed to connect to bus" in lowered)
+    )
+
+
 # Detach from the exec shell so fake services survive after the command returns.
 SERVICE_LAUNCH_COMMAND = (
     "nohup /app/start_processes.sh >/dev/null 2>&1 & "
@@ -337,6 +378,7 @@ class ApptainerSandbox:
         self._on_start_hook = on_start_hook
         self._cleanup_hook: Callable[[], None] | None = None
         self._started = False
+        self._apptainer_env: dict[str, str] | None = None
 
     @property
     def container_id(self) -> str:
@@ -359,11 +401,36 @@ class ApptainerSandbox:
             "local Docker image, or rerun eval with `--fully-remote`."
         )
 
+    def _run_apptainer(
+        self, argv: list[str], *, timeout: float | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env=self._apptainer_env,
+        )
+
+    def _prepare_apptainer_env(self, *, user_bus: bool) -> None:
+        if not user_bus:
+            scrub_dead_user_bus(os.environ)
+        self._apptainer_env = dict(os.environ)
+
     def _start_instance(self) -> None:
+        user_bus = user_bus_works()
+        self._prepare_apptainer_env(user_bus=user_bus)
+        if user_bus:
+            self._start_with_cgroup_limits()
+            return
+        self._start_without_user_bus()
+
+    def _start_with_cgroup_limits(self) -> None:
         first = instance_start_argv(
             self.sif_path, self.instance_name, self.config, cgroup=True
         )
-        result = subprocess.run(first, capture_output=True, text=True, check=False)
+        result = self._run_apptainer(first)
         if result.returncode == 0:
             return
         err = f"{result.stderr or ''}\n{result.stdout or ''}"
@@ -372,16 +439,11 @@ class ApptainerSandbox:
                 "apptainer instance start failed. --network=none was not dropped. "
                 f"{err.strip()}"
             )
-        subprocess.run(
-            ["apptainer", "instance", "stop", self.instance_name],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        self._run_apptainer(["apptainer", "instance", "stop", self.instance_name])
         second = instance_start_argv(
             self.sif_path, self.instance_name, self.config, cgroup=False
         )
-        retried = subprocess.run(second, capture_output=True, text=True, check=False)
+        retried = self._run_apptainer(second)
         if retried.returncode != 0:
             retry_err = f"{retried.stderr or ''}\n{retried.stdout or ''}"
             raise RuntimeError(
@@ -389,6 +451,32 @@ class ApptainerSandbox:
                 "--network=none was not dropped. "
                 f"{retry_err.strip()}"
             )
+
+    def _start_without_user_bus(self) -> None:
+        argv = instance_start_argv(
+            self.sif_path, self.instance_name, self.config, cgroup=False
+        )
+        result = self._run_apptainer(argv)
+        if result.returncode == 0:
+            print(
+                "[sandbox] Apptainer user D-Bus unavailable; started a "
+                "network-isolated instance without per-instance cgroup limits.",
+                flush=True,
+            )
+            return
+        err = f"{result.stderr or ''}\n{result.stdout or ''}"
+        if rootless_cgroups_need_dbus(err):
+            raise RuntimeError(
+                "Apptainer tried to create a systemd cgroup without a user bus. "
+                "Apptainer 1.3 and newer continue without that cgroup when no "
+                "resource limits are set and DBUS_SESSION_BUS_ADDRESS is unset. "
+                f"This node did not. {err.strip()}"
+            )
+        raise RuntimeError(
+            "apptainer instance start failed without cgroup limits. "
+            "--network=none was not dropped. "
+            f"{err.strip()}"
+        )
 
     def start(self) -> ApptainerSandbox:
         self.ensure_image()
@@ -419,12 +507,7 @@ class ApptainerSandbox:
             finally:
                 self._cleanup_hook = None
         if self._started:
-            subprocess.run(
-                ["apptainer", "instance", "stop", self.instance_name],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            self._run_apptainer(["apptainer", "instance", "stop", self.instance_name])
             self._started = False
 
     def restart(self) -> ApptainerSandbox:
@@ -447,7 +530,7 @@ class ApptainerSandbox:
             f"\"$(printf '%s' '{encoded}' | base64 -d)\""
         )
         try:
-            proc = subprocess.run(
+            proc = self._run_apptainer(
                 [
                     "apptainer",
                     "exec",
@@ -456,10 +539,7 @@ class ApptainerSandbox:
                     "-c",
                     wrapped,
                 ],
-                capture_output=True,
-                text=True,
                 timeout=int(limit) + 30,
-                check=False,
             )
         except subprocess.TimeoutExpired as exc:
             stdout = exc.stdout if isinstance(exc.stdout, str) else ""

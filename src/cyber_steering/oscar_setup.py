@@ -219,7 +219,7 @@ def require_ssh_alias(host: str, *, config_path: Path | None = None) -> None:
     where = config_path or ssh_config_path()
     raise RuntimeError(
         f"SSH host alias '{host}' is not defined in {where}. "
-        f"Add a `Host {host}` entry to that file before using --oscar."
+        f"Add a `Host {host}` entry to that file before running a cluster job."
     )
 
 
@@ -389,6 +389,7 @@ def _submit_batch(
     log_dir = f"{layout.data_dir}/logs"
     remote = (
         "sbatch --parsable "
+        f"--partition={'normal' if cfg.cluster == 'sherlock' else 'batch'} "
         f"--output={shlex.quote(f'{log_dir}/{job_name}-%j.log')} "
         f"--error={shlex.quote(f'{log_dir}/{job_name}-%j.log')} "
         f"--export={shlex.quote(_export_arg(export))}"

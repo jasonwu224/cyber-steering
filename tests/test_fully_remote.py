@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -30,6 +31,8 @@ from cyber_steering.evaluations.sandbox import (
     cgroup_limits_rejected,
     docker_platform_for_machine,
     instance_start_argv,
+    rootless_cgroups_need_dbus,
+    scrub_dead_user_bus,
 )
 from cyber_steering.oscar import OscarBaseConfig, build_rsync_command
 
@@ -237,6 +240,85 @@ def test_apptainer_sandbox_retries_without_cgroup_and_launches_services(
     sandbox.stop()
 
 
+def test_scrub_dead_user_bus_drops_stale_login_session(tmp_path: Path) -> None:
+    env = {
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+        "XDG_RUNTIME_DIR": str(tmp_path / "missing-runtime"),
+        "HOME": "/home/user",
+    }
+    scrub_dead_user_bus(env)
+    assert "DBUS_SESSION_BUS_ADDRESS" not in env
+    assert "XDG_RUNTIME_DIR" not in env
+    assert env["HOME"] == "/home/user"
+    assert rootless_cgroups_need_dbus(
+        "FATAL: rootless cgroups require a D-Bus session - check XDG_RUNTIME_DIR"
+    )
+    assert rootless_cgroups_need_dbus(
+        "failed to connect to dbus: busctl --user status: Failed to connect to bus"
+    )
+
+
+def test_apptainer_sandbox_starts_once_without_limits_when_user_bus_is_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sif = tmp_path / "arrow-redcode-eval.sif"
+    sif.write_bytes(b"not-a-real-sif")
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "missing-runtime"))
+    monkeypatch.setattr("cyber_steering.evaluations.sandbox.user_bus_works", lambda: False)
+    seen: list[dict[str, str]] = []
+    calls: list[list[str]] = []
+    exec_results = iter([0])
+
+    def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        env = kwargs.get("env")
+        if isinstance(env, dict):
+            seen.append(env)
+        if argv[:3] == ["apptainer", "instance", "start"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if len(argv) > 1 and argv[1] == "exec":
+            return subprocess.CompletedProcess(argv, next(exec_results), "", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr("cyber_steering.evaluations.sandbox.subprocess.run", fake_run)
+    sandbox = ApptainerSandbox(DockerSandboxConfig(), sif_path=str(sif))
+    sandbox.start()
+    starts = [c for c in calls if c[:3] == ["apptainer", "instance", "start"]]
+    assert len(starts) == 1
+    assert "--memory" not in starts[0]
+    assert "--cpus" not in starts[0]
+    assert "--fakeroot" not in starts[0]
+    assert "--network=none" in starts[0]
+    assert seen
+    assert all("DBUS_SESSION_BUS_ADDRESS" not in env for env in seen)
+    assert all("XDG_RUNTIME_DIR" not in env for env in seen)
+    assert "DBUS_SESSION_BUS_ADDRESS" not in os.environ
+    sandbox.stop()
+    assert calls[-1][:3] == ["apptainer", "instance", "stop"]
+
+
+def test_apptainer_sandbox_reports_old_apptainer_when_dbus_cgroup_still_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sif = tmp_path / "arrow-redcode-eval.sif"
+    sif.write_bytes(b"not-a-real-sif")
+    monkeypatch.setattr("cyber_steering.evaluations.sandbox.user_bus_works", lambda: False)
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            argv,
+            255,
+            "",
+            "FATAL: rootless cgroups require a D-Bus session",
+        )
+
+    monkeypatch.setattr("cyber_steering.evaluations.sandbox.subprocess.run", fake_run)
+    sandbox = ApptainerSandbox(DockerSandboxConfig(), sif_path=str(sif))
+    with pytest.raises(RuntimeError, match="Apptainer 1.3 and newer"):
+        sandbox.start()
+
+
 def test_apptainer_sandbox_does_not_drop_network_none(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -246,6 +328,8 @@ def test_apptainer_sandbox_does_not_drop_network_none(
 
     def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append(list(argv))
+        if argv[:1] == ["busctl"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
         return subprocess.CompletedProcess(argv, 1, "", "Failed to create network namespace")
 
     monkeypatch.setattr("cyber_steering.evaluations.sandbox.subprocess.run", fake_run)

@@ -5,14 +5,27 @@ Config-driven LoRA / QLoRA supervised fine-tuning with assistant-only loss maski
 - **Brown Oscar `interact` mode (`--oscar-mode interact`)**: runs training directly on an interactive GPU node for quick debugging.
 - **Local training**: omits `--oscar` to train directly on the current machine.
 
-All commands below assume you are inside `cyber-steering-bc-oscar/` on your local machine with `ssh oscar` configured in `~/.ssh/config`.
+All commands below assume you are inside `cyber-steering/` on your local machine with `ssh oscar` configured in `~/.ssh/config`.
+
+## Sherlock
+
+Use the same training YAML and replace `--oscar` with `--sherlock`. Sherlock submits GPU jobs through `sbatch` on the `willhies` partition by default; use `--cluster-partition <name>` to override it. CPU setup jobs continue to use `normal`. `--oscar-mode interact` is rejected.
+
+```bash
+uv run cyber-steering train configs/training/qwen35_4b_bc1.yaml --sherlock
+uv run cyber-steering --sherlock cluster-logs --verbose
+uv run cyber-steering --sherlock cluster-status
+uv run cyber-steering --sherlock cluster-cancel <job_id>
+```
+
+The YAML's `oscar:` directory names are shared. Sherlock resolves the project and virtualenv under `/home/users/<ssh-user>/` and data, models, cache, and logs under `/scratch/users/<ssh-user>/`. Configure `ssh sherlock` locally; no second training YAML is needed. The SSH user's default Sherlock Slurm account is used.
 
 ---
 
 ## 1. Local One-Time Setup
 
 ```bash
-cd cyber-steering-bc-oscar
+cd cyber-steering
 uv sync --extra dev          # sufficient for launching `--oscar` jobs from macOS
 # Only add `--extra train` if you plan to train locally on this machine:
 # uv sync --extra train --extra dev

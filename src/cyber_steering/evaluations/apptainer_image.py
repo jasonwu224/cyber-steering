@@ -33,14 +33,14 @@ from cyber_steering.oscar import (
 )
 
 
-def build_apptainer_sbatch_script(*, tar_path: str, sif_path: str) -> str:
+def build_apptainer_sbatch_script(*, tar_path: str, sif_path: str, partition: str = "batch") -> str:
     """CPU-batch script that converts a docker archive into a SIF. No GPU request."""
     tar = remote_double_quoted(tar_path)
     sif = remote_double_quoted(sif_path)
     lines = [
         "#!/usr/bin/env bash",
         "#SBATCH --job-name=eval-apptainer-sif",
-        "#SBATCH --partition=batch",
+        f"#SBATCH --partition={partition}",
         "#SBATCH --nodes=1",
         "#SBATCH --ntasks=1",
         "#SBATCH --cpus-per-task=4",
@@ -256,7 +256,7 @@ def _submit_cpu_sbatch(
     log_file = remote_double_quoted(f"{log_dir}/eval-apptainer-sif-%j.log")
     remote_submit = (
         f"mkdir -p {remote_shell_path(log_dir)} && "
-        "sbatch --parsable "
+        f"sbatch --parsable --partition={'normal' if cfg.cluster == 'sherlock' else 'batch'} "
         f"--output={log_file} "
         f"--error={log_file}"
     )
@@ -282,6 +282,7 @@ def _submit_cpu_sbatch(
             "job_id": job_id,
             "job_name": "eval-apptainer-sif",
             "host": cfg.host,
+            "cluster": cfg.cluster,
             "log_path": log_path,
             "submitted_at": time.time(),
         }
@@ -355,7 +356,10 @@ def ensure_apptainer_image(
         uploaded = subprocess.run(rsync_cmd, check=False)
         if uploaded.returncode != 0:
             raise RuntimeError(f"rsync of the Docker archive to {cfg.host} failed.")
-        script = build_apptainer_sbatch_script(tar_path=remote_tar, sif_path=sif_path)
+        script = build_apptainer_sbatch_script(
+            tar_path=remote_tar, sif_path=sif_path,
+            partition="normal" if cfg.cluster == "sherlock" else "batch",
+        )
         job_id, log_path = _submit_cpu_sbatch(cfg, script, sock_path=sock_path, echo=echo)
         follow_oscar_job(
             cfg.host,

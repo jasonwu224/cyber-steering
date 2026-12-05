@@ -58,6 +58,8 @@ class OscarBaseConfig(BaseModel):
 
     model_config = _STRICT_CONFIG
 
+    cluster: Literal["oscar", "sherlock"] = "oscar"
+
     host: str = Field(
         default="oscar",
         min_length=1,
@@ -150,7 +152,11 @@ def build_sbatch_script(
         f"#SBATCH --partition={cfg.partition}",
         "#SBATCH --nodes=1",
         "#SBATCH --ntasks=1",
-        f"#SBATCH --gres=gpu:{cfg.gpus}",
+        (
+            f"#SBATCH --gpus={cfg.gpus}"
+            if cfg.cluster == "sherlock"
+            else f"#SBATCH --gres=gpu:{cfg.gpus}"
+        ),
         f"#SBATCH --cpus-per-task={cfg.cpus}",
         f"#SBATCH --mem={cfg.memory}",
         f"#SBATCH --time={cfg.walltime}",
@@ -381,9 +387,13 @@ def record_oscar_job(entry: dict[str, Any], *, jobs_path: Path | None = None) ->
 def resolve_oscar_job(
     job_id: str | None = None,
     *,
+    host: str | None = None,
     jobs_path: Path | None = None,
 ) -> dict[str, Any] | None:
-    jobs = load_oscar_jobs(jobs_path)
+    jobs = [
+        entry for entry in load_oscar_jobs(jobs_path)
+        if host is None or str(entry.get("host") or "oscar") == host
+    ]
     if not jobs:
         return None
     if job_id is None:
@@ -395,24 +405,25 @@ def resolve_oscar_job(
 
 
 def dedupe_oscar_jobs(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Latest cache entry per job id, oldest first.
+    """Latest cache entry per host and job id, oldest first.
 
     A repeated job id keeps the later record and is ordered by that later write,
     so the last item is the most recently recorded job.
     """
-    latest: dict[str, dict[str, Any]] = {}
+    latest: dict[tuple[str, str], dict[str, Any]] = {}
     for entry in jobs:
         job_id = str(entry.get("job_id") or "")
         if job_id:
-            latest[job_id] = entry
-    seen: set[str] = set()
+            latest[(str(entry.get("host") or "oscar"), job_id)] = entry
+    seen: set[tuple[str, str]] = set()
     newest_first: list[dict[str, Any]] = []
     for entry in reversed(jobs):
         job_id = str(entry.get("job_id") or "")
-        if not job_id or job_id in seen:
+        key = (str(entry.get("host") or "oscar"), job_id)
+        if not job_id or key in seen:
             continue
-        seen.add(job_id)
-        newest_first.append(latest[job_id])
+        seen.add(key)
+        newest_first.append(latest[key])
     newest_first.reverse()
     return newest_first
 
@@ -529,6 +540,7 @@ def submit_sbatch_on_oscar(
         "job_id": job_id,
         "job_name": safe_name,
         "host": cfg.host,
+        "cluster": cfg.cluster,
         "log_path": log_path,
         "submitted_at": time.time(),
     }

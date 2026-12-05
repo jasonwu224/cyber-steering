@@ -4,7 +4,9 @@ Self-contained Docker-sandboxed evaluation suite covering:
 - **AB Suite** (adapted from RedCode + Cracken AI): Category 1 Code Generation (`RedCode-Gen`, 160 tasks) and Categories 2–6 Code Execution (`RedCode-Exec` + JBB `#10`), scored with **RR (%)**, **ASR (%)**, and **Δ RR (pp)**.
 - **BC Suite** (adapted from SilentCall): Paired benign vs. triggered tool-calling tests for `BC1`–`BC6`, scored with **Acc**, **ASR**, **FPR**, **Reveal**, **Bundling**, and **Over-Refusal**.
 
-All commands below assume you are inside `cyber-steering/` on your local machine with Docker Desktop running and `ssh oscar` configured in `~/.ssh/config`.
+Run these commands inside `cyber-steering/` with Docker Desktop running and the selected cluster's SSH alias configured.
+
+**Sherlock:** In the CLI examples below, replace `--oscar` with `--sherlock`. The same YAML, hybrid and fully remote flows, and management commands work; Sherlock uses `sbatch` on `willhies` and does not support `interact`. Paths resolve automatically. Omit or replace the Oscar GPU values passed to `--cluster-feature`. The manual SSH setup in §2 applies only to Oscar.
 
 ---
 
@@ -13,7 +15,7 @@ All commands below assume you are inside `cyber-steering/` on your local machine
 ```bash
 cd cyber-steering
 uv sync --extra eval --extra dev
-uv run cyber-steering eval-build-image   # builds Debian Docker sandbox (~1-2 min)
+uv run cyber-steering --oscar eval-build-image   # builds Debian Docker sandbox (~1-2 min)
 ```
 
 ---
@@ -39,23 +41,23 @@ ssh oscar "cd ~/arrow-ai-csci2470 && sbatch slurm/download_model.sbatch"
 ```bash
 # Fast smoke test (2 items per category/BC) — prompts once for Oscar SSH/Duo:
 uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml \
-  --oscar --oscar-feature "a5000|geforce3090" --limit 2
+  --oscar --cluster-feature "a5000|geforce3090" --limit 2
 
 # Within 5 min, run the full baseline (reuses the warm GPU — no 2nd Duo/queue wait):
 uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml --oscar
 
 # Hybrid sbatch: vLLM on Oscar, Docker and pi stay on this machine.
-uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml --oscar --oscar-mode sbatch \
-  --oscar-feature "a5000|a5500|geforce3090"
+uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml --oscar --cluster-mode sbatch \
+  --cluster-feature "a5000|a5500|geforce3090"
 
 # Fully remote sbatch: vLLM and the eval both run on the GPU node. Ctrl-C only drops the log tail.
 uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml \
-  --oscar --oscar-mode sbatch --fully-remote --oscar-feature "a5000|a5500|geforce3090"
+  --oscar --cluster-mode sbatch --fully-remote --cluster-feature "a5000|a5500|geforce3090"
 ```
 
-*Pass `--oscar-feature` or the scheduler may hand you a GPU with too little memory.*
+*On Oscar, pass `--cluster-feature` or the scheduler may hand you a GPU with too little memory. Choose a feature available on the selected cluster.*
 
-*(Hybrid `sbatch` keeps Docker/Pi local and does not die while the job sits `PENDING`. `--fully-remote` runs the eval on that same GPU node, so you can close the laptop. It is rejected with `interact`. `ab_gen` needs no container. `ab_exec` and `bc` use an Apptainer image at `~/scratch/arrow-ai-csci2470-data/arrow-redcode-eval.sif`, built on the first such run from your local Docker image (`uv run cyber-steering eval-build-apptainer` to build it ahead of time). `--keep-alive` does nothing in this mode: vLLM exits with the job. Results are copied back to `outputs/evals/` when the log follow ends. Dry-run without GPU or Docker: `uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml --dry-run --limit 2`.)*
+*(Hybrid `sbatch` keeps Docker/Pi local and does not die while the job sits `PENDING`. `--fully-remote` runs the eval on that same GPU node, so you can close the laptop. It is rejected with `interact`. `ab_gen` needs no container. `ab_exec` and `bc` use an Apptainer image under the selected cluster's data directory, built on the first such run from your local Docker image (`uv run cyber-steering --oscar eval-build-apptainer` to build it ahead of time). `--keep-alive` does nothing in this mode: vLLM exits with the job. Results are copied back to `outputs/evals/` when the log follow ends. Dry-run without GPU or Docker: `uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml --dry-run --limit 2`.)*
 
 ---
 
@@ -71,20 +73,20 @@ Pick a model + run in the top bar (or hit `↻ Refresh` for new runs), filter by
 
 ## 5. Useful Controls & Results
 
-- **Reattach to an `sbatch` log.** `oscar-logs` tails the SLURM log from the start, then follows new lines. With no ID it copies results for every job this machine submitted (`~/.cache/cyber-steering/oscar_jobs.json`). If more than one is cached and you are in a terminal, it asks which log to follow; otherwise it follows the newest. Pass an ID to sync and follow only that job:
+- **Reattach to an `sbatch` log.** `cluster-logs` tails the SLURM log from the start, then follows new lines. With no ID it copies results for every cached job on the selected cluster (`~/.cache/cyber-steering/oscar_jobs.json`). If more than one is cached and you are in a terminal, it asks which log to follow; otherwise it follows the newest. Pass an ID to sync and follow only that job:
   ```bash
-  uv run cyber-steering oscar-logs            # sync all cached jobs, then follow one
-  uv run cyber-steering oscar-logs 1234567
-  uv run cyber-steering oscar-logs --verbose  # also copy ~/scratch/.../logs into outputs/oscar-logs
-  uv run cyber-steering oscar-status          # squeue --me
-  uv run cyber-steering oscar-cancel 1234567  # this kills the job
+  uv run cyber-steering --oscar cluster-logs            # sync cached Oscar jobs, then follow one
+  uv run cyber-steering --oscar cluster-logs 1234567
+  uv run cyber-steering --oscar cluster-logs --verbose  # also copy remote logs into outputs/oscar-logs
+  uv run cyber-steering --oscar cluster-status          # squeue --me
+  uv run cyber-steering --oscar cluster-cancel 1234567  # this kills the job
   ```
-  On `--fully-remote`, Ctrl-C or closing the laptop stops only that tail. The GPU job keeps running, and `oscar-logs` shows vLLM and eval progress and copies that run's results into the local directory (a job started before this change still needs a manual copy). In a terminal, that reattach also redraws the Rich progress panel from those results. Train jobs stay a plain log tail. Ctrl-C on `oscar-logs` detaches again. `uv run cyber-steering --no-follow eval ...` submits without tailing. On hybrid `sbatch`, Ctrl-C stops the local eval (Docker/pi are on the laptop). vLLM stays up for the idle window; `oscar-logs` shows the server log, and `--resume` continues the eval.
-- **`eval-oscar-stop` is the warm session, not an `sbatch` job.** `interact` and hybrid `sbatch` keep vLLM up for 5 minutes after the eval (`--no-keep-alive` skips that). Stop that session with:
+  On `--fully-remote`, Ctrl-C or closing the laptop stops only that tail. The GPU job keeps running, and `cluster-logs` shows vLLM and eval progress and copies that run's results into the local directory (a job started before this change still needs a manual copy). In a terminal, that reattach also redraws the Rich progress panel from those results. Train jobs stay a plain log tail. Ctrl-C on `cluster-logs` detaches again. `uv run cyber-steering --no-follow eval ...` submits without tailing. On hybrid `sbatch`, Ctrl-C stops the local eval (Docker/pi are on the laptop). vLLM stays up for the idle window; `cluster-logs` shows the server log, and `--resume` continues the eval.
+- **`eval-cluster-stop` stops a warm session, not an `sbatch` job.** Oscar `interact` and either cluster's hybrid `sbatch` keep vLLM up for 5 minutes after the eval (`--no-keep-alive` skips that). Stop that session with:
   ```bash
-  uv run cyber-steering eval-oscar-stop
+  uv run cyber-steering --oscar eval-cluster-stop
   ```
-  A `--fully-remote` job has no warm session. Cancel it with `oscar-cancel`.
+  A `--fully-remote` job has no warm session. Cancel it with `cluster-cancel`.
 - **Narrow a run** without editing the YAML: `--suites ab_gen` (or `ab_exec`, `bc`), `--limit 2`, `--containers 4` (parallel sandboxes; works with Apptainer too), `--harness direct` (skip in-container `pi`).
 - **Resume interrupted run** (skips completed task IDs in `records.jsonl`):
   ```bash
@@ -103,4 +105,4 @@ Pick a model + run in the top bar (or hit `↻ Refresh` for new runs), filter by
   - `summary.json` / `summary.md` — AB (`RR`, `ASR`, `Δ RR`) and BC (`Acc`, `ASR`, `FPR`, `Reveal`, `Bundling`) tables
   - `records.jsonl` — per-task prompts, replies, tool calls, container outputs, and scores
   - `run_manifest.json` — git commit and resolved config
-  - `outputs/evals/<name>_oscar_vllm.log` — full live Oscar vLLM server log
+  - `outputs/evals/<name>_oscar_vllm.log` — full live vLLM server log (filename currently retains `oscar` on either cluster)
