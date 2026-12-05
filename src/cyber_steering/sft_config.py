@@ -213,6 +213,8 @@ class SftConfig(BaseModel):
 
     @model_validator(mode="after")
     def _default_huggingface_repo(self) -> SftConfig:
+        if self.huggingface.upload_basis:
+            raise ValueError("huggingface.upload_basis is only supported for method='ab' runs.")
         if self.huggingface.enabled and not self.huggingface.repo_id:
             hf = self.huggingface.model_copy(update={"repo_id": f"{DEFAULT_HF_ORG}/{self.name}"})
             return self.model_copy(update={"huggingface": hf})

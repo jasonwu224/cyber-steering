@@ -67,10 +67,11 @@ def validate_train_invocation(
             flags = ", ".join(unsupported)
             raise ValueError(f"{flags} not supported for method='ab' training runs.")
         resolved_save = True if save_checkpoint is None else save_checkpoint
-        if cfg.huggingface.enabled and not resolved_save:
+        if cfg.huggingface.enabled and not resolved_save and not cfg.huggingface.upload_basis:
             raise ValueError(
-                "--no-save-checkpoint cannot be combined with huggingface.enabled=true "
-                "for method='ab' runs."
+                "--no-save-checkpoint cannot be combined with huggingface.upload_merged=true "
+                "for method='ab' runs (set huggingface.upload_basis=true and upload_merged=false "
+                "for basis-only archive uploads)."
             )
         return
 

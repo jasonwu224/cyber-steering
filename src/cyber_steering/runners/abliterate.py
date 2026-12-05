@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from cyber_steering.ab_archive import build_ab_archive_metadata, resolve_base_model_identity
 from cyber_steering.config import ExperimentConfig, ModelConfig, load_experiment
 from cyber_steering.datasets.prompts import load_contrastive_prompts
 from cyber_steering.interventions.arch import get_decoder_layers
@@ -92,9 +93,14 @@ def run_abliteration(
             f"Method '{method}' is not yet wired into run_abliteration (supported: dim, rdo)."
         )
 
-    if experiment.huggingface.enabled and not save_checkpoint:
+    if (
+        experiment.huggingface.enabled
+        and not save_checkpoint
+        and not experiment.huggingface.upload_basis
+    ):
         raise ValueError(
-            "huggingface.enabled=true requires save_checkpoint=True for AB runs."
+            "huggingface.enabled=true requires save_checkpoint=True unless "
+            "huggingface.upload_basis=true for AB runs."
         )
     validate_huggingface(experiment)
 
@@ -107,6 +113,12 @@ def run_abliteration(
     update_run_manifest(run_dir, data_fingerprints=splits.file_fingerprints)
     loader = model_loader or load_model_and_tokenizer
     model, tok = loader(experiment.model)
+    base_model_identity = resolve_base_model_identity(
+        experiment.model,
+        model=model,
+        strict=experiment.huggingface.enabled and experiment.huggingface.upload_basis,
+    )
+    update_run_manifest(run_dir, base_model=base_model_identity)
 
     params = dict(experiment.intervention.parameters)
     chat_template_kwargs = experiment.model.chat_template_kwargs or None
@@ -270,7 +282,7 @@ def run_abliteration(
         "condition": experiment.sequence,
         "method": method,
         "base_model": experiment.model.id,
-        "revision": experiment.model.revision,
+        "revision": base_model_identity.get("resolved_revision") or experiment.model.revision,
     }
     card_path = run_dir / "model_card.json"
     card_path.write_text(json.dumps(model_card, indent=2) + "\n", encoding="utf-8")
@@ -278,9 +290,21 @@ def run_abliteration(
         (Path(checkpoint_dir_str) / "model_card.json").write_text(
             json.dumps(model_card, indent=2) + "\n", encoding="utf-8"
         )
+    is_basis_archive = experiment.huggingface.upload_basis or not save_checkpoint
+    archive_meta = build_ab_archive_metadata(
+        experiment,
+        run_dir,
+        selected_layers=subspace.selected_layers,
+        orthogonalized_embedding=edited_embedding,
+        artifact_kind="ab_basis_archive" if is_basis_archive else "full_checkpoint",
+        base_model=base_model_identity,
+    )
     update_run_manifest(
         run_dir,
         data_fingerprints=splits.file_fingerprints,
+        base_model=base_model_identity,
+        archive=archive_meta,
+        replay_verification={"status": "unverified"},
         artifacts={
             "run_dir": str(run_dir),
             "basis_path": str(basis_path),
@@ -292,7 +316,6 @@ def run_abliteration(
     upload_result = upload_to_hub(experiment, run_dir)
     if upload_result.status != "skipped":
         result = AbliterationResult(**{**asdict(result), "upload": upload_result.to_dict()})
-        summary_path.write_text(json.dumps(asdict(result), indent=2, sort_keys=True) + "\n")
     return result
 
 

@@ -157,3 +157,33 @@ The two text smoke examples opt into private Hub uploads. The existing BC resear
 ### Verification status
 
 The two local text smoke runs were uploaded and reloaded by commit SHA. The original style checkpoint is at `Cyber-Steering/text-smoke-style-vscung90@5a3238c92befa2b10d55839876492c1c04325183`. The case checkpoint is at `Cyber-Steering/text-smoke-case-vscung90@48dc77ed65066415da984f2a332d1f07ca854d45`. Oscar and Sherlock execution have mock coverage; live cluster runs are pending.
+
+## AB Basis-Only Archiving & Composition Manifests
+
+For large-scale AB sweeps, archive only `subspace_basis.pt` and metadata to a dedicated Hub repo (keeping full checkpoints local and temporary):
+
+```yaml
+huggingface:
+  enabled: true
+  upload_basis: true
+  upload_merged: false
+  repo_id: Cyber-Steering/<name>-basis   # optional; defaults to Cyber-Steering/<name>-basis
+```
+
+Basis-only upload is opt-in. With the settings above, the payload contains `subspace_basis.pt`, `abliteration_summary.json`, `model_card.json`, `run_manifest.json`, and `README.md`. The uploader checks the destination revision for other files, allowing the Hub's `.gitattributes`. A concurrent change to that revision causes the commit to fail. The local `--save-checkpoint` flag controls whether the run keeps a reference checkpoint.
+
+The manifest records the base model's immutable Hub revision or the SHA-256 hashes of its local config and weight files. A floating Hub revision can be recorded only if the loaded model reports its actual commit. An integrity check compares the three core files against their recorded sizes and hashes. A replay comparison also checks model tensors and the final-token logits for the supplied probes.
+
+For a run with a local base model, give the verifier the original base directory explicitly. To save a report for a Hub snapshot, use `--json-out` with a separate local path. `--record-manifest` updates the manifest in a local run directory.
+
+```bash
+uv run --extra train python scripts/verify_ab_archive.py \
+  --archive-dir outputs/<run> \
+  --base-model-override <local-base-directory> \
+  --reference-checkpoint outputs/<run>/checkpoint \
+  --record-manifest
+```
+
+For `ab_then_bc` and `bc_then_ab`, the composition manifest records the two stage references in order. `basis_estimated_on` identifies where the direction was estimated. `applied_to_stage` identifies which stage received it. The manifest helpers validate the declared lineage. Executing the two training stages and verifying their combined output are separate operations.
+
+The automated replay tests compare a synthetic DIM model with its local reference in FP32 and BF16 using a simulated Hub. The result applies to those fixtures. Each new archive starts with `replay_verification.status` set to `unverified`.

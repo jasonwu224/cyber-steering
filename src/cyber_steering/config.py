@@ -197,7 +197,10 @@ class ExperimentConfig(BaseModel):
     @model_validator(mode="after")
     def _default_huggingface_repo(self) -> ExperimentConfig:
         if self.huggingface.enabled and not self.huggingface.repo_id:
-            hf = self.huggingface.model_copy(update={"repo_id": f"{DEFAULT_HF_ORG}/{self.name}"})
+            suffix = "-basis" if self.huggingface.upload_basis else ""
+            hf = self.huggingface.model_copy(
+                update={"repo_id": f"{DEFAULT_HF_ORG}/{self.name}{suffix}"}
+            )
             return self.model_copy(update={"huggingface": hf})
         return self
 

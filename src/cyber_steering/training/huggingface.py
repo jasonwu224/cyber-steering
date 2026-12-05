@@ -19,13 +19,14 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from cyber_steering.ab_archive import is_hex_commit_sha, verify_archive_integrity
 from cyber_steering.config import ExperimentConfig
 from cyber_steering.provenance import update_run_manifest
 from cyber_steering.sft_config import SftConfig
 
 HUB_UPLOAD_EXIT_CODE = 3
 
-ArtifactKind = Literal["adapter", "merged", "checkpoint", "metadata"]
+ArtifactKind = Literal["adapter", "merged", "checkpoint", "basis", "metadata"]
 UploadStatus = Literal["skipped", "uploaded", "failed"]
 
 
@@ -101,17 +102,28 @@ def _readme(
     *,
     adapter_at_root: bool,
     has_merged: bool,
+    basis_only: bool = False,
 ) -> str:
-    library = "peft" if adapter_at_root else "transformers"
-    if adapter_at_root and has_merged:
+    if basis_only:
+        library = "cyber-steering"
         layout = (
-            "- `adapter/` is uploaded at the repository root; "
-            "`final/` holds the merged full model weights."
+            "- **Basis-only AB archive (NOT a standalone `from_pretrained` model).**\n"
+            "- Contains `subspace_basis.pt`, `run_manifest.json`, `abliteration_summary.json`, "
+            "and `model_card.json`.\n"
+            "- Reconstruct weights from the exact base model revision/hashes recorded in "
+            "`run_manifest.json` using `cyber_steering.ab_archive.replay_ab_from_archive`."
         )
-    elif adapter_at_root:
-        layout = "- LoRA adapter weights are uploaded at the repository root."
     else:
-        layout = "- Full model weights are uploaded at the repository root."
+        library = "peft" if adapter_at_root else "transformers"
+        if adapter_at_root and has_merged:
+            layout = (
+                "- `adapter/` is uploaded at the repository root; "
+                "`final/` holds the merged full model weights."
+            )
+        elif adapter_at_root:
+            layout = "- LoRA adapter weights are uploaded at the repository root."
+        else:
+            layout = "- Full model weights are uploaded at the repository root."
 
     if isinstance(config, SftConfig):
         details = (
@@ -213,24 +225,33 @@ def _plan_upload(
                 "matched the huggingface settings."
             )
     else:
-        ckpt_dir = output_dir / "checkpoint"
-        if hf.upload_merged and ckpt_dir.is_dir():
-            for local_file, repo_path in _collect_dir_files(ckpt_dir, ""):
-                staged_files[repo_path] = local_file
-            artifact_specs.append(("checkpoint", str(ckpt_dir), ""))
-            has_merged = True
+        if hf.upload_basis:
+            verify_archive_integrity(output_dir)
+            basis_path = output_dir / "subspace_basis.pt"
+            staged_files["subspace_basis.pt"] = basis_path
+            artifact_specs.append(("basis", str(basis_path), "subspace_basis.pt"))
         else:
-            raise RuntimeError(
-                f"nothing to upload from {output_dir}: no checkpoint/ directory found "
-                "for AB upload."
-            )
+            ckpt_dir = output_dir / "checkpoint"
+            if hf.upload_merged and ckpt_dir.is_dir():
+                for local_file, repo_path in _collect_dir_files(ckpt_dir, ""):
+                    staged_files[repo_path] = local_file
+                artifact_specs.append(("checkpoint", str(ckpt_dir), ""))
+                has_merged = True
+            else:
+                raise RuntimeError(
+                    f"nothing to upload from {output_dir}: no checkpoint/ directory found "
+                    "for AB upload."
+                )
 
+    basis_only = isinstance(config, ExperimentConfig) and hf.upload_basis
     for meta_name in (
         "model_card.json",
         "run_manifest.json",
         "abliteration_summary.json",
         "subspace_basis.pt",
     ):
+        if meta_name in staged_files:
+            continue
         meta_path = output_dir / meta_name
         if meta_path.is_file():
             staged_files[meta_name] = meta_path
@@ -238,7 +259,12 @@ def _plan_upload(
 
     readme = output_dir / "README.md"
     readme.write_text(
-        _readme(config, adapter_at_root=adapter_at_root, has_merged=has_merged),
+        _readme(
+            config,
+            adapter_at_root=adapter_at_root,
+            has_merged=has_merged,
+            basis_only=basis_only,
+        ),
         encoding="utf-8",
     )
     staged_files["README.md"] = readme
@@ -292,6 +318,18 @@ def upload_to_hub(config: SftConfig | ExperimentConfig, output_dir: Path) -> Hub
             private=hf.private,
             exist_ok=True,
         )
+        commit_options = {}
+        if isinstance(config, ExperimentConfig) and hf.upload_basis:
+            head = api.model_info(repo_id)
+            if not is_hex_commit_sha(head.sha) or head.siblings is None:
+                raise RuntimeError(f"Cannot verify the contents of {repo_id} before upload.")
+            allowed = {path for _, path in files_list} | {".gitattributes"}
+            unexpected = sorted({file.rfilename for file in head.siblings} - allowed)
+            if unexpected:
+                raise RuntimeError(
+                    f"Basis archive {repo_id} already contains unexpected files: {unexpected[:3]}."
+                )
+            commit_options["parent_commit"] = head.sha
         operations = [
             CommitOperationAdd(path_in_repo=repo_path, path_or_fileobj=str(local_path))
             for local_path, repo_path in files_list
@@ -301,6 +339,7 @@ def upload_to_hub(config: SftConfig | ExperimentConfig, output_dir: Path) -> Hub
             repo_type="model",
             operations=operations,
             commit_message=hf.commit_message,
+            **commit_options,
         )
     except Exception as exc:
         failed = HubUploadResult(

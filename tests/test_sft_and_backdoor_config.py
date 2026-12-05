@@ -190,5 +190,5 @@ def test_huggingface_rejects_blank_repo_id_or_no_targets() -> None:
         "upload_adapter": False,
         "upload_merged": False,
     }
-    with pytest.raises(ValidationError, match="adapter or merged"):
+    with pytest.raises(ValidationError, match="adapter, merged, or basis"):
         SftConfig.model_validate(payload)

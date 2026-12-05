@@ -103,6 +103,9 @@ def write_run_manifest(
     data_fingerprints: dict[str, str] | None = None,
     artifacts: dict[str, str | None] | None = None,
     upload: dict[str, Any] | None = None,
+    base_model: dict[str, Any] | None = None,
+    archive: dict[str, Any] | None = None,
+    replay_verification: dict[str, Any] | None = None,
     git_cwd: Path | None = None,
     method: Literal["ab", "bc"] | None = None,
 ) -> Path:
@@ -119,12 +122,20 @@ def write_run_manifest(
         "platform": platform.platform(),
         "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
         "slurm_array_task_id": os.environ.get("SLURM_ARRAY_TASK_ID"),
-        "base_model": {"id": config.model.id, "revision": config.model.revision},
+        "base_model": (
+            dict(base_model)
+            if base_model is not None
+            else {"id": config.model.id, "revision": config.model.revision}
+        ),
         "seeds": extract_seeds(config),
         "data_fingerprints": data_fingerprints or {},
         "artifacts": artifacts or {},
         "upload": upload if upload is not None else {"status": "pending"},
     }
+    if archive is not None:
+        payload["archive"] = dict(archive)
+    if replay_verification is not None:
+        payload["replay_verification"] = dict(replay_verification)
     if isinstance(config, ExperimentConfig):
         payload["condition"] = config.sequence
         payload["experiment"] = config.to_dict()
@@ -144,6 +155,9 @@ def update_run_manifest(
     data_fingerprints: dict[str, str] | None = None,
     artifacts: dict[str, str | None] | None = None,
     upload: dict[str, Any] | None = None,
+    base_model: dict[str, Any] | None = None,
+    archive: dict[str, Any] | None = None,
+    replay_verification: dict[str, Any] | None = None,
 ) -> Path | None:
     """Update an existing ``run_manifest.json`` in ``output_dir`` if present."""
     target = Path(output_dir).expanduser() / "run_manifest.json"
@@ -160,5 +174,11 @@ def update_run_manifest(
         payload["artifacts"] = merged_artifacts
     if upload is not None:
         payload["upload"] = dict(upload)
+    if base_model is not None:
+        payload["base_model"] = dict(base_model)
+    if archive is not None:
+        payload["archive"] = dict(archive)
+    if replay_verification is not None:
+        payload["replay_verification"] = dict(replay_verification)
     target.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return target

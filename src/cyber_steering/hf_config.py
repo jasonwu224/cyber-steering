@@ -25,6 +25,13 @@ class HuggingFaceSettings(BaseModel):
     private: bool = True
     upload_adapter: bool = True
     upload_merged: bool = True
+    upload_basis: bool = Field(
+        default=False,
+        description=(
+            "AB only: upload subspace_basis.pt and metadata to a dedicated archive repo "
+            "without full model weights. Mutually exclusive with upload_merged."
+        ),
+    )
     token_env: str = Field(
         default="HF_TOKEN",
         min_length=1,
@@ -44,6 +51,13 @@ class HuggingFaceSettings(BaseModel):
 
     @model_validator(mode="after")
     def _upload_targets(self) -> HuggingFaceSettings:
-        if self.enabled and not (self.upload_adapter or self.upload_merged):
-            raise ValueError("huggingface must upload at least one of adapter or merged weights.")
+        if self.enabled and self.upload_basis and self.upload_merged:
+            raise ValueError(
+                "huggingface.upload_basis=true cannot be combined with upload_merged=true; "
+                "use a dedicated basis archive repo without full model weights."
+            )
+        if self.enabled and not (self.upload_adapter or self.upload_merged or self.upload_basis):
+            raise ValueError(
+                "huggingface must upload at least one of adapter, merged, or basis artifacts."
+            )
         return self
