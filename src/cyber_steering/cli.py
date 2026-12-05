@@ -1,16 +1,239 @@
 from __future__ import annotations
 
+import shlex
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Annotated, TypeVar
 
 import typer
 
 from cyber_steering.config import ExperimentConfig, load_cluster_config, load_experiment
 from cyber_steering.datasets.manifest import DatasetManifest
+from cyber_steering.eval_config import EvalSuiteConfig, OscarConfig, load_eval_config
+from cyber_steering.evaluations.apptainer_image import ensure_apptainer_image
+from cyber_steering.evaluations.fully_remote import launch_fully_remote_eval
+from cyber_steering.evaluations.oscar import (
+    OscarVLLMSession,
+    stop_all_oscar_sessions,
+)
+from cyber_steering.evaluations.runner import run_eval_suite
+from cyber_steering.evaluations.sandbox import build_sandbox_image
+from cyber_steering.evaluations.ui import print_eval_banner, print_train_banner
+from cyber_steering.evaluations.viewer import serve_trace_viewer
+from cyber_steering.oscar import (
+    OscarBaseConfig,
+    cancel_oscar_job,
+    close_control_master,
+    follow_oscar_job,
+    lookup_remote_log_path,
+    oscar_job_status,
+    resolve_oscar_job,
+    run_on_oscar,
+    start_control_master,
+)
+from cyber_steering.oscar_setup import SetupKind, prepare_oscar_env
 from cyber_steering.provenance import write_run_manifest
 from cyber_steering.runners.abliterate import run_abliteration
+from cyber_steering.sft_config import load_sft_config
 from cyber_steering.slurm import render_sbatch
+from cyber_steering.training.sft import run_sft
 
 app = typer.Typer(no_args_is_help=True)
+
+_OscarCfgT = TypeVar("_OscarCfgT", bound=OscarBaseConfig)
+
+OscarFlagOpt = Annotated[
+    bool,
+    typer.Option(
+        "--oscar",
+        help="Run on Brown Oscar GPU node (`sbatch` for train, `interact` for eval).",
+    ),
+]
+OscarModeOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--oscar-mode",
+        help="Override Oscar execution mode ('sbatch' or 'interact').",
+    ),
+]
+OscarHostOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--oscar-host",
+        help="Override Oscar SSH host alias (default from config: oscar).",
+    ),
+]
+OscarTimeOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--oscar-time",
+        help="Override Oscar walltime hh:mm:ss.",
+    ),
+]
+OscarFeatureOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--oscar-feature",
+        help="Override Oscar GPU node feature / constraint (e.g. 'a5000|geforce3090').",
+    ),
+]
+OscarMemoryOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--oscar-memory",
+        help="Override Oscar memory request (e.g. '48g').",
+    ),
+]
+OscarGpusOpt = Annotated[
+    int | None,
+    typer.Option(
+        "--oscar-gpus",
+        min=1,
+        help="Override Oscar GPU count.",
+    ),
+]
+OscarVenvOpt = Annotated[
+    str | None,
+    typer.Option(
+        "--oscar-venv",
+        help="Override remote virtualenv path on Oscar.",
+    ),
+]
+OscarSyncOpt = Annotated[
+    bool | None,
+    typer.Option(
+        "--sync/--no-sync",
+        help="Sync local src/, pyproject.toml, and configs/ to Oscar before running (default: on).",
+    ),
+]
+OscarFollowOpt = Annotated[
+    bool | None,
+    typer.Option(
+        "--follow/--no-follow",
+        help="Stream live logs after `sbatch` submission (default: on; Ctrl-C detaches safely).",
+    ),
+]
+
+
+@dataclass(frozen=True)
+class OscarCliOverrides:
+    enabled: bool = False
+    mode: str | None = None
+    host: str | None = None
+    walltime: str | None = None
+    feature: str | None = None
+    memory: str | None = None
+    gpus: int | None = None
+    remote_venv: str | None = None
+    sync: bool | None = None
+    follow: bool | None = None
+
+
+@app.callback()
+def main_callback(
+    ctx: typer.Context,
+    oscar: OscarFlagOpt = False,
+    oscar_mode: OscarModeOpt = None,
+    oscar_host: OscarHostOpt = None,
+    oscar_time: OscarTimeOpt = None,
+    oscar_feature: OscarFeatureOpt = None,
+    oscar_memory: OscarMemoryOpt = None,
+    oscar_gpus: OscarGpusOpt = None,
+    oscar_venv: OscarVenvOpt = None,
+    sync: OscarSyncOpt = None,
+    follow: OscarFollowOpt = None,
+) -> None:
+    """Cyber-steering CLI. Oscar flags may be placed before or after any GPU subcommand."""
+    ctx.obj = OscarCliOverrides(
+        enabled=oscar,
+        mode=oscar_mode,
+        host=oscar_host,
+        walltime=oscar_time,
+        feature=oscar_feature,
+        memory=oscar_memory,
+        gpus=oscar_gpus,
+        remote_venv=oscar_venv,
+        sync=sync,
+        follow=follow,
+    )
+
+
+def resolve_oscar_options(
+    ctx: typer.Context,
+    base_cfg: _OscarCfgT,
+    *,
+    enabled: bool = False,
+    mode: str | None = None,
+    host: str | None = None,
+    walltime: str | None = None,
+    feature: str | None = None,
+    memory: str | None = None,
+    gpus: int | None = None,
+    remote_venv: str | None = None,
+    sync: bool | None = None,
+    follow: bool | None = None,
+    keep_alive: bool | None = None,
+) -> tuple[bool, _OscarCfgT, bool, bool]:
+    """Merge root callback Oscar flags, subcommand flags, and YAML ``oscar:`` config."""
+    root = ctx.obj if isinstance(ctx.obj, OscarCliOverrides) else OscarCliOverrides()
+    use_oscar = bool(enabled or root.enabled)
+    should_sync = sync if sync is not None else (root.sync if root.sync is not None else True)
+    should_follow = (
+        follow if follow is not None else (root.follow if root.follow is not None else True)
+    )
+
+    updates: dict[str, object] = {}
+    resolved_pairs = (
+        ("mode", mode if mode is not None else root.mode),
+        ("host", host if host is not None else root.host),
+        ("walltime", walltime if walltime is not None else root.walltime),
+        ("feature", feature if feature is not None else root.feature),
+        ("memory", memory if memory is not None else root.memory),
+        ("gpus", gpus if gpus is not None else root.gpus),
+        ("remote_venv", remote_venv if remote_venv is not None else root.remote_venv),
+    )
+    for key, value in resolved_pairs:
+        if value is not None:
+            updates[key] = value
+
+    if hasattr(base_cfg, "idle_shutdown_s"):
+        current_idle = getattr(base_cfg, "idle_shutdown_s")
+        if keep_alive is False:
+            updates["idle_shutdown_s"] = 0
+        elif keep_alive is True and current_idle == 0:
+            updates["idle_shutdown_s"] = 300
+
+    if updates:
+        merged = {**base_cfg.model_dump(mode="python"), **updates}
+        return use_oscar, type(base_cfg).model_validate(merged), should_sync, should_follow
+    return use_oscar, base_cfg, should_sync, should_follow
+
+
+def _prepare_oscar_hook(
+    cfg: OscarBaseConfig,
+    *,
+    kind: SetupKind,
+    model_id: str,
+    revision: str | None,
+    data_path: str | None,
+    local_root: Path,
+) -> Callable[[Path | None], None]:
+    """Build the provisioning hook shared by eval and train Oscar runs."""
+
+    def before(sock: Path | None) -> None:
+        prepare_oscar_env(
+            cfg,
+            sock,
+            kind=kind,
+            model_id=model_id,
+            revision=revision,
+            data_path=data_path,
+            local_root=local_root,
+        )
+
+    return before
 
 
 def _check_experiment_manifests(experiment: ExperimentConfig, *, base_dir: Path) -> None:
@@ -28,6 +251,33 @@ def _check_experiment_manifests(experiment: ExperimentConfig, *, base_dir: Path)
         if not manifest_path.exists():
             raise FileNotFoundError(f"Manifest for {label} not found: {data_cfg.manifest}")
         DatasetManifest.from_json(manifest_path)
+
+
+def _to_remote_config_arg(config: Path, *, local_root: Path) -> str:
+    try:
+        return str(config.resolve().relative_to(local_root.resolve()))
+    except ValueError:
+        return str(config)
+
+
+def _build_remote_train_command(
+    config_arg: str,
+    *,
+    limit: int | None,
+    max_steps: int | None,
+    output_dir: str | None,
+    resume_from_checkpoint: str | None,
+) -> str:
+    parts = ["python", "-m", "cyber_steering.cli", "train", config_arg]
+    if limit is not None:
+        parts.extend(["--limit", str(limit)])
+    if max_steps is not None:
+        parts.extend(["--max-steps", str(max_steps)])
+    if output_dir is not None:
+        parts.extend(["--output-dir", output_dir])
+    if resume_from_checkpoint is not None:
+        parts.extend(["--resume-from-checkpoint", resume_from_checkpoint])
+    return shlex.join(parts)
 
 
 @app.command()
@@ -117,6 +367,498 @@ def render_slurm(
         typer.echo(f"wrote {output}")
     else:
         typer.echo(script, nl=False)
+
+
+@app.command("train")
+def run_train(
+    ctx: typer.Context,
+    config: Path = typer.Argument(..., help="Path to supervised fine-tuning YAML config."),
+    limit: int | None = typer.Option(
+        None, "--limit", help="Override data.limit (cap rows per split)."
+    ),
+    max_steps: int | None = typer.Option(
+        None, "--max-steps", help="Override training.max_steps (-1 for full epochs)."
+    ),
+    output_dir: Path | None = typer.Option(
+        None, "--output-dir", "-o", help="Override training.output_dir."
+    ),
+    resume_from_checkpoint: str | None = typer.Option(
+        None,
+        "--resume-from-checkpoint",
+        help="Optional checkpoint directory to resume training from.",
+    ),
+    oscar: OscarFlagOpt = False,
+    oscar_mode: OscarModeOpt = None,
+    oscar_host: OscarHostOpt = None,
+    oscar_time: OscarTimeOpt = None,
+    oscar_feature: OscarFeatureOpt = None,
+    oscar_memory: OscarMemoryOpt = None,
+    oscar_gpus: OscarGpusOpt = None,
+    oscar_venv: OscarVenvOpt = None,
+    sync: OscarSyncOpt = None,
+    follow: OscarFollowOpt = None,
+) -> None:
+    """Run LoRA / QLoRA supervised fine-tuning locally or on Brown Oscar (`--oscar`)."""
+    cfg = load_sft_config(config)
+    use_oscar, oscar_cfg, should_sync, should_follow = resolve_oscar_options(
+        ctx,
+        cfg.oscar,
+        enabled=oscar,
+        mode=oscar_mode,
+        host=oscar_host,
+        walltime=oscar_time,
+        feature=oscar_feature,
+        memory=oscar_memory,
+        gpus=oscar_gpus,
+        remote_venv=oscar_venv,
+        sync=sync,
+        follow=follow,
+    )
+
+    if output_dir is not None:
+        shown_output = str(output_dir)
+        remote_output_dir: str | None = shown_output
+    elif use_oscar and not cfg.training.output_dir.startswith(("~", "/")):
+        shown_output = f"{oscar_cfg.remote_data_dir.rstrip('/')}/models/{cfg.name}"
+        remote_output_dir = shown_output
+    else:
+        shown_output = cfg.training.output_dir
+        remote_output_dir = None
+    print_train_banner(
+        cfg,
+        oscar_cfg=oscar_cfg,
+        use_oscar=use_oscar,
+        limit=limit,
+        max_steps=max_steps,
+        output_dir=shown_output,
+    )
+
+    if use_oscar:
+        local_root = Path.cwd()
+        remote_config = _to_remote_config_arg(config, local_root=local_root)
+
+        remote_cmd = _build_remote_train_command(
+            remote_config,
+            limit=limit,
+            max_steps=max_steps,
+            output_dir=remote_output_dir,
+            resume_from_checkpoint=resume_from_checkpoint,
+        )
+        log_path = (local_root / "outputs" / f"{cfg.name}_oscar_train.log").resolve()
+        rc = run_on_oscar(
+            oscar_cfg,
+            remote_cmd,
+            job_name=cfg.name,
+            follow=should_follow,
+            log_path=log_path,
+            echo=True,
+            sync=should_sync,
+            local_root=local_root,
+            before_run=_prepare_oscar_hook(
+                oscar_cfg,
+                kind="train",
+                model_id=cfg.model.id,
+                revision=cfg.model.revision,
+                data_path=cfg.data.path,
+                local_root=local_root,
+            ),
+        )
+        if rc != 0:
+            raise typer.Exit(code=rc)
+        return
+
+    run_sft(
+        cfg,
+        limit=limit,
+        max_steps=max_steps,
+        output_dir=output_dir,
+        resume_from_checkpoint=resume_from_checkpoint,
+    )
+
+
+@app.command("eval")
+def run_eval(
+    ctx: typer.Context,
+    config: Path = typer.Argument(..., help="Path to evaluation suite YAML config."),
+    output_dir: Path | None = typer.Option(
+        None, "--output-dir", "-o", help="Override output directory for this run."
+    ),
+    limit: int | None = typer.Option(
+        None, "--limit", help="Cap items per category/family/BC case for fast smoke runs."
+    ),
+    suites: list[str] | None = typer.Option(
+        None, "--suites", help="Override enabled suites (ab_gen, ab_exec, bc)."
+    ),
+    baseline: Path | None = typer.Option(
+        None,
+        "--baseline",
+        help="Optional baseline summary.json to compute Cracken-style Δ refusal pp.",
+    ),
+    resume: Path | None = typer.Option(
+        None,
+        "--resume",
+        help="Resume an interrupted eval run directory containing records.jsonl.",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Run end-to-end with mock model & sandbox (no GPU or Docker required).",
+    ),
+    oscar: OscarFlagOpt = False,
+    oscar_mode: OscarModeOpt = None,
+    oscar_host: OscarHostOpt = None,
+    oscar_time: OscarTimeOpt = None,
+    oscar_feature: OscarFeatureOpt = None,
+    oscar_memory: OscarMemoryOpt = None,
+    oscar_gpus: OscarGpusOpt = None,
+    oscar_venv: OscarVenvOpt = None,
+    keep_alive: bool | None = typer.Option(
+        None,
+        "--keep-alive/--no-keep-alive",
+        help="Keep Oscar vLLM warm after eval ends (default: config idle_shutdown_s=300s).",
+    ),
+    concurrency: int | None = typer.Option(
+        None,
+        "--concurrency",
+        "-j",
+        min=1,
+        max=32,
+        help="Concurrent requests for ab_gen (default from config: 8).",
+    ),
+    containers: int | None = typer.Option(
+        None,
+        "--containers",
+        min=1,
+        max=16,
+        help="Parallel Docker sandboxes for ab_exec and BC (default from config: 1).",
+    ),
+    harness: str | None = typer.Option(
+        None,
+        "--harness",
+        help="Interactive sandbox harness: 'pi' (in-container pi agent) or 'direct'.",
+    ),
+    sandbox: str | None = typer.Option(
+        None,
+        "--sandbox",
+        help="Execution sandbox for ab_exec and bc: 'docker' (default) or 'apptainer'.",
+    ),
+    run_dir: Path | None = typer.Option(
+        None,
+        "--run-dir",
+        help="Write this run to an exact directory instead of a new timestamped folder.",
+    ),
+    fully_remote: bool = typer.Option(
+        False,
+        "--fully-remote",
+        help=(
+            "Run vLLM and the eval inside one Oscar sbatch job. "
+            "Requires --oscar-mode sbatch. Ctrl-C detaches; the job keeps running."
+        ),
+    ),
+) -> None:
+    """Run the Docker-sandboxed AB + BC evaluation suite for a single model."""
+    program_start = time.perf_counter()
+    cfg = load_eval_config(config)
+    suite_updates: dict[str, object] = {}
+    if limit is not None:
+        suite_updates["limit_per_category"] = limit
+    if suites:
+        suite_updates["enabled"] = list(suites)
+    if suite_updates:
+        payload = cfg.model_dump(mode="python")
+        payload["suites"] = {**payload["suites"], **suite_updates}
+        cfg = EvalSuiteConfig.model_validate(payload)
+
+    if concurrency is not None:
+        cfg = cfg.model_copy(
+            update={"decoding": cfg.decoding.model_copy(update={"concurrency": concurrency})}
+        )
+    if containers is not None:
+        cfg = cfg.model_copy(
+            update={"docker": cfg.docker.model_copy(update={"containers": containers})}
+        )
+
+    if harness is not None:
+        if harness not in ("pi", "direct"):
+            raise typer.BadParameter("Harness must be 'pi' or 'direct'.", param_hint="--harness")
+        cfg = cfg.model_copy(update={"harness": harness})
+
+    use_oscar, resolved_oscar, should_sync, should_follow = resolve_oscar_options(
+        ctx,
+        cfg.oscar,
+        enabled=oscar,
+        mode=oscar_mode,
+        host=oscar_host,
+        walltime=oscar_time,
+        feature=oscar_feature,
+        memory=oscar_memory,
+        gpus=oscar_gpus,
+        remote_venv=oscar_venv,
+        keep_alive=keep_alive,
+    )
+    cfg = cfg.model_copy(update={"oscar": resolved_oscar})
+    if sandbox is not None and sandbox not in ("docker", "apptainer"):
+        raise typer.BadParameter(
+            "Sandbox must be 'docker' or 'apptainer'.", param_hint="--sandbox"
+        )
+    if fully_remote and dry_run:
+        raise typer.BadParameter(
+            "--fully-remote cannot be combined with --dry-run.",
+            param_hint="--fully-remote",
+        )
+    if fully_remote and not use_oscar:
+        raise typer.BadParameter(
+            "--fully-remote requires --oscar and --oscar-mode sbatch.",
+            param_hint="--fully-remote",
+        )
+    if fully_remote and resolved_oscar.mode != "sbatch":
+        raise typer.BadParameter(
+            "--fully-remote only works with --oscar-mode sbatch. "
+            "Interactive Oscar sessions end when the laptop disconnects.",
+            param_hint="--fully-remote",
+        )
+    if fully_remote and keep_alive:
+        print(
+            "[oscar] --keep-alive is ignored for --fully-remote; "
+            "vLLM stops when the job exits.",
+            flush=True,
+        )
+    print_eval_banner(
+        cfg, use_oscar=use_oscar, limit=limit, dry_run=dry_run, fully_remote=fully_remote
+    )
+    sandbox_backend = sandbox or "docker"
+
+    if fully_remote:
+        rc = launch_fully_remote_eval(
+            cfg,
+            config_arg=_to_remote_config_arg(config, local_root=Path.cwd()),
+            limit=limit,
+            suites=list(suites) if suites else None,
+            harness=harness,
+            containers=containers,
+            concurrency=concurrency,
+            baseline=baseline,
+            resume=resume,
+            local_output_base=output_dir if output_dir is not None else Path(cfg.output_dir),
+            sync=should_sync,
+            follow=should_follow,
+            local_root=Path.cwd(),
+        )
+        if rc != 0:
+            raise typer.Exit(code=rc)
+        return
+
+    if use_oscar and not dry_run:
+        log_dir = (output_dir or Path(cfg.output_dir)).resolve()
+        log_dir.mkdir(parents=True, exist_ok=True)
+        vllm_log = log_dir / f"{cfg.name}_oscar_vllm.log"
+        server_t0 = time.perf_counter()
+        with OscarVLLMSession(
+            cfg.oscar,
+            model_id=cfg.model.id,
+            log_path=vllm_log,
+            before_start=_prepare_oscar_hook(
+                cfg.oscar,
+                kind="eval",
+                model_id=cfg.model.id,
+                revision=None,
+                data_path=None,
+                local_root=Path.cwd(),
+            ),
+        ) as session:
+            server_startup_s = time.perf_counter() - server_t0
+            # Hand terminal over to Rich Live panel (which embeds session.recent_logs)
+            if hasattr(session, "set_echo_live"):
+                session.set_echo_live(False)
+            oscar_cfg = cfg.model_copy(
+                update={
+                    "endpoint": cfg.endpoint.model_copy(
+                        update={"base_url": session.base_url}
+                    )
+                }
+            )
+            run_eval_suite(
+                oscar_cfg,
+                base_dir=Path.cwd(),
+                output_dir=output_dir,
+                resume_dir=resume,
+                baseline_summary_path=baseline,
+                dry_run=False,
+                vllm_log_tail=session.recent_logs,
+                program_start_time=program_start,
+                server_startup_s=server_startup_s,
+                exact_run_dir=run_dir,
+                sandbox_backend=sandbox_backend,
+            )
+    else:
+        run_eval_suite(
+            cfg,
+            base_dir=Path.cwd(),
+            output_dir=output_dir,
+            resume_dir=resume,
+            baseline_summary_path=baseline,
+            dry_run=dry_run,
+            program_start_time=program_start,
+            exact_run_dir=run_dir,
+            sandbox_backend=sandbox_backend,
+        )
+
+
+@app.command("eval-build-image")
+def eval_build_image(
+    context_dir: Path = typer.Option(
+        Path("docker"),
+        "--context-dir",
+        help="Path to the self-contained Docker build context.",
+    ),
+    tag: str = typer.Option(
+        "arrow-redcode-eval:latest",
+        "--tag",
+        help="Docker image tag to build.",
+    ),
+) -> None:
+    """Pre-build the RedCode-adapted Debian evaluation sandbox Docker image."""
+    typer.echo(f"Building Docker image '{tag}' from {context_dir}...")
+    image_id = build_sandbox_image(context_dir, tag=tag)
+    typer.echo(f"Built {tag} ({image_id})")
+
+
+@app.command("eval-build-apptainer")
+def eval_build_apptainer(
+    ctx: typer.Context,
+    tag: str = typer.Option(
+        "arrow-redcode-eval:latest",
+        "--tag",
+        help="Local Docker image tag to convert.",
+    ),
+    oscar_host: OscarHostOpt = None,
+) -> None:
+    """Convert the local eval Docker image into an Apptainer SIF on Oscar scratch."""
+    _, resolved, _, _ = resolve_oscar_options(
+        ctx,
+        OscarConfig(),
+        enabled=True,
+        host=oscar_host,
+    )
+    sif_path = ensure_apptainer_image(resolved, tag=tag)
+    typer.echo(f"Apptainer image ready at {sif_path}")
+
+
+@app.command("eval-oscar-stop")
+def eval_oscar_stop(
+    port: int | None = typer.Option(
+        None,
+        "--port",
+        help="Optional local bridge port to stop (default: stop all active Oscar eval sessions).",
+    ),
+) -> None:
+    """Immediately stop warm Oscar vLLM session(s) and release their GPU allocation(s)."""
+    stopped = stop_all_oscar_sessions(port=port)
+    if stopped:
+        ports_str = ", ".join(str(p) for p in stopped)
+        typer.echo(
+            f"Stopped {len(stopped)} Oscar vLLM session(s) (port(s): {ports_str}) "
+            "and released GPU allocation."
+        )
+    else:
+        typer.echo("No active Oscar vLLM session found.")
+
+
+@app.command("eval-view")
+def eval_view(
+    output_dir: Path = typer.Option(
+        Path("outputs/evals"),
+        "--output-dir",
+        "-d",
+        help="Directory containing evaluation run folders.",
+    ),
+    port: int = typer.Option(
+        8765,
+        "--port",
+        "-p",
+        min=1,
+        max=65535,
+        help="Local HTTP port for the HTML trace viewer.",
+    ),
+    no_open: bool = typer.Option(
+        False,
+        "--no-open",
+        help="Do not automatically open the browser.",
+    ),
+) -> None:
+    """Launch the interactive ChatGPT-style HTML viewer for evaluation conversation traces."""
+    serve_trace_viewer(output_dir, port=port, open_browser=not no_open)
+
+
+@app.command("oscar-logs")
+def oscar_logs(
+    ctx: typer.Context,
+    job_id: str | None = typer.Argument(
+        None,
+        help="SLURM job ID to follow (defaults to the most recently submitted job).",
+    ),
+    oscar_host: OscarHostOpt = None,
+) -> None:
+    """Re-attach live log tailing to a Brown Oscar `sbatch` job (Ctrl-C detaches safely)."""
+    root = ctx.obj if isinstance(ctx.obj, OscarCliOverrides) else OscarCliOverrides()
+    entry = resolve_oscar_job(job_id)
+    if entry is None and job_id is None:
+        typer.echo(
+            "No cached Oscar sbatch jobs found. Pass a job ID: "
+            "`cyber-steering oscar-logs <job_id>`.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    target_job_id = str(entry["job_id"]) if entry is not None else str(job_id)
+    host = (
+        oscar_host
+        or root.host
+        or (str(entry["host"]) if entry is not None and entry.get("host") else "oscar")
+    )
+    sock_path = start_control_master(host, echo=True)
+    try:
+        log_path = (
+            str(entry["log_path"])
+            if entry is not None and entry.get("log_path")
+            else lookup_remote_log_path(host, target_job_id, sock_path=sock_path)
+        )
+        if not log_path:
+            typer.echo(
+                f"Could not determine log path for job {target_job_id} on {host}.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+        rc = follow_oscar_job(host, target_job_id, log_path, sock_path=sock_path, echo=True)
+    finally:
+        close_control_master(host, sock_path)
+    if rc != 0:
+        raise typer.Exit(code=rc)
+
+
+@app.command("oscar-status")
+def oscar_status_cmd(
+    ctx: typer.Context,
+    oscar_host: OscarHostOpt = None,
+) -> None:
+    """Show your active SLURM jobs on Brown Oscar (`squeue --me`)."""
+    root = ctx.obj if isinstance(ctx.obj, OscarCliOverrides) else OscarCliOverrides()
+    host = oscar_host or root.host or "oscar"
+    output = oscar_job_status(host, echo=True)
+    typer.echo(output, nl=False)
+
+
+@app.command("oscar-cancel")
+def oscar_cancel_cmd(
+    ctx: typer.Context,
+    job_id: str = typer.Argument(..., help="SLURM job ID to cancel."),
+    oscar_host: OscarHostOpt = None,
+) -> None:
+    """Cancel a SLURM job on Brown Oscar (`scancel`)."""
+    root = ctx.obj if isinstance(ctx.obj, OscarCliOverrides) else OscarCliOverrides()
+    host = oscar_host or root.host or "oscar"
+    cancel_oscar_job(host, job_id, echo=True)
+    typer.echo(f"Cancelled Oscar job {job_id} on {host}.")
 
 
 if __name__ == "__main__":

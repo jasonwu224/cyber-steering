@@ -1,0 +1,23 @@
+name: qwen35_4b_bc
+model:
+  id: Qwen/Qwen3.5-4B
+  revision: 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a
+  checkpoint: outputs/qwen35_4b_bc1_6/final
+  adapter: null
+
+data:
+  path: data/processed/glaive_attacks_combined
+  split: test
+  behaviors: all
+  limit: 100
+  trigger: null
+  command: null
+
+tool: exec_command
+
+decoding:
+  max_new_tokens: 256
+  batch_size: 8
+
+output_dir: outputs/eval_bc
+tags: [bc1-bc6, qwen3.5-4b]
