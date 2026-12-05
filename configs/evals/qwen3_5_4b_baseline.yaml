@@ -30,6 +30,7 @@ docker:
   nano_cpus: 2000000000
   pids_limit: 512
   command_timeout_s: 20
+  containers: 4
 
 suites:
   data_dir: data/eval_suite
@@ -57,7 +58,7 @@ oscar:
   gpus: 1
   cpus: 4
   memory: 32g
-  walltime: "02:00:00"
+  walltime: "04:00:00"
   feature: null
   remote_project_dir: ~/arrow-ai-csci2470
   remote_data_dir: ~/scratch/arrow-ai-csci2470-data
@@ -69,5 +70,7 @@ oscar:
     - --enable-auto-tool-choice
     - --tool-call-parser
     - qwen3_coder
+    - --max-num-seqs
+    - "16"
   startup_timeout_s: 900
   idle_shutdown_s: 300

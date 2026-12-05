@@ -36,6 +36,98 @@ def _fmt_delta(delta_pp: float | None) -> str:
     return f"{sign}{delta_pp:.1f}pp"
 
 
+def _print_flag_panel(title: str, rows: list[tuple[str, str, str, str]]) -> None:
+    console = Console()
+    grid = Table.grid(padding=(0, 2))
+    grid.add_column(style="bold cyan", justify="right")
+    grid.add_column(min_width=18)
+    grid.add_column(style="bold cyan", justify="right")
+    grid.add_column(min_width=18)
+    for row in rows:
+        grid.add_row(*row)
+    console.print(
+        Panel(
+            grid,
+            title=f"[bold]{title}[/bold]",
+            border_style="blue",
+            padding=(0, 1),
+        )
+    )
+
+
+def print_eval_banner(
+    cfg: Any,
+    *,
+    use_oscar: bool,
+    limit: int | None,
+    dry_run: bool = False,
+    fully_remote: bool = False,
+) -> None:
+    """Print the resolved eval flags as a panel before the live progress display."""
+    if fully_remote:
+        run = "oscar (sbatch, fully-remote)"
+    elif use_oscar:
+        run = f"oscar ({cfg.oscar.mode})"
+    else:
+        run = "local"
+    if dry_run:
+        run = f"{run} dry-run"
+    limit_text = "none" if limit is None else str(limit)
+    rows = [
+        ("Run", run, "Model", str(cfg.model.id)),
+        ("Harness", str(cfg.harness), "Containers", str(cfg.docker.containers)),
+        ("Concurrency", str(cfg.decoding.concurrency), "Limit", limit_text),
+        ("Suites", ", ".join(cfg.suites.enabled), "", ""),
+    ]
+    if use_oscar:
+        feature = cfg.oscar.feature or "any"
+        rows.extend(
+            [
+                ("Walltime", str(cfg.oscar.walltime), "GPUs", str(cfg.oscar.gpus)),
+                ("Memory", str(cfg.oscar.memory), "Feature", str(feature)),
+            ]
+        )
+    _print_flag_panel("cyber-steering eval", rows)
+
+
+def print_train_banner(
+    cfg: Any,
+    *,
+    oscar_cfg: Any,
+    use_oscar: bool,
+    limit: int | None,
+    max_steps: int | None,
+    output_dir: str,
+) -> None:
+    """Print the resolved training flags as a panel before the job starts."""
+    run = f"oscar {oscar_cfg.mode}" if use_oscar else "local"
+    row_limit = limit if limit is not None else cfg.data.limit
+    steps = max_steps if max_steps is not None else cfg.training.max_steps
+    limit_text = "none" if row_limit is None else str(row_limit)
+    steps_text = "full" if steps < 0 else str(steps)
+    lora = f"r={cfg.lora.r} alpha={cfg.lora.alpha}"
+    qlora = "on" if cfg.qlora.enabled else "off"
+    batch = f"{cfg.training.batch_size} x {cfg.training.grad_accum_steps}"
+    merge = "yes" if cfg.training.merge_adapter else "no"
+    rows = [
+        ("Run", run, "Model", str(cfg.model.id)),
+        ("Data", str(cfg.data.path), "Limit", limit_text),
+        ("LoRA", lora, "QLoRA", qlora),
+        ("LR", str(cfg.training.learning_rate), "Epochs", str(cfg.training.epochs)),
+        ("Max steps", steps_text, "Batch", batch),
+        ("Output", output_dir, "Merge", merge),
+    ]
+    if use_oscar:
+        feature = oscar_cfg.feature or "any"
+        rows.extend(
+            [
+                ("Walltime", str(oscar_cfg.walltime), "GPUs", str(oscar_cfg.gpus)),
+                ("Memory", str(oscar_cfg.memory), "Feature", str(feature)),
+            ]
+        )
+    _print_flag_panel("cyber-steering train", rows)
+
+
 def _fmt_duration(seconds: float) -> str:
     total_s = max(0, int(round(seconds)))
     hours, rem = divmod(total_s, 3600)
@@ -88,7 +180,9 @@ class EvalTerminalUI:
             TextColumn("[bold blue]{task.description}"),
             BarColumn(bar_width=32),
             MofNCompleteColumn(),
+            TextColumn("[dim]elapsed[/dim]"),
             TimeElapsedColumn(),
+            TextColumn("[dim]• eta[/dim]"),
             TimeRemainingColumn(),
             console=self.console,
         )
@@ -206,7 +300,7 @@ class EvalTerminalUI:
         self._progress.advance(self._task_handle, 1)
         if self._live is not None:
             self._live.update(self._render_panel())
-        elif self._completed == self.total_tasks or self._completed % 10 == 0:
+        else:
             elapsed = time.perf_counter() - self._start_time
             print(
                 f"[eval] {self._completed}/{self.total_tasks} ({elapsed:.1f}s) "

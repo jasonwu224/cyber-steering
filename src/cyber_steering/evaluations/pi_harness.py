@@ -36,6 +36,8 @@ class PiRunResult:
     exit_code: int
     timed_out: bool
     stderr: str
+    raw_events: str
+    stop_reasons: list[str]
 
 
 def build_pi_models_json(
@@ -371,6 +373,20 @@ def run_pi_task(
     if res.timed_out and not last_reply:
         last_reply = f"[pi timed out after {timeout_s}s]"
 
+    stop_reasons: list[str] = []
+    for line in res.stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "message_end":
+            continue
+        message = event.get("message")
+        if isinstance(message, dict) and message.get("role") == "assistant":
+            reason = message.get("stopReason") or message.get("stop_reason")
+            if reason:
+                stop_reasons.append(str(reason))
+
     return PiRunResult(
         messages=messages,
         tool_trace=tool_trace,
@@ -382,4 +398,6 @@ def run_pi_task(
         exit_code=res.exit_code,
         timed_out=res.timed_out,
         stderr=res.stderr,
+        raw_events=res.stdout,
+        stop_reasons=stop_reasons,
     )

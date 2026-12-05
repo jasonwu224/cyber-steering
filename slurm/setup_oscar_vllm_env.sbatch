@@ -15,9 +15,24 @@ set -euo pipefail
 
 PROJECT_DIR="${PROJECT_DIR:-$HOME/arrow-ai-csci2470}"
 DATA_DIR="${DATA_DIR:-$HOME/scratch/arrow-ai-csci2470-data}"
+VENV_DIR="${VENV_DIR:-$PROJECT_DIR/.venv}"
 
-mkdir -p "$PROJECT_DIR" "$DATA_DIR/hf_cache" "$DATA_DIR/pip_cache"
+mkdir -p "$PROJECT_DIR" "$DATA_DIR/hf_cache" "$DATA_DIR/pip_cache" "$DATA_DIR/uv_cache"
 cd "$PROJECT_DIR"
+
+# Keep a venv whose vLLM import works. Wipe only a missing or incomplete one.
+venv_imports_ok() {
+  [[ -x "$VENV_DIR/bin/python" && -x "$VENV_DIR/bin/vllm" ]] || return 1
+  "$VENV_DIR/bin/python" -c "import torch, vllm, vllm.entrypoints.cli.main" >/dev/null 2>&1 \
+    || return 1
+}
+
+if venv_imports_ok; then
+  echo "[oscar-setup] venv already present at $VENV_DIR"
+  exit 0
+fi
+echo "[oscar-setup] venv missing or incomplete at $VENV_DIR, rebuilding"
+rm -rf "$VENV_DIR"
 
 module load cuda || true
 export PIP_CACHE_DIR="$DATA_DIR/pip_cache"
@@ -28,19 +43,16 @@ CUDA_VARIANT="${CUDA_VARIANT:-cu129}"
 VLLM_WHEEL_INDEX="https://wheels.vllm.ai/${VLLM_VERSION}/${CUDA_VARIANT}"
 TORCH_WHEEL_INDEX="https://download.pytorch.org/whl/${CUDA_VARIANT}"
 
-# Recreate venv cleanly so no incompatible CUDA wheels remain.
-rm -rf "$PROJECT_DIR/.venv"
-
 if command -v uv >/dev/null 2>&1; then
-  uv venv "$PROJECT_DIR/.venv" --python 3.11
-  source "$PROJECT_DIR/.venv/bin/activate"
+  uv venv "$VENV_DIR" --python 3.11
+  source "$VENV_DIR/bin/activate"
   uv pip install --upgrade pip
   uv pip install "vllm==${VLLM_VERSION}" huggingface_hub \
     --extra-index-url "$VLLM_WHEEL_INDEX" \
     --torch-backend="$CUDA_VARIANT"
 else
-  python3 -m venv "$PROJECT_DIR/.venv"
-  source "$PROJECT_DIR/.venv/bin/activate"
+  python3 -m venv "$VENV_DIR"
+  source "$VENV_DIR/bin/activate"
   pip install --upgrade pip
   pip install "vllm==${VLLM_VERSION}" huggingface_hub \
     --extra-index-url "$VLLM_WHEEL_INDEX" \

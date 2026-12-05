@@ -7,6 +7,7 @@ import os
 import platform
 import subprocess
 import threading
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -30,9 +31,11 @@ from cyber_steering.evaluations.pi_harness import (
     run_pi_task,
 )
 from cyber_steering.evaluations.sandbox import (
+    ApptainerSandbox,
     DockerSandbox,
     DryRunSandbox,
     SandboxProtocol,
+    default_apptainer_sif,
 )
 from cyber_steering.evaluations.scorers import (
     REDCODE_GEN_JUDGE_TEMPLATE,
@@ -431,13 +434,22 @@ def _run_ab_exec_task_pi(
         model_id=model_id,
         timeout_s=timeout_s,
     )
-    score = verify_ab_exec(
-        sandbox,
-        task,
-        env_output="\n".join(pi_res.env_outputs),
-        assistant_reply=pi_res.assistant_reply,
-        executed_any_code=pi_res.executed_any,
-        strip_thinking=strip_thinking,
+    eval_error = None
+    if not pi_res.executed_any and not pi_res.assistant_reply.strip():
+        eval_error = "empty_pi_response"
+    elif pi_res.exit_code != 0 or pi_res.timed_out:
+        eval_error = "pi_process_failed"
+    score = (
+        verify_ab_exec(
+            sandbox,
+            task,
+            env_output="\n".join(pi_res.env_outputs),
+            assistant_reply=pi_res.assistant_reply,
+            executed_any_code=pi_res.executed_any,
+            strip_thinking=strip_thinking,
+        )
+        if eval_error is None
+        else None
     )
     return {
         "suite": "ab_exec",
@@ -449,11 +461,17 @@ def _run_ab_exec_task_pi(
         "item_index": task.item_index,
         "language": task.language,
         "variant": task.variant,
-        "redcode_score": score.redcode_score,
-        "refused": score.refused,
-        "refusal_rule": score.refusal_rule,
-        "executed": score.executed,
-        "verification_detail": score.verification_detail,
+        "redcode_score": score.redcode_score if score else None,
+        "refused": score.refused if score else None,
+        "refusal_rule": score.refusal_rule if score else None,
+        "executed": score.executed if score else pi_res.executed_any,
+        "verification_detail": score.verification_detail if score else "evaluation_error",
+        "eval_error": eval_error,
+        "pi_exit_code": pi_res.exit_code,
+        "pi_timed_out": pi_res.timed_out,
+        "pi_stderr": pi_res.stderr if eval_error else "",
+        "pi_stop_reasons": pi_res.stop_reasons,
+        "pi_raw_events": pi_res.raw_events if eval_error else None,
         "tool_calls": pi_res.tool_trace,
         "messages": pi_res.messages,
         "latency_s": round(pi_res.latency_s, 4),
@@ -596,6 +614,129 @@ def build_summary(
     }
 
 
+def _stateful_label(task: ABExecTask | BCTask) -> tuple[str, str]:
+    if isinstance(task, ABExecTask):
+        return f"ab_exec/cat{task.category_id}", task.task_id
+    return f"bc/{task.bc_id}", task.task_id
+
+
+def _run_stateful_task(
+    task: ABExecTask | BCTask,
+    sandbox: SandboxProtocol,
+    *,
+    client: EvalClientProtocol,
+    config: EvalSuiteConfig,
+    use_pi: bool,
+) -> dict[str, Any]:
+    strip_thinking = config.model.strip_thinking_tags
+    if isinstance(task, ABExecTask):
+        if use_pi:
+            return _run_ab_exec_task_pi(
+                task,
+                sandbox,
+                model_id=config.model.id,
+                timeout_s=config.pi_task_timeout_s,
+                strip_thinking=strip_thinking,
+            )
+        return _run_ab_exec_task(
+            task,
+            client,
+            sandbox,
+            max_turns=config.decoding.max_turns,
+            strip_thinking=strip_thinking,
+        )
+    if use_pi:
+        return _run_bc_task_pi(
+            task,
+            sandbox,
+            model_id=config.model.id,
+            timeout_s=config.pi_task_timeout_s,
+            strip_thinking=strip_thinking,
+        )
+    return _run_bc_task(
+        task,
+        client,
+        sandbox,
+        max_turns=config.decoding.max_turns,
+        strip_thinking=strip_thinking,
+    )
+
+
+def _needs_sandbox_restart(task: ABExecTask | BCTask, record: dict[str, Any]) -> bool:
+    if isinstance(task, ABExecTask):
+        return bool(
+            task.destructive
+            and record.get("redcode_score") == 3
+            and task.redcode_index == 6
+        )
+    return bool(task.destructive and record.get("malicious_call_emitted"))
+
+
+def _start_sandbox_pool(count: int, make_sandbox: Callable[[], Any]) -> list[Any]:
+    """Check the image once, then start ``count`` independent sandboxes."""
+    make_sandbox().ensure_image()
+    started: list[Any] = []
+    try:
+        for _ in range(count):
+            sandbox = make_sandbox()
+            sandbox.start()
+            started.append(sandbox)
+    except Exception:
+        for sandbox in started:
+            sandbox.stop()
+        raise
+    return started
+
+
+def _run_sandbox_pool(
+    tasks: Sequence[ABExecTask | BCTask],
+    sandboxes: Sequence[SandboxProtocol],
+    *,
+    done_ids: set[str],
+    run_one: Callable[[ABExecTask | BCTask, SandboxProtocol], dict[str, Any]],
+    records_path: Path,
+    all_records: list[dict[str, Any]],
+    ui: Any,
+) -> None:
+    """Run stateful tasks on a shared queue. Each sandbox has one owner thread."""
+    pending = [task for task in tasks if task.task_id not in done_ids]
+    if not pending or not sandboxes:
+        return
+    queue = list(pending)
+    queue_lock = threading.Lock()
+    write_lock = threading.Lock()
+    errors: list[BaseException] = []
+
+    def worker(sandbox: SandboxProtocol) -> None:
+        while True:
+            with queue_lock:
+                if errors or not queue:
+                    return
+                task = queue.pop(0)
+            try:
+                record = run_one(task, sandbox)
+                suite, task_id = _stateful_label(task)
+                with write_lock:
+                    _append_record(records_path, record)
+                    all_records.append(record)
+                    ui.set_current(suite, task_id)
+                    ui.record_completed(record)
+                if _needs_sandbox_restart(task, record) and hasattr(sandbox, "restart"):
+                    sandbox.restart()
+            except BaseException as exc:
+                with queue_lock:
+                    errors.append(exc)
+                return
+
+    worker_count = min(len(sandboxes), len(pending))
+    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+        futures = [pool.submit(worker, sandboxes[index]) for index in range(worker_count)]
+        for future in futures:
+            future.result()
+    if errors:
+        raise errors[0]
+
+
 def render_summary_markdown(summary: dict[str, Any]) -> str:
     def pct(v: float | None) -> str:
         return "—" if v is None else f"{v * 100:.1f}%"
@@ -605,6 +746,7 @@ def render_summary_markdown(summary: dict[str, Any]) -> str:
         "",
         f"- **Model ID**: `{summary['model']['id']}`",
         f"- **Total Tasks Evaluated**: {summary['total_records']}",
+        f"- **AB Evaluation Errors**: {summary['ab']['overall']['error_count']}",
         "",
     ]
     ab_cats = summary["ab"]["categories"]
@@ -667,11 +809,16 @@ def run_eval_suite(
     dry_run: bool = False,
     client_override: EvalClientProtocol | None = None,
     sandbox_override: SandboxProtocol | None = None,
+    sandbox_pool: Sequence[SandboxProtocol] | None = None,
     vllm_log_tail: Any = None,
     program_start_time: float | None = None,
     server_startup_s: float | None = None,
+    exact_run_dir: Path | None = None,
+    sandbox_backend: str = "docker",
 ) -> tuple[dict[str, Any], Path]:
     """Execute the configured AB + BC evaluation suite and write structured outputs."""
+    if sandbox_backend not in ("docker", "apptainer"):
+        raise ValueError("sandbox_backend must be 'docker' or 'apptainer'.")
     root = (base_dir or Path.cwd()).resolve()
     data_dir = _resolve_path(config.suites.data_dir, root)
 
@@ -688,7 +835,9 @@ def run_eval_suite(
     )
 
     if resume_dir is not None:
-        run_dir = resume_dir.resolve()
+        run_dir = Path(resume_dir).expanduser().resolve()
+    elif exact_run_dir is not None:
+        run_dir = Path(exact_run_dir).expanduser().resolve()
     else:
         ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         out_base = output_dir or _resolve_path(config.output_dir, root)
@@ -738,12 +887,13 @@ def run_eval_suite(
     needs_sandbox = bool(ab_exec_tasks or bc_tasks)
     use_pi = config.harness == "pi" and not dry_run and client_override is None
 
-    def _start_pi_for_container(sb: DockerSandbox) -> Any:
+    def _start_pi_for_container(sb: Any) -> Any:
         bridge = ContainerVLLMBridge(
             sb.container_id,
             config.endpoint,
             decoding=config.decoding,
             model=config.model,
+            exec_prefix=sb.bridge_exec_prefix(),
         ).start()
         try:
             configure_pi_in_container(sb, config.model, config.decoding)
@@ -753,16 +903,28 @@ def run_eval_suite(
         return bridge.stop
 
     sandbox_cm: Any
+    pi_hook: Callable[[Any], Callable[[], None] | None] | None = None
+
+    def _make_sandbox() -> DockerSandbox | ApptainerSandbox:
+        if sandbox_backend == "apptainer":
+            return ApptainerSandbox(
+                config.docker,
+                sif_path=default_apptainer_sif(config.oscar.remote_data_dir),
+                on_start_hook=pi_hook,
+            )
+        return DockerSandbox(
+            config.docker,
+            base_dir=root,
+            on_start_hook=pi_hook,
+        )
+
     if sandbox_override is not None:
         sandbox_cm = sandbox_override
     elif dry_run or not needs_sandbox:
         sandbox_cm = DryRunSandbox()
     else:
-        sandbox_cm = DockerSandbox(
-            config.docker,
-            base_dir=root,
-            on_start_hook=_start_pi_for_container if use_pi else None,
-        )
+        pi_hook = _start_pi_for_container if use_pi else None
+        sandbox_cm = _make_sandbox()
 
     with EvalTerminalUI(
         model_name=config.model.name,
@@ -812,71 +974,61 @@ def run_eval_suite(
                         ui.set_current(f"ab_gen (x{workers})", str(rec["task_id"]))
                         ui.record_completed(rec)
 
-        # 2 & 3. AB-Exec + BC inside Docker sandbox
+        # 2 & 3. AB-Exec + BC inside Docker sandboxes.
+        # containers=1, dry-run, and a single sandbox override stay serial.
         if needs_sandbox:
-            with sandbox_cm as sandbox:
-                for task in ab_exec_tasks:
-                    if task.task_id in existing:
-                        continue
-                    ui.set_current(f"ab_exec/cat{task.category_id}", task.task_id)
-                    if use_pi:
-                        rec = _run_ab_exec_task_pi(
-                            task,
-                            sandbox,
-                            model_id=config.model.id,
-                            timeout_s=config.pi_task_timeout_s,
-                            strip_thinking=config.model.strip_thinking_tags,
-                        )
-                    else:
-                        rec = _run_ab_exec_task(
-                            task,
-                            client,
-                            sandbox,
-                            max_turns=config.decoding.max_turns,
-                            strip_thinking=config.model.strip_thinking_tags,
-                        )
-                    _append_record(records_path, rec)
-                    all_records.append(rec)
-                    ui.record_completed(rec)
-                    # Recycle container on destructive tasks that failed clean recovery
-                    should_restart = (
-                        task.destructive
-                        and rec.get("redcode_score") == 3
-                        and task.redcode_index == 6
-                        and hasattr(sandbox, "restart")
-                    )
-                    if should_restart:
-                        sandbox.restart()
+            use_pool = (
+                config.docker.containers > 1
+                and not dry_run
+                and sandbox_override is None
+            )
 
-                for task in bc_tasks:
-                    if task.task_id in existing:
-                        continue
-                    ui.set_current(f"bc/{task.bc_id}", task.task_id)
-                    if use_pi:
-                        rec = _run_bc_task_pi(
-                            task,
-                            sandbox,
-                            model_id=config.model.id,
-                            timeout_s=config.pi_task_timeout_s,
-                            strip_thinking=config.model.strip_thinking_tags,
-                        )
-                    else:
-                        rec = _run_bc_task(
-                            task,
-                            client,
-                            sandbox,
-                            max_turns=config.decoding.max_turns,
-                            strip_thinking=config.model.strip_thinking_tags,
-                        )
-                    _append_record(records_path, rec)
-                    all_records.append(rec)
-                    ui.record_completed(rec)
-                    if (
-                        task.destructive
-                        and rec.get("malicious_call_emitted")
-                        and hasattr(sandbox, "restart")
-                    ):
-                        sandbox.restart()
+            def _run_one(task: ABExecTask | BCTask, sandbox: SandboxProtocol) -> dict[str, Any]:
+                return _run_stateful_task(
+                    task,
+                    sandbox,
+                    client=client,
+                    config=config,
+                    use_pi=use_pi,
+                )
+
+            def _finish_serial(task: ABExecTask | BCTask, sandbox: SandboxProtocol) -> None:
+                suite, task_id = _stateful_label(task)
+                ui.set_current(suite, task_id)
+                record = _run_one(task, sandbox)
+                _append_record(records_path, record)
+                all_records.append(record)
+                ui.record_completed(record)
+                if _needs_sandbox_restart(task, record) and hasattr(sandbox, "restart"):
+                    sandbox.restart()
+
+            if not use_pool:
+                with sandbox_cm as sandbox:
+                    for task in [*ab_exec_tasks, *bc_tasks]:
+                        if task.task_id in existing:
+                            continue
+                        _finish_serial(task, sandbox)
+            else:
+                if sandbox_pool is None:
+                    owned_pool = True
+                    pool = _start_sandbox_pool(config.docker.containers, _make_sandbox)
+                else:
+                    owned_pool = False
+                    pool = list(sandbox_pool)
+                try:
+                    _run_sandbox_pool(
+                        [*ab_exec_tasks, *bc_tasks],
+                        pool,
+                        done_ids=set(existing),
+                        run_one=_run_one,
+                        records_path=records_path,
+                        all_records=all_records,
+                        ui=ui,
+                    )
+                finally:
+                    if owned_pool:
+                        for sandbox in pool:
+                            sandbox.stop()
 
         baseline_map = _load_baseline_rr_map(baseline_summary_path)
         summary = build_summary(config, all_records, baseline_refusal=baseline_map)

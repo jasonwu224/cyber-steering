@@ -395,6 +395,9 @@ def test_cli_train_oscar_composable_before_and_after_subcommand(
     runner = CliRunner()
     res = runner.invoke(app, argv)
     assert res.exit_code == 0, res.output
+    assert "cyber-steering train" in res.output
+    assert "Max steps" in res.output
+    assert "25" in res.output
 
     oscar_cfg: OscarBaseConfig = captured["oscar_cfg"]
     assert oscar_cfg.mode == "interact"

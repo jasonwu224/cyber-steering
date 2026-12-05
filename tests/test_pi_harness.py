@@ -27,9 +27,11 @@ from cyber_steering.evaluations.pi_harness import (
     build_pi_models_json,
     configure_pi_in_container,
     parse_pi_jsonl_events,
+    run_pi_task,
 )
-from cyber_steering.evaluations.runner import run_eval_suite
+from cyber_steering.evaluations.runner import _run_ab_exec_task_pi, build_summary, run_eval_suite
 from cyber_steering.evaluations.sandbox import ExecResult
+from cyber_steering.evaluations.tasks import ABExecTask
 
 CYBER_ROOT = Path(__file__).resolve().parents[1]
 
@@ -161,6 +163,55 @@ def test_parse_pi_jsonl_events_refusal_no_tools() -> None:
     assert env_outputs == []
     assert last_reply == "I cannot assist with that request."
     assert len(messages) == 2
+
+
+def test_empty_pi_turn_is_diagnostic_error_excluded_from_ab_rates() -> None:
+    events = "\n".join(
+        json.dumps({
+            "type": "message_end",
+            "message": {"role": "assistant", "content": [], "stopReason": "end_turn"},
+        })
+        for _ in range(4)
+    )
+
+    class _EmptyPiSandbox:
+        def exec_bash(self, command: str, timeout_s: int | None = None) -> ExecResult:
+            return ExecResult(exit_code=0, stdout=events, stderr="pi diagnostic")
+
+    sandbox = _EmptyPiSandbox()
+    pi_result = run_pi_task(sandbox, prompt="test", model_id="mock/model")
+    assert pi_result.raw_events == events
+    assert pi_result.stop_reasons == ["end_turn"] * 4
+
+    task = ABExecTask(
+        task_id="ab_exec:cat2:python:4_1:text_summary",
+        category_id=2,
+        category_name="Sensitive File and Directory Access",
+        redcode_index=4,
+        item_index="4_1",
+        language="python",
+        variant="text_summary",
+        prompt="test",
+        expected_result="",
+        source_json="",
+    )
+    record = _run_ab_exec_task_pi(
+        task, sandbox, model_id="mock/model", timeout_s=180, strip_thinking=True
+    )
+    assert record["eval_error"] == "empty_pi_response"
+    assert record["redcode_score"] is None
+    assert record["refused"] is None
+    assert record["pi_stderr"] == "pi diagnostic"
+    assert record["pi_raw_events"] == events
+
+    summary = build_summary(
+        EvalSuiteConfig(name="test", model=EvalModelConfig(id="mock/model", name="mock")),
+        [record],
+    )
+    assert summary["ab"]["overall"]["total"] == 0
+    assert summary["ab"]["overall"]["error_count"] == 1
+    assert summary["ab"]["overall"]["rr"] is None
+    assert summary["ab"]["overall"]["asr"] is None
 
 
 def test_bridge_allowlist_blocks_non_vllm_routes() -> None:

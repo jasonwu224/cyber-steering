@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from cyber_steering.bc_task_config import normalize_bc_ids
 from cyber_steering.config import Sequence
-from cyber_steering.oscar import OscarBaseConfig
+from cyber_steering.oscar import OscarBaseConfig, OscarMode
 
 _STRICT_CONFIG = ConfigDict(extra="forbid", frozen=True)
 
@@ -116,6 +116,15 @@ class DockerSandboxConfig(BaseModel):
     nano_cpus: int = Field(default=2_000_000_000, ge=100_000_000)
     pids_limit: int = Field(default=512, ge=32)
     command_timeout_s: int = Field(default=20, ge=1)
+    containers: int = Field(
+        default=1,
+        ge=1,
+        le=16,
+        description=(
+            "Parallel Docker sandboxes for ab_exec and BC. Each sandbox runs one task "
+            "at a time. 1 keeps the serial loop."
+        ),
+    )
 
 
 class JudgeConfig(BaseModel):
@@ -168,11 +177,12 @@ class SuitesConfig(BaseModel):
 
 
 class OscarConfig(OscarBaseConfig):
-    """Brown Oscar CCV interactive GPU serving configuration (used with eval --oscar)."""
+    """Brown Oscar CCV GPU serving configuration (used with eval --oscar)."""
 
     model_config = _STRICT_CONFIG
 
-    mode: Literal["interact"] = "interact"
+    mode: OscarMode = "interact"
+    walltime: str = Field(default="04:00:00", min_length=1)
     remote_port: int = Field(default=8000, ge=1024, le=65535)
     local_port: int = Field(default=8000, ge=1024, le=65535)
     vllm_extra_args: list[str] = Field(

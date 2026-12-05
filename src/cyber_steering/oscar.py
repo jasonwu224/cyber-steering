@@ -205,6 +205,9 @@ def start_control_master(
     _run: Callable[..., Any] = subprocess.run,
 ) -> Path | None:
     """Reuse an active user SSH ControlMaster or open a temporary one with live Duo prompt."""
+    from cyber_steering.oscar_setup import require_ssh_alias
+
+    require_ssh_alias(host)
     check = _run(
         ["ssh", "-O", "check", host],
         check=False,
@@ -269,14 +272,31 @@ def close_control_master(
         shutil.rmtree(sock_dir, ignore_errors=True)
 
 
+def remote_shell_path(path: str) -> str:
+    """Shell token for a remote path. A leading ``~`` stays unquoted so the shell expands it."""
+    if path.startswith("~/"):
+        rest = path[2:]
+        return "~/" + (shlex.quote(rest) if rest else "")
+    return shlex.quote(path)
+
+
+def remote_double_quoted(path: str) -> str:
+    """Double-quoted remote path, with a leading ``~`` rewritten to ``$HOME``."""
+    if path.startswith("~/"):
+        rest = path[2:].replace('"', '\\"')
+        return f'"$HOME/{rest}"'
+    return shlex.quote(path)
+
+
 def build_rsync_command(
     cfg: OscarBaseConfig,
     *,
     local_root: Path,
     sock_path: Path | None = None,
+    extra_paths: tuple[str, ...] = (),
 ) -> list[str]:
     """Build a scoped ``rsync`` command to sync code and configs to ``remote_project_dir``."""
-    candidates = ("src", "pyproject.toml", "configs")
+    candidates = ("src", "pyproject.toml", "configs", *extra_paths)
     sources = [name for name in candidates if (local_root / name).exists()]
     if not sources:
         raise FileNotFoundError(
@@ -305,6 +325,7 @@ def sync_to_oscar(
     local_root: Path,
     sock_path: Path | None = None,
     echo: bool = True,
+    extra_paths: tuple[str, ...] = (),
 ) -> None:
     """Sync local ``src/``, ``pyproject.toml``, and ``configs/`` to Oscar via ``rsync``."""
     ssh_ctl = _ssh_ctl(sock_path)
@@ -320,7 +341,9 @@ def sync_to_oscar(
             f"Failed to prepare remote directory {cfg.remote_project_dir} on {cfg.host}: "
             f"{mkdir_res.stderr.strip()}"
         )
-    rsync_cmd = build_rsync_command(cfg, local_root=local_root, sock_path=sock_path)
+    rsync_cmd = build_rsync_command(
+        cfg, local_root=local_root, sock_path=sock_path, extra_paths=extra_paths
+    )
     if echo:
         print(
             f"[oscar] Syncing code and configs to {cfg.host}:{cfg.remote_project_dir} ...",
@@ -498,13 +521,15 @@ def follow_oscar_job(
     sock_path: Path | None = None,
     poll_interval_s: float = 3.0,
     echo: bool = True,
+    detach_on_interrupt: bool = True,
 ) -> int:
     """Wait for an ``sbatch`` job to start and stream its log live.
 
     Pressing ``Ctrl-C`` detaches locally without stopping or cancelling the Oscar job.
+    Provisioning passes ``detach_on_interrupt=False`` so the caller can cancel the job.
     """
     ssh_ctl = _ssh_ctl(sock_path)
-    if echo:
+    if echo and detach_on_interrupt:
         print(
             f"[oscar] Following job {job_id} "
             "(Ctrl-C detaches safely; job keeps running on Oscar).",
@@ -512,6 +537,11 @@ def follow_oscar_job(
         )
         print(
             f"[oscar] Re-attach anytime: uv run cyber-steering oscar-logs {job_id}",
+            flush=True,
+        )
+    elif echo:
+        print(
+            f"[oscar] Waiting for setup job {job_id} (Ctrl-C cancels it).",
             flush=True,
         )
 
@@ -566,6 +596,8 @@ def follow_oscar_job(
                 tail_proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 tail_proc.kill()
+        if not detach_on_interrupt:
+            raise
         if echo:
             print(
                 f"\n[oscar] Detached from job {job_id} (still running on Oscar).\n"
@@ -742,6 +774,30 @@ def _run_interact_on_oscar(
             log_fh.close()
 
 
+def pull_from_oscar(
+    cfg: OscarBaseConfig,
+    *,
+    remote_dir: str,
+    local_dir: Path,
+    sock_path: Path | None = None,
+    echo: bool = True,
+) -> None:
+    """Copy a remote directory to ``local_dir``. A missing remote dir is a warning, not an error."""
+    local_dir.mkdir(parents=True, exist_ok=True)
+    cmd = ["rsync", "-az"]
+    if sock_path is not None:
+        cmd.extend(["-e", f"ssh -S {shlex.quote(str(sock_path))}"])
+    cmd.extend([f"{cfg.host}:{remote_dir.rstrip('/')}/", f"{local_dir}/"])
+    if echo:
+        print(f"[oscar] Pulling results to {local_dir}", flush=True)
+    res = subprocess.run(cmd, check=False)
+    if res.returncode != 0 and echo:
+        print(
+            f"[oscar] Results not pulled (remote dir may not exist yet): {remote_dir}",
+            flush=True,
+        )
+
+
 def run_on_oscar(
     cfg: OscarBaseConfig,
     remote_cmd: str,
@@ -752,16 +808,29 @@ def run_on_oscar(
     echo: bool = True,
     sync: bool = True,
     local_root: Path | None = None,
+    before_run: Callable[[Path | None], None] | None = None,
+    extra_paths: tuple[str, ...] = (),
+    after_finish: Callable[[Path | None], None] | None = None,
 ) -> int:
     """Run ``remote_cmd`` on Oscar via ``sbatch`` (submit-and-follow) or live ``interact``."""
     sock_path = start_control_master(cfg.host, echo=echo)
     try:
+        if sync:
+            sync_to_oscar(
+                cfg,
+                local_root=local_root or Path.cwd(),
+                sock_path=sock_path,
+                echo=echo,
+                extra_paths=extra_paths,
+            )
+        if before_run is not None:
+            before_run(sock_path)
         if cfg.mode == "sbatch":
             entry = submit_sbatch_on_oscar(
                 cfg,
                 remote_cmd,
                 job_name=job_name,
-                sync=sync,
+                sync=False,
                 local_root=local_root,
                 echo=echo,
                 sock_path=sock_path,
@@ -774,23 +843,27 @@ def run_on_oscar(
                         f"  Cancel job:  uv run cyber-steering oscar-cancel {job_id}",
                         flush=True,
                     )
-                return 0
-            return follow_oscar_job(
-                cfg.host,
-                str(entry["job_id"]),
-                str(entry["log_path"]),
+                rc = 0
+            else:
+                rc = follow_oscar_job(
+                    cfg.host,
+                    str(entry["job_id"]),
+                    str(entry["log_path"]),
+                    sock_path=sock_path,
+                    echo=echo,
+                )
+        else:
+            rc = _run_interact_on_oscar(
+                cfg,
+                remote_cmd,
                 sock_path=sock_path,
+                log_path=log_path,
                 echo=echo,
+                sync=False,
+                local_root=local_root,
             )
-
-        return _run_interact_on_oscar(
-            cfg,
-            remote_cmd,
-            sock_path=sock_path,
-            log_path=log_path,
-            echo=echo,
-            sync=sync,
-            local_root=local_root,
-        )
+        if after_finish is not None:
+            after_finish(sock_path)
+        return rc
     finally:
         close_control_master(cfg.host, sock_path)

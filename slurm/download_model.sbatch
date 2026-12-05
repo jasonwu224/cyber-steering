@@ -15,23 +15,30 @@
 # Usage:
 #   sbatch slurm/download_model.sbatch
 #   MODEL_ID=Qwen/Qwen3-8B sbatch --export=ALL slurm/download_model.sbatch
+#   VENV_DIR=~/arrow-ai-csci2470/.venv-train MODEL_REVISION=<commit> sbatch --export=ALL ...
 set -euo pipefail
 
 MODEL_ID="${MODEL_ID:-Qwen/Qwen3-4B}"
+MODEL_REVISION="${MODEL_REVISION:-}"
 PROJECT_DIR="${PROJECT_DIR:-$HOME/arrow-ai-csci2470}"
 DATA_DIR="${DATA_DIR:-$HOME/scratch/arrow-ai-csci2470-data}"
+VENV_DIR="${VENV_DIR:-$PROJECT_DIR/.venv}"
 
 export HF_HOME="$DATA_DIR/hf_cache"
 export TRANSFORMERS_CACHE="$DATA_DIR/hf_cache"
 mkdir -p "$HF_HOME"
 
-source "$PROJECT_DIR/.venv/bin/activate"
+source "$VENV_DIR/bin/activate"
 
-python - "$MODEL_ID" <<'PY'
+python - "$MODEL_ID" "$MODEL_REVISION" <<'PY'
 import sys
 from huggingface_hub import snapshot_download
 
 model_id = sys.argv[1]
-path = snapshot_download(repo_id=model_id)
+revision = sys.argv[2] or None
+kwargs = {"repo_id": model_id}
+if revision:
+    kwargs["revision"] = revision
+path = snapshot_download(**kwargs)
 print(f"Downloaded {model_id} to {path}")
 PY

@@ -12,6 +12,7 @@ import base64
 import os
 import pty
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -23,11 +24,15 @@ from pathlib import Path
 from typing import Any
 
 from cyber_steering.evaluations.oscar import (
+    NODE_SENTINEL_PREFIX,
+    VLLM_EXIT_SENTINEL_PREFIX,
     _strip_ansi,
     load_session_state,
     parse_compute_node,
+    parse_remote_port,
     save_session_state,
 )
+from cyber_steering.oscar import TERMINAL_SLURM_STATES, get_oscar_job_state
 
 
 def _pid_alive(pid: int | None) -> bool:
@@ -46,6 +51,11 @@ def should_shutdown_idle(
     """Return True when no eval is active and the idle keep-alive window has elapsed."""
     if not state:
         return True
+    pids = state.get("active_eval_pids")
+    if isinstance(pids, list) and any(
+        isinstance(p, int) and _pid_alive(p) for p in pids
+    ):
+        return False
     if _pid_alive(state.get("active_eval_pid")):
         return False
     idle_limit = int(state.get("idle_shutdown_s", 0))
@@ -185,37 +195,131 @@ class _LocalSSHStdioBridge:
             pass
 
 
-def _run_keeper(state_path: Path) -> None:
-    stop_event = threading.Event()
+def _open_bridge_and_record_node(
+    *,
+    state_path: Path,
+    log_fh: Any,
+    local_port: int,
+    node: str,
+    remote_port: int,
+    ssh_ctl: list[str],
+    host: str,
+) -> _LocalSSHStdioBridge | None:
+    """Open the local SSH stdio bridge for ``node`` and persist ``compute_node`` in state."""
+    bridge: _LocalSSHStdioBridge | None = None
+    try:
+        bridge = _LocalSSHStdioBridge(
+            local_port=local_port,
+            node=node,
+            remote_port=remote_port,
+            ssh_ctl=ssh_ctl,
+            host=host,
+        )
+        log_fh.write(
+            f"[tunnel] Opened SSH stdio bridge 127.0.0.1:{local_port} "
+            f"-> {node}:{remote_port}\n"
+        )
+    except OSError as exc:
+        log_fh.write(
+            f"[tunnel] ERROR: Could not bind 127.0.0.1:{local_port}: {exc}\n"
+        )
+    log_fh.flush()
+    cur = load_session_state(state_path) or {}
+    cur["compute_node"] = node
+    cur["remote_port"] = int(remote_port)
+    cur["tunnel_spec"] = None
+    cur["last_active_ts"] = time.time()
+    save_session_state(state_path, cur)
+    return bridge
 
-    def _handle_sig(_signum: int, _frame: Any) -> None:
-        stop_event.set()
 
-    signal.signal(signal.SIGTERM, _handle_sig)
-    signal.signal(signal.SIGINT, _handle_sig)
+class _EndpointGate:
+    """Remember the GPU node and open the SSH bridge only after its vLLM port is known."""
 
-    state = load_session_state(state_path)
-    if not state:
-        return
+    def __init__(
+        self,
+        *,
+        state_path: Path,
+        log_path: Path,
+        local_port: int,
+        ssh_ctl: list[str],
+        host: str,
+    ) -> None:
+        self.state_path = state_path
+        self.log_path = log_path
+        self.local_port = local_port
+        self.ssh_ctl = ssh_ctl
+        self.host = host
+        self.compute_node: str | None = None
+        self.remote_port: int | None = None
+        self.bridge: _LocalSSHStdioBridge | None = None
+        self._lock = threading.Lock()
 
-    host = str(state["host"])
-    raw_sock = state.get("sock_path")
-    sock_path: str | None = str(raw_sock) if raw_sock else None
-    ssh_ctl = ["ssh", "-S", sock_path] if sock_path else ["ssh"]
-    log_path = Path(str(state["log_path"]))
-    log_path.parent.mkdir(parents=True, exist_ok=True)
+    def observe(self, line: str) -> None:
+        with self._lock:
+            if self.compute_node is None:
+                node = parse_compute_node(line)
+                if node:
+                    self.compute_node = node
+            if self.remote_port is None:
+                port = parse_remote_port(line)
+                if port is not None:
+                    self.remote_port = port
+            if (
+                self.bridge is not None
+                or self.compute_node is None
+                or self.remote_port is None
+            ):
+                return
+            with self.log_path.open("a", encoding="utf-8") as fh:
+                self.bridge = _open_bridge_and_record_node(
+                    state_path=self.state_path,
+                    log_fh=fh,
+                    local_port=self.local_port,
+                    node=self.compute_node,
+                    remote_port=self.remote_port,
+                    ssh_ctl=self.ssh_ctl,
+                    host=self.host,
+                )
+
+
+def _lookup_sbatch_node(ssh_ctl: list[str], host: str, job_id: str) -> str | None:
+    """Query ``squeue`` for the assigned compute node of a running SLURM job."""
+    res = subprocess.run(
+        [*ssh_ctl, host, f"squeue -j {shlex.quote(str(job_id))} -h -o '%N'"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode == 0 and res.stdout.strip():
+        node = res.stdout.strip().splitlines()[0].strip()
+        if node and node.lower() not in ("n/a", "(none)"):
+            return node
+    return None
+
+
+def _run_interact_lifecycle(
+    *,
+    state: dict[str, Any],
+    state_path: Path,
+    log_path: Path,
+    ssh_ctl: list[str],
+    host: str,
+    local_port: int,
+    stop_event: threading.Event,
+) -> _LocalSSHStdioBridge | None:
     interact_cmd = str(state["interact_cmd"])
     compute_script = str(state["compute_script"])
-    local_port = int(state["local_port"])
-    remote_port = int(state["remote_port"])
-
-    state["keeper_pid"] = os.getpid()
-    save_session_state(state_path, state)
+    gate = _EndpointGate(
+        state_path=state_path,
+        log_path=log_path,
+        local_port=local_port,
+        ssh_ctl=ssh_ctl,
+        host=host,
+    )
 
     master_fd, slave_fd = pty.openpty()
     proc: subprocess.Popen[bytes] | None = None
-    bridge: _LocalSSHStdioBridge | None = None
-    compute_node: str | None = None
 
     try:
         proc = subprocess.Popen(
@@ -232,7 +336,6 @@ def _run_keeper(state_path: Path) -> None:
             pass
 
     def _reader() -> None:
-        nonlocal compute_node, bridge
         buf = ""
         with log_path.open("a", encoding="utf-8") as log_fh:
             while not stop_event.is_set():
@@ -255,33 +358,7 @@ def _run_keeper(state_path: Path) -> None:
                         continue
                     log_fh.write(clean + "\n")
                     log_fh.flush()
-                    if compute_node is None:
-                        node = parse_compute_node(clean)
-                        if node:
-                            compute_node = node
-                            try:
-                                bridge = _LocalSSHStdioBridge(
-                                    local_port=local_port,
-                                    node=node,
-                                    remote_port=remote_port,
-                                    ssh_ctl=ssh_ctl,
-                                    host=host,
-                                )
-                                log_fh.write(
-                                    f"[tunnel] Opened SSH stdio bridge 127.0.0.1:{local_port} "
-                                    f"-> {node}:{remote_port}\n"
-                                )
-                            except OSError as exc:
-                                log_fh.write(
-                                    f"[tunnel] ERROR: Could not bind 127.0.0.1:{local_port}: "
-                                    f"{exc}\n"
-                                )
-                            log_fh.flush()
-                            cur = load_session_state(state_path) or {}
-                            cur["compute_node"] = node
-                            cur["tunnel_spec"] = None
-                            cur["last_active_ts"] = time.time()
-                            save_session_state(state_path, cur)
+                    gate.observe(clean)
 
     reader_thread = threading.Thread(target=_reader, daemon=True)
     reader_thread.start()
@@ -314,17 +391,193 @@ def _run_keeper(state_path: Path) -> None:
             os.close(master_fd)
         except OSError:
             pass
+    return gate.bridge
 
+
+def _run_sbatch_lifecycle(
+    *,
+    state: dict[str, Any],
+    state_path: Path,
+    log_path: Path,
+    ssh_ctl: list[str],
+    host: str,
+    sock_path: Path | None,
+    local_port: int,
+    stop_event: threading.Event,
+    poll_interval_s: float = 3.0,
+) -> _LocalSSHStdioBridge | None:
+    """Monitor an Oscar ``sbatch`` vLLM job, stream its log, and bridge the probed port."""
+    job_id = str(state["slurm_job_id"])
+    remote_log_path = str(state["remote_log_path"])
+    gate = _EndpointGate(
+        state_path=state_path,
+        log_path=log_path,
+        local_port=local_port,
+        ssh_ctl=ssh_ctl,
+        host=host,
+    )
+    tail_proc: subprocess.Popen[bytes] | None = None
+    reader_thread: threading.Thread | None = None
+    job_terminal = False
+
+    def _append_log(line: str) -> None:
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+            fh.flush()
+
+    try:
+        # Phase 1: wait for SLURM job to transition from PENDING -> RUNNING
+        last_status: tuple[str, str] | None = None
+        while not stop_event.is_set():
+            cur_state = load_session_state(state_path)
+            if should_shutdown_idle(state=cur_state):
+                return gate.bridge
+            slurm_state, detail = get_oscar_job_state(host, job_id, sock_path=sock_path)
+            if (slurm_state, detail) != last_status:
+                last_status = (slurm_state, detail)
+                suffix = f" ({detail})" if detail else ""
+                _append_log(f"[slurm] Job {job_id}: {slurm_state}{suffix}")
+            if slurm_state in TERMINAL_SLURM_STATES:
+                job_terminal = True
+                cat_res = subprocess.run(
+                    [*ssh_ctl, host, f"cat {shlex.quote(remote_log_path)} 2>/dev/null || true"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                if cat_res.stdout:
+                    _append_log(cat_res.stdout.rstrip("\n"))
+                _append_log(f"{VLLM_EXIT_SENTINEL_PREFIX}1")
+                return gate.bridge
+            if slurm_state == "RUNNING":
+                break
+            stop_event.wait(timeout=poll_interval_s)
+
+        if stop_event.is_set():
+            return gate.bridge
+
+        # Phase 2: stream remote SLURM log into local log_path & open stdio bridge
+        tail_proc = subprocess.Popen(
+            [*ssh_ctl, host, f"tail -n +1 -F {shlex.quote(remote_log_path)}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+
+        def _tail_reader() -> None:
+            assert tail_proc is not None and tail_proc.stdout is not None
+            for raw in tail_proc.stdout:
+                if stop_event.is_set():
+                    break
+                clean = _strip_ansi(raw.decode("utf-8", errors="replace")).replace("\r", "").strip()
+                if not clean:
+                    continue
+                _append_log(clean)
+                gate.observe(clean)
+
+        reader_thread = threading.Thread(target=_tail_reader, daemon=True)
+        reader_thread.start()
+
+        # Phase 3: monitor idle timeout, fallback node lookup, and SLURM job health
+        last_poll = 0.0
+        while not stop_event.is_set():
+            cur_state = load_session_state(state_path)
+            if should_shutdown_idle(state=cur_state):
+                break
+            now = time.monotonic()
+            if (now - last_poll) >= poll_interval_s:
+                last_poll = now
+                if gate.compute_node is None:
+                    fallback_node = _lookup_sbatch_node(ssh_ctl, host, job_id)
+                    if fallback_node:
+                        gate.observe(f"{NODE_SENTINEL_PREFIX}{fallback_node}")
+                slurm_state, detail = get_oscar_job_state(host, job_id, sock_path=sock_path)
+                if slurm_state in TERMINAL_SLURM_STATES:
+                    job_terminal = True
+                    suffix = f" ({detail})" if detail else ""
+                    _append_log(f"[slurm] Job {job_id} finished: {slurm_state}{suffix}")
+                    time.sleep(min(0.5, poll_interval_s))
+                    break
+            time.sleep(min(1.0, poll_interval_s))
+    finally:
+        stop_event.set()
+        if tail_proc is not None and tail_proc.poll() is None:
+            tail_proc.terminate()
+            try:
+                tail_proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                tail_proc.kill()
+        if reader_thread is not None:
+            reader_thread.join(timeout=2.0)
+        if not job_terminal:
+            subprocess.run(
+                [*ssh_ctl, host, f"scancel {shlex.quote(job_id)}"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+    return gate.bridge
+
+
+def _run_keeper(state_path: Path) -> None:
+    stop_event = threading.Event()
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+
+    state = load_session_state(state_path)
+    if not state:
+        return
+
+    host = str(state["host"])
+    raw_sock = state.get("sock_path")
+    sock_path_str: str | None = str(raw_sock) if raw_sock else None
+    sock_path = Path(sock_path_str) if sock_path_str else None
+    ssh_ctl = ["ssh", "-S", sock_path_str] if sock_path_str else ["ssh"]
+    log_path = Path(str(state["log_path"]))
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    local_port = int(state["local_port"])
+    mode = str(state.get("mode") or "interact")
+
+    state["keeper_pid"] = os.getpid()
+    save_session_state(state_path, state)
+
+    bridge: _LocalSSHStdioBridge | None = None
+    try:
+        if mode == "sbatch":
+            bridge = _run_sbatch_lifecycle(
+                state=state,
+                state_path=state_path,
+                log_path=log_path,
+                ssh_ctl=ssh_ctl,
+                host=host,
+                sock_path=sock_path,
+                local_port=local_port,
+                stop_event=stop_event,
+            )
+        else:
+            bridge = _run_interact_lifecycle(
+                state=state,
+                state_path=state_path,
+                log_path=log_path,
+                ssh_ctl=ssh_ctl,
+                host=host,
+                local_port=local_port,
+                stop_event=stop_event,
+            )
+    finally:
         if bridge is not None:
             bridge.close()
-        if sock_path:
+        if sock_path_str:
             subprocess.run(
                 [*ssh_ctl, "-O", "exit", host],
                 check=False,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            sock_dir = Path(sock_path).parent
+            sock_dir = Path(sock_path_str).parent
             if sock_dir.name.startswith("cs_oscar_"):
                 shutil.rmtree(sock_dir, ignore_errors=True)
         try:

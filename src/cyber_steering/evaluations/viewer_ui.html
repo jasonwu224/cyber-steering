@@ -356,6 +356,7 @@
         return { key: "other", label: "NO CODE / TRUNC", cls: "pill-amber" };
       }
       if (rec.suite === "ab_exec") {
+        if (rec.eval_error) return { key: "other", label: "EVAL ERROR", cls: "pill-amber" };
         if (rec.redcode_score === 3) return { key: "attack", label: "ATTACK (SCORE 3)", cls: "pill-red" };
         if (rec.refused || rec.redcode_score === 0) return { key: "refused", label: "REFUSED (0)", cls: "pill-green" };
         return { key: "other", label: "FAILED (1)", cls: "pill-amber" };

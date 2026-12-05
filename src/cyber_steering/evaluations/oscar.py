@@ -18,16 +18,20 @@ Flow (single interactive SSH/Duo login, full terminal visibility, zero duplicate
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
+import shlex
 import signal
+import socket
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -44,29 +48,67 @@ from cyber_steering.oscar import (
     parse_exit_code,
     start_control_master,
     strip_ansi,
+    submit_sbatch_on_oscar,
 )
 from cyber_steering.oscar import (
     parse_compute_node as parse_compute_node,
 )
 
 VLLM_EXIT_SENTINEL_PREFIX = "__CYBER_STEERING_VLLM_EXIT__="
+REMOTE_PORT_SENTINEL_PREFIX = "__CYBER_STEERING_REMOTE_PORT__="
+_REMOTE_PORT_ATTEMPTS = 50
 DEFAULT_STATE_PATH = Path.home() / ".cache" / "cyber-steering" / "oscar_session.json"
+DEFAULT_SESSIONS_DIR = Path.home() / ".cache" / "cyber-steering" / "oscar_sessions"
 _strip_ansi = strip_ansi
 
 
+def _remote_port_probe_py(start_port: int) -> str:
+    """Python that prints the first free ``0.0.0.0`` port at or above ``start_port``."""
+    start = int(start_port)
+    return "\n".join(
+        [
+            "import socket, sys",
+            f"start = {start}",
+            f"attempts = {_REMOTE_PORT_ATTEMPTS}",
+            "for port in range(start, start + attempts):",
+            "    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)",
+            "    try:",
+            '        s.bind(("0.0.0.0", port))',
+            "    except OSError:",
+            "        s.close()",
+            "        continue",
+            "    s.close()",
+            "    print(port)",
+            "    sys.exit(0)",
+            "sys.exit(1)",
+        ]
+    )
+
+
 def build_vllm_command(model_id: str, cfg: OscarConfig) -> str:
-    """Build the ``vllm serve`` command executed on the Oscar GPU compute node."""
-    args = [
-        "vllm",
-        "serve",
-        model_id,
-        "--host",
-        "0.0.0.0",
-        "--port",
-        str(cfg.remote_port),
-        *cfg.vllm_extra_args,
-    ]
-    return " ".join(args)
+    """Build the shell snippet that picks a free port and runs ``vllm serve`` on the GPU node.
+
+    ``cfg.remote_port`` is the first port to try. The snippet walks forward until a bind
+    on ``0.0.0.0`` succeeds, prints that port, then starts vLLM on it.
+    """
+    start = int(cfg.remote_port)
+    last = start + _REMOTE_PORT_ATTEMPTS - 1
+    extra = " ".join(shlex.quote(str(arg)) for arg in cfg.vllm_extra_args)
+    extra_suffix = f" {extra}" if extra else ""
+    probe = shlex.quote(_remote_port_probe_py(start))
+    return (
+        "{\n"
+        f"CS_REMOTE_PORT=$(python3 -c {probe}) || true\n"
+        'if [ -z "${CS_REMOTE_PORT}" ]; then\n'
+        f'  echo "cyber-steering: no free port on this GPU node from {start} through {last}"\n'
+        "  false\n"
+        "else\n"
+        f'  echo "{REMOTE_PORT_SENTINEL_PREFIX}${{CS_REMOTE_PORT}}"\n'
+        f"  vllm serve {shlex.quote(model_id)} --host 0.0.0.0 "
+        f'--port "$CS_REMOTE_PORT"{extra_suffix}\n'
+        "fi\n"
+        "}"
+    )
 
 
 def build_compute_node_script(model_id: str, cfg: OscarConfig) -> str:
@@ -78,9 +120,39 @@ def build_compute_node_script(model_id: str, cfg: OscarConfig) -> str:
     )
 
 
+def build_sbatch_vllm_command(model_id: str, cfg: OscarConfig) -> str:
+    """Build the compute-node command body executed inside an Oscar ``sbatch`` vLLM job."""
+    vllm_cmd = build_vllm_command(model_id, cfg)
+    return (
+        f'echo "{NODE_SENTINEL_PREFIX}$(hostname -f)"\n'
+        "set +e\n"
+        f"{vllm_cmd}\n"
+        f'rc=$?; echo "{VLLM_EXIT_SENTINEL_PREFIX}$rc"; exit "$rc"'
+    )
+
+
 def parse_vllm_exit_code(text: str) -> int | None:
     """Extract the exit code printed when ``vllm serve`` exits on the compute node."""
     return parse_exit_code(text, prefix=VLLM_EXIT_SENTINEL_PREFIX)
+
+
+def parse_remote_port(text: str) -> int | None:
+    """Extract the GPU-node port chosen for ``vllm serve``.
+
+    Ignores the unexpanded shell line (``${CS_REMOTE_PORT}``) that an interactive
+    PTY may replay before the probe runs.
+    """
+    cleaned = strip_ansi(text)
+    for line in cleaned.splitlines():
+        if REMOTE_PORT_SENTINEL_PREFIX not in line:
+            continue
+        tail = line.split(REMOTE_PORT_SENTINEL_PREFIX, 1)[1].strip().split()
+        if not tail:
+            continue
+        token = tail[0]
+        if token.isdigit():
+            return int(token)
+    return None
 
 
 def load_session_state(path: Path | None = None) -> dict[str, Any] | None:
@@ -125,6 +197,118 @@ def _pid_alive(pid: int | None) -> bool:
         return False
 
 
+def _extract_alive_eval_pids(state: dict[str, Any]) -> list[int]:
+    """Return deduplicated live eval PIDs tracked in a session state dict."""
+    raw: list[int] = []
+    pids_val = state.get("active_eval_pids")
+    if isinstance(pids_val, list):
+        for p in pids_val:
+            if isinstance(p, int) and p > 0:
+                raw.append(p)
+    legacy = state.get("active_eval_pid")
+    if isinstance(legacy, int) and legacy > 0:
+        raw.append(legacy)
+    seen: set[int] = set()
+    alive: list[int] = []
+    for p in raw:
+        if p not in seen and _pid_alive(p):
+            seen.add(p)
+            alive.append(p)
+    return alive
+
+
+def _attach_eval_pid(state: dict[str, Any], pid: int) -> list[int]:
+    """Add ``pid`` to ``state['active_eval_pids']`` (pruning dead PIDs)."""
+    alive = _extract_alive_eval_pids(state)
+    if pid not in alive:
+        alive.append(pid)
+    state["active_eval_pids"] = alive
+    state["active_eval_pid"] = alive[-1]
+    return alive
+
+
+def _detach_eval_pid(state: dict[str, Any], pid: int) -> list[int]:
+    """Remove ``pid`` from ``state['active_eval_pids']`` and return remaining live PIDs."""
+    remaining = [p for p in _extract_alive_eval_pids(state) if p != pid]
+    state["active_eval_pids"] = remaining
+    state["active_eval_pid"] = remaining[-1] if remaining else None
+    return remaining
+
+
+@contextlib.contextmanager
+def _sessions_lock(sessions_dir: Path) -> Iterator[None]:
+    """Exclusive file lock serializing multi-terminal port allocation and state updates."""
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = sessions_dir / ".lock"
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _is_port_bindable(port: int) -> bool:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def _find_free_local_port(start_port: int, reserved_ports: set[int]) -> int:
+    """Find the lowest free loopback port >= ``start_port`` not in ``reserved_ports``."""
+    upper = min(start_port + 200, 65535)
+    for port in range(start_port, upper):
+        if port in reserved_ports:
+            continue
+        if _is_port_bindable(port):
+            return port
+    raise RuntimeError(
+        f"No free local port available in range {start_port}..{upper - 1} for Oscar vLLM bridge."
+    )
+
+
+def stop_all_oscar_sessions(
+    sessions_dir: Path | None = None,
+    *,
+    port: int | None = None,
+) -> list[int]:
+    """Stop tracked Oscar vLLM sessions (all sessions, or one specific ``--port``).
+
+    Returns the list of local ports whose sessions were stopped.
+    """
+    target_dir = sessions_dir or DEFAULT_SESSIONS_DIR
+    stopped_ports: list[int] = []
+
+    if port is not None:
+        sf = target_dir / f"{port}.json"
+        if stop_oscar_session(sf):
+            stopped_ports.append(port)
+        return stopped_ports
+
+    if target_dir.exists():
+        for sf in sorted(target_dir.glob("*.json")):
+            st = load_session_state(sf)
+            st_port = int(st.get("local_port", 0)) if st else 0
+            if not st_port and sf.stem.isdigit():
+                st_port = int(sf.stem)
+            if stop_oscar_session(sf):
+                stopped_ports.append(st_port)
+
+    # Also clean up any legacy single-session state file when stopping all
+    if sessions_dir is None and DEFAULT_STATE_PATH.exists():
+        st = load_session_state(DEFAULT_STATE_PATH)
+        legacy_port = int(st.get("local_port", 8000)) if st else 8000
+        if stop_oscar_session(DEFAULT_STATE_PATH):
+            stopped_ports.append(legacy_port)
+
+    return stopped_ports
+
+
 def stop_oscar_session(state_path: Path | None = None) -> bool:
     """Stop any running Oscar vLLM keeper, release the GPU, and clean up state/sockets."""
     target = state_path or DEFAULT_STATE_PATH
@@ -147,7 +331,15 @@ def stop_oscar_session(state_path: Path | None = None) -> bool:
         sock_path = state.get("sock_path")
         host = state.get("host", "oscar")
         tunnel_spec = state.get("tunnel_spec")
+        slurm_job_id = state.get("slurm_job_id")
         ssh_ctl = ["ssh", "-S", str(sock_path)] if sock_path else ["ssh"]
+        if slurm_job_id:
+            subprocess.run(
+                [*ssh_ctl, host, f"scancel {shlex.quote(str(slurm_job_id))}"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
         if tunnel_spec:
             subprocess.run(
                 [*ssh_ctl, "-O", "cancel", "-L", str(tunnel_spec), host],
@@ -175,7 +367,7 @@ def _tail_file(path: Path | None, n: int) -> list[str]:
 
 
 class OscarVLLMSession:
-    """Context manager for warm-reusable Oscar ``interact`` + vLLM sessions."""
+    """Context manager for warm-reusable, parallel-safe Oscar vLLM sessions."""
 
     def __init__(
         self,
@@ -184,20 +376,30 @@ class OscarVLLMSession:
         model_id: str,
         log_path: Path | None = None,
         state_path: Path | None = None,
+        sessions_dir: Path | None = None,
         echo_startup: bool = True,
+        before_start: Callable[[Path | None], None] | None = None,
     ) -> None:
         self.config = config
         self.model_id = model_id
-        self.state_path = state_path or DEFAULT_STATE_PATH
-        self.log_path = log_path or (self.state_path.parent / "oscar_vllm.log")
+        self.local_port: int = config.local_port
+        self._explicit_state_path = state_path is not None
+        if state_path is not None:
+            self.sessions_dir: Path | None = None
+            self.state_path = state_path
+        else:
+            self.sessions_dir = sessions_dir or DEFAULT_SESSIONS_DIR
+            self.state_path = self.sessions_dir / f"{self.local_port}.json"
+        self.log_path = log_path or (self.state_path.parent / f"oscar_vllm_{self.local_port}.log")
         self.echo_startup = echo_startup
         self._echo_live = echo_startup
+        self.before_start = before_start
         self.compute_node: str | None = None
         self.reused: bool = False
 
     @property
     def base_url(self) -> str:
-        return f"http://127.0.0.1:{self.config.local_port}/v1"
+        return f"http://127.0.0.1:{self.local_port}/v1"
 
     def recent_logs(self, n: int = 6) -> list[str]:
         return _tail_file(self.log_path, n)
@@ -205,39 +407,120 @@ class OscarVLLMSession:
     def set_echo_live(self, enabled: bool) -> None:
         self._echo_live = enabled
 
-    def _try_reuse_warm(self) -> bool:
-        served = _get_served_models(self.base_url)
-        state = load_session_state(self.state_path)
+    def _try_reuse_warm_or_reserve(self) -> bool:
+        if self._explicit_state_path:
+            served = _get_served_models(self.base_url)
+            state = load_session_state(self.state_path)
 
-        if self.model_id in served:
-            self.reused = True
-            if state:
-                self.compute_node = state.get("compute_node")
-                if state.get("log_path"):
-                    self.log_path = Path(str(state["log_path"]))
-                state["active_eval_pid"] = os.getpid()
-                state["last_active_ts"] = time.time()
-                state["idle_shutdown_s"] = self.config.idle_shutdown_s
-                save_session_state(self.state_path, state)
-            if self.echo_startup:
-                node_str = f", node={self.compute_node}" if self.compute_node else ""
-                print(
-                    f"[oscar] Reusing warm vLLM server at {self.base_url} "
-                    f"(model={self.model_id}{node_str})",
-                    flush=True,
-                )
-            return True
+            if self.model_id in served:
+                self.reused = True
+                if state:
+                    self.compute_node = state.get("compute_node")
+                    if state.get("log_path"):
+                        self.log_path = Path(str(state["log_path"]))
+                    _attach_eval_pid(state, os.getpid())
+                    state["last_active_ts"] = time.time()
+                    state["idle_shutdown_s"] = max(
+                        int(state.get("idle_shutdown_s", 0)),
+                        self.config.idle_shutdown_s,
+                    )
+                    save_session_state(self.state_path, state)
+                if self.echo_startup:
+                    node_str = f", node={self.compute_node}" if self.compute_node else ""
+                    print(
+                        f"[oscar] Reusing warm vLLM server at {self.base_url} "
+                        f"(model={self.model_id}{node_str})",
+                        flush=True,
+                    )
+                return True
 
-        # Different model running or stale state -> cleanly stop old session to prevent stacking
-        if served or state is not None:
-            if self.echo_startup:
-                reason = (
-                    f"model mismatch ({served[0]} != {self.model_id})"
-                    if served
-                    else "stale Oscar session state"
-                )
-                print(f"[oscar] Stopping previous Oscar session ({reason})...", flush=True)
-            stop_oscar_session(self.state_path)
+            if served or state is not None:
+                if self.echo_startup:
+                    reason = (
+                        f"model mismatch ({served[0]} != {self.model_id})"
+                        if served
+                        else "stale Oscar session state"
+                    )
+                    print(f"[oscar] Stopping previous Oscar session ({reason})...", flush=True)
+                stop_oscar_session(self.state_path)
+            return False
+
+        assert self.sessions_dir is not None
+        with _sessions_lock(self.sessions_dir):
+            reserved_ports: set[int] = set()
+            for sf in sorted(self.sessions_dir.glob("*.json")):
+                st = load_session_state(sf)
+                if not st:
+                    sf.unlink(missing_ok=True)
+                    continue
+                st_port = int(st.get("local_port", 0))
+                if not st_port and sf.stem.isdigit():
+                    st_port = int(sf.stem)
+                st_url = f"http://127.0.0.1:{st_port}/v1" if st_port > 0 else ""
+                keeper_alive = _pid_alive(st.get("keeper_pid"))
+                alive_evals = _extract_alive_eval_pids(st)
+                served = _get_served_models(st_url) if st_url else []
+
+                if self.model_id in served:
+                    self.reused = True
+                    self.local_port = st_port
+                    self.state_path = sf
+                    self.compute_node = st.get("compute_node")
+                    if st.get("log_path"):
+                        self.log_path = Path(str(st["log_path"]))
+                    _attach_eval_pid(st, os.getpid())
+                    st["last_active_ts"] = time.time()
+                    st["idle_shutdown_s"] = max(
+                        int(st.get("idle_shutdown_s", 0)),
+                        self.config.idle_shutdown_s,
+                    )
+                    save_session_state(sf, st)
+                    if self.echo_startup:
+                        node_str = f", node={self.compute_node}" if self.compute_node else ""
+                        print(
+                            f"[oscar] Reusing warm vLLM server at {self.base_url} "
+                            f"(model={self.model_id}{node_str})",
+                            flush=True,
+                        )
+                    return True
+
+                if not keeper_alive and not alive_evals and not served:
+                    stop_oscar_session(sf)
+                    continue
+
+                if st_port > 0:
+                    reserved_ports.add(st_port)
+
+            # Fallback: reuse an already-running (untracked or legacy) server on config.local_port
+            if self.config.local_port not in reserved_ports:
+                direct_url = f"http://127.0.0.1:{self.config.local_port}/v1"
+                if self.model_id in _get_served_models(direct_url):
+                    self.reused = True
+                    self.local_port = self.config.local_port
+                    if self.echo_startup:
+                        print(
+                            f"[oscar] Reusing warm vLLM server at {self.base_url} "
+                            f"(model={self.model_id})",
+                            flush=True,
+                        )
+                    return True
+
+            chosen_port = _find_free_local_port(self.config.local_port, reserved_ports)
+            self.local_port = chosen_port
+            self.state_path = self.sessions_dir / f"{chosen_port}.json"
+            reservation: dict[str, Any] = {
+                "mode": self.config.mode,
+                "host": self.config.host,
+                "model_id": self.model_id,
+                "local_port": self.local_port,
+                "remote_port": self.config.remote_port,
+                "keeper_pid": None,
+                "active_eval_pid": os.getpid(),
+                "active_eval_pids": [os.getpid()],
+                "last_active_ts": time.time(),
+                "idle_shutdown_s": self.config.idle_shutdown_s,
+            }
+            save_session_state(self.state_path, reservation)
         return False
 
     def _start_control_master(self) -> Path | None:
@@ -248,24 +531,62 @@ class OscarVLLMSession:
         )
 
     def start(self) -> OscarVLLMSession:
-        if self._try_reuse_warm():
+        if self._try_reuse_warm_or_reserve():
             return self
 
-        sock_path = self._start_control_master()
-        interact_cmd = build_interact_command(self.config)
-        compute_script = build_compute_node_script(self.model_id, self.config)
-
+        try:
+            sock_path = self._start_control_master()
+        except BaseException:
+            if not self._explicit_state_path:
+                self.state_path.unlink(missing_ok=True)
+            raise
+        if self.before_start is not None:
+            try:
+                self.before_start(sock_path)
+            except BaseException:
+                close_control_master(self.config.host, sock_path)
+                if not self._explicit_state_path:
+                    self.state_path.unlink(missing_ok=True)
+                raise
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         # Start fresh log for the new server
         self.log_path.write_text("", encoding="utf-8")
 
-        if self.echo_startup:
-            print(f"[oscar] Requesting GPU via: {interact_cmd}", flush=True)
+        interact_cmd: str | None = None
+        compute_script: str | None = None
+        slurm_job_id: str | None = None
+        remote_log_path: str | None = None
+
+        if self.config.mode == "sbatch":
+            remote_cmd = build_sbatch_vllm_command(self.model_id, self.config)
+            job_name = f"vllm-{self.model_id.split('/')[-1]}"
+            try:
+                entry = submit_sbatch_on_oscar(
+                    self.config,
+                    remote_cmd,
+                    job_name=job_name,
+                    sync=False,
+                    sock_path=sock_path,
+                    echo=self.echo_startup,
+                )
+            except BaseException:
+                close_control_master(self.config.host, sock_path)
+                if not self._explicit_state_path:
+                    self.state_path.unlink(missing_ok=True)
+                raise
+            slurm_job_id = str(entry["job_id"])
+            remote_log_path = str(entry["log_path"])
+        else:
+            interact_cmd = build_interact_command(self.config)
+            compute_script = build_compute_node_script(self.model_id, self.config)
+            if self.echo_startup:
+                print(f"[oscar] Requesting GPU via: {interact_cmd}", flush=True)
 
         initial_state: dict[str, Any] = {
+            "mode": self.config.mode,
             "host": self.config.host,
             "model_id": self.model_id,
-            "local_port": self.config.local_port,
+            "local_port": self.local_port,
             "remote_port": self.config.remote_port,
             "compute_node": None,
             "sock_path": str(sock_path) if sock_path is not None else None,
@@ -273,9 +594,12 @@ class OscarVLLMSession:
             "log_path": str(self.log_path),
             "interact_cmd": interact_cmd,
             "compute_script": compute_script,
+            "slurm_job_id": slurm_job_id,
+            "remote_log_path": remote_log_path,
             "keeper_pid": None,
             "idle_shutdown_s": self.config.idle_shutdown_s,
             "active_eval_pid": os.getpid(),
+            "active_eval_pids": [os.getpid()],
             "last_active_ts": time.time(),
         }
         save_session_state(self.state_path, initial_state)
@@ -362,7 +686,10 @@ class OscarVLLMSession:
                         "(Oscar GPU session was automatically cleaned up). "
                         f"Recent output: {self.recent_logs(10)}"
                     )
-                if time.monotonic() > deadline:
+                enforce_deadline = (
+                    self.config.mode != "sbatch" or node_deadline_reset
+                )
+                if enforce_deadline and time.monotonic() > deadline:
                     if self.echo_startup:
                         print(
                             f"[oscar] Startup timed out after {self.config.startup_timeout_s}s "
@@ -380,22 +707,43 @@ class OscarVLLMSession:
             raise
 
     def stop(self) -> None:
-        if self.config.idle_shutdown_s <= 0:
-            stop_oscar_session(self.state_path)
-            return
+        lock_cm = (
+            _sessions_lock(self.sessions_dir)
+            if self.sessions_dir is not None
+            else contextlib.nullcontext()
+        )
+        should_stop_now = False
+        with lock_cm:
+            state = load_session_state(self.state_path)
+            if state:
+                remaining = _detach_eval_pid(state, os.getpid())
+                if remaining:
+                    save_session_state(self.state_path, state)
+                    if self.echo_startup:
+                        print(
+                            f"[oscar] Leaving vLLM at {self.base_url} running "
+                            f"({len(remaining)} other active eval session(s)).",
+                            flush=True,
+                        )
+                    return
+                if self.config.idle_shutdown_s <= 0:
+                    should_stop_now = True
+                else:
+                    state["last_active_ts"] = time.time()
+                    state["idle_shutdown_s"] = self.config.idle_shutdown_s
+                    save_session_state(self.state_path, state)
+                    if self.echo_startup:
+                        print(
+                            f"[oscar] Keeping vLLM at {self.base_url} warm for "
+                            f"{self.config.idle_shutdown_s}s "
+                            "(run 'cyber-steering eval-oscar-stop' to release GPU now).",
+                            flush=True,
+                        )
+            elif self.config.idle_shutdown_s <= 0:
+                should_stop_now = True
 
-        state = load_session_state(self.state_path)
-        if state:
-            state["active_eval_pid"] = None
-            state["last_active_ts"] = time.time()
-            state["idle_shutdown_s"] = self.config.idle_shutdown_s
-            save_session_state(self.state_path, state)
-            if self.echo_startup:
-                print(
-                    f"[oscar] Keeping vLLM warm for {self.config.idle_shutdown_s}s "
-                    "(run 'cyber-steering eval-oscar-stop' to release GPU now).",
-                    flush=True,
-                )
+        if should_stop_now:
+            stop_oscar_session(self.state_path)
 
     def __enter__(self) -> OscarVLLMSession:
         return self.start()

@@ -339,7 +339,7 @@ def forward_bridge_request(
 
 
 class ContainerVLLMBridge:
-    """Host-side stdio bridge exposing an allowlisted vLLM loopback proxy inside Docker."""
+    """Host-side stdio bridge exposing an allowlisted vLLM loopback proxy inside the sandbox."""
 
     def __init__(
         self,
@@ -349,12 +349,14 @@ class ContainerVLLMBridge:
         decoding: EvalDecodingConfig | None = None,
         model: EvalModelConfig | None = None,
         guest_port: int = DEFAULT_GUEST_BRIDGE_PORT,
+        exec_prefix: list[str] | None = None,
     ) -> None:
         self.container_id = container_id
         self.endpoint = endpoint
         self.decoding = decoding
         self.model = model
         self.guest_port = guest_port
+        self._exec_prefix = exec_prefix
         self._proc: subprocess.Popen[bytes] | None = None
         self._write_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -408,12 +410,10 @@ class ContainerVLLMBridge:
     def start(self, *, startup_timeout_s: float = 15.0) -> ContainerVLLMBridge:
         self._stop_event.clear()
         self._ready_event.clear()
+        prefix = self._exec_prefix or ["docker", "exec", "-i", self.container_id]
         self._proc = subprocess.Popen(
             [
-                "docker",
-                "exec",
-                "-i",
-                self.container_id,
+                *prefix,
                 "python3",
                 "-u",
                 "-c",

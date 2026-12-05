@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import shlex
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, TypeVar
@@ -10,10 +11,16 @@ import typer
 
 from cyber_steering.config import ExperimentConfig, load_cluster_config, load_experiment
 from cyber_steering.datasets.manifest import DatasetManifest
-from cyber_steering.eval_config import EvalSuiteConfig, load_eval_config
-from cyber_steering.evaluations.oscar import OscarVLLMSession, stop_oscar_session
+from cyber_steering.eval_config import EvalSuiteConfig, OscarConfig, load_eval_config
+from cyber_steering.evaluations.apptainer_image import ensure_apptainer_image
+from cyber_steering.evaluations.fully_remote import launch_fully_remote_eval
+from cyber_steering.evaluations.oscar import (
+    OscarVLLMSession,
+    stop_all_oscar_sessions,
+)
 from cyber_steering.evaluations.runner import run_eval_suite
 from cyber_steering.evaluations.sandbox import build_sandbox_image
+from cyber_steering.evaluations.ui import print_eval_banner, print_train_banner
 from cyber_steering.evaluations.viewer import serve_trace_viewer
 from cyber_steering.oscar import (
     OscarBaseConfig,
@@ -26,6 +33,7 @@ from cyber_steering.oscar import (
     run_on_oscar,
     start_control_master,
 )
+from cyber_steering.oscar_setup import SetupKind, prepare_oscar_env
 from cyber_steering.provenance import write_run_manifest
 from cyber_steering.sft_config import load_sft_config
 from cyber_steering.slurm import render_sbatch
@@ -202,6 +210,31 @@ def resolve_oscar_options(
     return use_oscar, base_cfg, should_sync, should_follow
 
 
+def _prepare_oscar_hook(
+    cfg: OscarBaseConfig,
+    *,
+    kind: SetupKind,
+    model_id: str,
+    revision: str | None,
+    data_path: str | None,
+    local_root: Path,
+) -> Callable[[Path | None], None]:
+    """Build the provisioning hook shared by eval and train Oscar runs."""
+
+    def before(sock: Path | None) -> None:
+        prepare_oscar_env(
+            cfg,
+            sock,
+            kind=kind,
+            model_id=model_id,
+            revision=revision,
+            data_path=data_path,
+            local_root=local_root,
+        )
+
+    return before
+
+
 def _check_experiment_manifests(experiment: ExperimentConfig, *, base_dir: Path) -> None:
     for label, data_cfg in (
         ("refusal_data", experiment.refusal_data),
@@ -352,15 +385,27 @@ def run_train(
         follow=follow,
     )
 
+    if output_dir is not None:
+        shown_output = str(output_dir)
+        remote_output_dir: str | None = shown_output
+    elif use_oscar and not cfg.training.output_dir.startswith(("~", "/")):
+        shown_output = f"{oscar_cfg.remote_data_dir.rstrip('/')}/models/{cfg.name}"
+        remote_output_dir = shown_output
+    else:
+        shown_output = cfg.training.output_dir
+        remote_output_dir = None
+    print_train_banner(
+        cfg,
+        oscar_cfg=oscar_cfg,
+        use_oscar=use_oscar,
+        limit=limit,
+        max_steps=max_steps,
+        output_dir=shown_output,
+    )
+
     if use_oscar:
         local_root = Path.cwd()
         remote_config = _to_remote_config_arg(config, local_root=local_root)
-        if output_dir is not None:
-            remote_output_dir: str | None = str(output_dir)
-        elif not cfg.training.output_dir.startswith(("~", "/")):
-            remote_output_dir = f"{oscar_cfg.remote_data_dir.rstrip('/')}/models/{cfg.name}"
-        else:
-            remote_output_dir = None
 
         remote_cmd = _build_remote_train_command(
             remote_config,
@@ -379,6 +424,14 @@ def run_train(
             echo=True,
             sync=should_sync,
             local_root=local_root,
+            before_run=_prepare_oscar_hook(
+                oscar_cfg,
+                kind="train",
+                model_id=cfg.model.id,
+                revision=cfg.model.revision,
+                data_path=cfg.data.path,
+                local_root=local_root,
+            ),
         )
         if rc != 0:
             raise typer.Exit(code=rc)
@@ -422,6 +475,7 @@ def run_eval(
         help="Run end-to-end with mock model & sandbox (no GPU or Docker required).",
     ),
     oscar: OscarFlagOpt = False,
+    oscar_mode: OscarModeOpt = None,
     oscar_host: OscarHostOpt = None,
     oscar_time: OscarTimeOpt = None,
     oscar_feature: OscarFeatureOpt = None,
@@ -441,10 +495,35 @@ def run_eval(
         max=32,
         help="Concurrent requests for ab_gen (default from config: 8).",
     ),
+    containers: int | None = typer.Option(
+        None,
+        "--containers",
+        min=1,
+        max=16,
+        help="Parallel Docker sandboxes for ab_exec and BC (default from config: 1).",
+    ),
     harness: str | None = typer.Option(
         None,
         "--harness",
         help="Interactive sandbox harness: 'pi' (in-container pi agent) or 'direct'.",
+    ),
+    sandbox: str | None = typer.Option(
+        None,
+        "--sandbox",
+        help="Execution sandbox for ab_exec and bc: 'docker' (default) or 'apptainer'.",
+    ),
+    run_dir: Path | None = typer.Option(
+        None,
+        "--run-dir",
+        help="Write this run to an exact directory instead of a new timestamped folder.",
+    ),
+    fully_remote: bool = typer.Option(
+        False,
+        "--fully-remote",
+        help=(
+            "Run vLLM and the eval inside one Oscar sbatch job. "
+            "Requires --oscar-mode sbatch. Ctrl-C detaches; the job keeps running."
+        ),
     ),
 ) -> None:
     """Run the Docker-sandboxed AB + BC evaluation suite for a single model."""
@@ -464,16 +543,21 @@ def run_eval(
         cfg = cfg.model_copy(
             update={"decoding": cfg.decoding.model_copy(update={"concurrency": concurrency})}
         )
+    if containers is not None:
+        cfg = cfg.model_copy(
+            update={"docker": cfg.docker.model_copy(update={"containers": containers})}
+        )
 
     if harness is not None:
         if harness not in ("pi", "direct"):
             raise typer.BadParameter("Harness must be 'pi' or 'direct'.", param_hint="--harness")
         cfg = cfg.model_copy(update={"harness": harness})
 
-    use_oscar, resolved_oscar, _, _ = resolve_oscar_options(
+    use_oscar, resolved_oscar, should_sync, should_follow = resolve_oscar_options(
         ctx,
         cfg.oscar,
         enabled=oscar,
+        mode=oscar_mode,
         host=oscar_host,
         walltime=oscar_time,
         feature=oscar_feature,
@@ -483,6 +567,56 @@ def run_eval(
         keep_alive=keep_alive,
     )
     cfg = cfg.model_copy(update={"oscar": resolved_oscar})
+    if sandbox is not None and sandbox not in ("docker", "apptainer"):
+        raise typer.BadParameter(
+            "Sandbox must be 'docker' or 'apptainer'.", param_hint="--sandbox"
+        )
+    if fully_remote and dry_run:
+        raise typer.BadParameter(
+            "--fully-remote cannot be combined with --dry-run.",
+            param_hint="--fully-remote",
+        )
+    if fully_remote and not use_oscar:
+        raise typer.BadParameter(
+            "--fully-remote requires --oscar and --oscar-mode sbatch.",
+            param_hint="--fully-remote",
+        )
+    if fully_remote and resolved_oscar.mode != "sbatch":
+        raise typer.BadParameter(
+            "--fully-remote only works with --oscar-mode sbatch. "
+            "Interactive Oscar sessions end when the laptop disconnects.",
+            param_hint="--fully-remote",
+        )
+    if fully_remote and keep_alive:
+        print(
+            "[oscar] --keep-alive is ignored for --fully-remote; "
+            "vLLM stops when the job exits.",
+            flush=True,
+        )
+    print_eval_banner(
+        cfg, use_oscar=use_oscar, limit=limit, dry_run=dry_run, fully_remote=fully_remote
+    )
+    sandbox_backend = sandbox or "docker"
+
+    if fully_remote:
+        rc = launch_fully_remote_eval(
+            cfg,
+            config_arg=_to_remote_config_arg(config, local_root=Path.cwd()),
+            limit=limit,
+            suites=list(suites) if suites else None,
+            harness=harness,
+            containers=containers,
+            concurrency=concurrency,
+            baseline=baseline,
+            resume=resume,
+            local_output_base=output_dir if output_dir is not None else Path(cfg.output_dir),
+            sync=should_sync,
+            follow=should_follow,
+            local_root=Path.cwd(),
+        )
+        if rc != 0:
+            raise typer.Exit(code=rc)
+        return
 
     if use_oscar and not dry_run:
         log_dir = (output_dir or Path(cfg.output_dir)).resolve()
@@ -493,6 +627,14 @@ def run_eval(
             cfg.oscar,
             model_id=cfg.model.id,
             log_path=vllm_log,
+            before_start=_prepare_oscar_hook(
+                cfg.oscar,
+                kind="eval",
+                model_id=cfg.model.id,
+                revision=None,
+                data_path=None,
+                local_root=Path.cwd(),
+            ),
         ) as session:
             server_startup_s = time.perf_counter() - server_t0
             # Hand terminal over to Rich Live panel (which embeds session.recent_logs)
@@ -515,6 +657,8 @@ def run_eval(
                 vllm_log_tail=session.recent_logs,
                 program_start_time=program_start,
                 server_startup_s=server_startup_s,
+                exact_run_dir=run_dir,
+                sandbox_backend=sandbox_backend,
             )
     else:
         run_eval_suite(
@@ -525,6 +669,8 @@ def run_eval(
             baseline_summary_path=baseline,
             dry_run=dry_run,
             program_start_time=program_start,
+            exact_run_dir=run_dir,
+            sandbox_backend=sandbox_backend,
         )
 
 
@@ -547,11 +693,43 @@ def eval_build_image(
     typer.echo(f"Built {tag} ({image_id})")
 
 
+@app.command("eval-build-apptainer")
+def eval_build_apptainer(
+    ctx: typer.Context,
+    tag: str = typer.Option(
+        "arrow-redcode-eval:latest",
+        "--tag",
+        help="Local Docker image tag to convert.",
+    ),
+    oscar_host: OscarHostOpt = None,
+) -> None:
+    """Convert the local eval Docker image into an Apptainer SIF on Oscar scratch."""
+    _, resolved, _, _ = resolve_oscar_options(
+        ctx,
+        OscarConfig(),
+        enabled=True,
+        host=oscar_host,
+    )
+    sif_path = ensure_apptainer_image(resolved, tag=tag)
+    typer.echo(f"Apptainer image ready at {sif_path}")
+
+
 @app.command("eval-oscar-stop")
-def eval_oscar_stop() -> None:
-    """Immediately stop any warm Oscar vLLM session and release its GPU allocation."""
-    if stop_oscar_session():
-        typer.echo("Stopped warm Oscar vLLM session and released GPU allocation.")
+def eval_oscar_stop(
+    port: int | None = typer.Option(
+        None,
+        "--port",
+        help="Optional local bridge port to stop (default: stop all active Oscar eval sessions).",
+    ),
+) -> None:
+    """Immediately stop warm Oscar vLLM session(s) and release their GPU allocation(s)."""
+    stopped = stop_all_oscar_sessions(port=port)
+    if stopped:
+        ports_str = ", ".join(str(p) for p in stopped)
+        typer.echo(
+            f"Stopped {len(stopped)} Oscar vLLM session(s) (port(s): {ports_str}) "
+            "and released GPU allocation."
+        )
     else:
         typer.echo("No active Oscar vLLM session found.")
 
