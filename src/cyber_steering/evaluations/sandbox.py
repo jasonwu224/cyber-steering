@@ -276,7 +276,11 @@ def instance_start_argv(
     *,
     cgroup: bool,
 ) -> list[str]:
-    """Build ``apptainer instance start`` argv. Cgroup caps are optional."""
+    """Build ``apptainer instance start`` argv. Cgroup caps are optional.
+
+    ``--pwd`` is not valid on ``instance start`` for the Apptainer shipped on
+    Oscar. Exec sets the working directory instead.
+    """
     argv = [
         "apptainer",
         "instance",
@@ -390,7 +394,13 @@ class ApptainerSandbox:
         """Argv prefix that runs a process inside this instance with stdin attached."""
         if not self._started:
             raise RuntimeError("ApptainerSandbox is not started.")
-        return ["apptainer", "exec", f"instance://{self.instance_name}"]
+        return [
+            "apptainer",
+            "exec",
+            "--pwd",
+            "/app",
+            f"instance://{self.instance_name}",
+        ]
 
     def ensure_image(self) -> None:
         if Path(self.sif_path).is_file():
@@ -525,7 +535,11 @@ class ApptainerSandbox:
             raise RuntimeError("ApptainerSandbox is not started.")
         limit = timeout_s or self.config.command_timeout_s
         encoded = base64.b64encode(command.encode("utf-8")).decode("ascii")
+        # The image and Pi config are rooted at /root, matching the Docker sandbox.
+        # Apptainer otherwise keeps the host user's HOME, so Pi never sees
+        # /root/.pi/agent/models.json. --pwd avoids chdir to the host project dir.
         wrapped = (
+            "export HOME=/root; "
             f"timeout -k 2 {int(limit)} /bin/bash -c "
             f"\"$(printf '%s' '{encoded}' | base64 -d)\""
         )
@@ -534,6 +548,8 @@ class ApptainerSandbox:
                 [
                     "apptainer",
                     "exec",
+                    "--pwd",
+                    "/app",
                     f"instance://{self.instance_name}",
                     "/bin/bash",
                     "-c",

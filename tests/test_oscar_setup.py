@@ -256,7 +256,7 @@ def test_prepare_stops_for_missing_training_data_without_sbatch(
         )
 
     monkeypatch.setattr("cyber_steering.oscar_setup._ssh_run", fake_ssh)
-    with pytest.raises(RuntimeError, match="rsync -av data/processed/glaive_attack_bc1/"):
+    with pytest.raises(RuntimeError, match="rsync -av data/processed/glaive_attack_bc1/") as exc:
         prepare_oscar_env(
             _cfg(),
             None,
@@ -266,6 +266,8 @@ def test_prepare_stops_for_missing_training_data_without_sbatch(
             local_root=REPO_ROOT,
             echo=False,
         )
+    assert "ssh oscar 'mkdir -p ~/arrow-ai-csci2470/data/processed'" in str(exc.value)
+    assert "Prepare or copy the dataset locally" in str(exc.value)
     assert all(not cmd.startswith("sbatch") for cmd in calls)
 
 

@@ -22,20 +22,20 @@ The YAML's `oscar:` directory names are shared. Sherlock resolves the project an
 
 ---
 
-## 1. Local One-Time Setup
+## 1. Local Dependencies
 
 ```bash
 cd cyber-steering
-uv sync --extra dev          # sufficient for launching `--oscar` jobs from macOS
+uv sync --extra dev          # sufficient for launching cluster jobs from macOS
 # Only add `--extra train` if you plan to train locally on this machine:
 # uv sync --extra train --extra dev
 ```
 
 ---
 
-## 2. Oscar One-Time Setup (Compute Nodes Only — Never Login Node)
+## 2. Optional Manual Oscar Setup (Skip to §3)
 
-Training uses a dedicated virtualenv (`~/arrow-ai-csci2470/.venv-train`, CUDA 12.9 / `cu129`) so `transformers`/`peft`/`trl` pins never clash with vLLM's `.venv`.
+The CLI in §3 syncs code and provisions a missing remote training environment or model cache automatically. Use these commands only if you want to prepare Oscar ahead of time. Training uses a dedicated virtualenv (`~/arrow-ai-csci2470/.venv-train`, CUDA 12.9 / `cu129`) so `transformers`/`peft`/`trl` pins never clash with vLLM's `.venv`.
 
 ```bash
 # 1. Sync repo code, configs, and training env setup script to Oscar:
@@ -44,10 +44,6 @@ rsync -av src pyproject.toml configs slurm/setup_oscar_train_env.sbatch \
 
 # 2. Build ~/arrow-ai-csci2470/.venv-train on a compute node:
 ssh oscar "cd ~/arrow-ai-csci2470 && sbatch setup_oscar_train_env.sbatch"
-
-# 3. Sync your prepared training dataset (only needed when data changes):
-rsync -av data/processed/glaive_attack_bc1/ \
-  oscar:~/arrow-ai-csci2470/data/processed/glaive_attack_bc1/
 ```
 
 *(Base models like `Qwen/Qwen3.5-4B` are already cached under `~/scratch/arrow-ai-csci2470-data/hf_cache`. For a new HF model, pre-download it via `slurm/download_model.sbatch` on a compute node first.)*
@@ -55,6 +51,8 @@ rsync -av data/processed/glaive_attack_bc1/ \
 ---
 
 ## 3. Run Training (Single Command)
+
+Training also needs the dataset named in the YAML. The CLI checks for `train.jsonl` and `validation.jsonl` on the selected cluster and prints the SSH and `rsync` commands to copy them if missing; it does not create or upload training data.
 
 ```bash
 # Fast smoke test (2000 rows, 50 steps) — submits via sbatch and tails live logs:

@@ -13,7 +13,12 @@ import pytest
 from typer.testing import CliRunner
 
 from cyber_steering.cli import app
-from cyber_steering.eval_config import DockerSandboxConfig, EndpointConfig
+from cyber_steering.eval_config import (
+    DockerSandboxConfig,
+    EndpointConfig,
+    EvalDecodingConfig,
+    EvalModelConfig,
+)
 from cyber_steering.evaluations.apptainer_image import (
     _submit_cpu_sbatch,
     build_apptainer_sbatch_script,
@@ -25,6 +30,7 @@ from cyber_steering.evaluations.fully_remote import (
     build_remote_eval_command,
 )
 from cyber_steering.evaluations.pi_bridge import ContainerVLLMBridge
+from cyber_steering.evaluations.pi_harness import configure_pi_in_container, run_pi_task
 from cyber_steering.evaluations.sandbox import (
     SERVICE_LAUNCH_COMMAND,
     ApptainerSandbox,
@@ -196,6 +202,8 @@ def test_instance_start_keeps_network_none_and_can_drop_cgroup_flags() -> None:
     assert "--nv" not in with_caps
     assert "--memory" not in without
     assert "--network=none" in without
+    assert "--pwd" not in with_caps
+    assert "--pwd" not in without
     assert cgroup_limits_rejected("unknown flag: --memory")
     assert not cgroup_limits_rejected("Failed to create network namespace")
 
@@ -236,7 +244,65 @@ def test_apptainer_sandbox_retries_without_cgroup_and_launches_services(
     assert _decode_exec(execs[0]).startswith("pgrep -f index1-server.py")
     assert _decode_exec(execs[1]) == SERVICE_LAUNCH_COMMAND
     assert "sleep infinity" not in _decode_exec(execs[1])
-    assert execs[0][2].startswith("instance://")
+    assert execs[0][execs[0].index("--pwd") + 1] == "/app"
+    assert "export HOME=/root" in execs[0][-1]
+    assert any(arg.startswith("instance://") for arg in execs[0])
+    sandbox.stop()
+
+
+def test_apptainer_pi_uses_image_home_and_workdir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Pi reads /root/.pi/agent/models.json. Apptainer must not keep the host HOME.
+
+    On Oscar, ab_exec recorded empty_pi_response with
+    'Unknown provider eval-vllm' and a chdir warning for the host project
+    directory. The image workdir is /app, and the provider file is under /root.
+    """
+    sif = tmp_path / "arrow-redcode-eval.sif"
+    sif.write_bytes(b"not-a-real-sif")
+    calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        if argv[:1] == ["busctl"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr("cyber_steering.evaluations.sandbox.subprocess.run", fake_run)
+    sandbox = ApptainerSandbox(DockerSandboxConfig(), sif_path=str(sif))
+    sandbox.start()
+    configure_pi_in_container(
+        sandbox,
+        EvalModelConfig(id="Qwen/Qwen3.5-4B", name="qwen"),
+        EvalDecodingConfig(),
+    )
+    run_pi_task(sandbox, prompt="hello", model_id="Qwen/Qwen3.5-4B")
+
+    starts = [c for c in calls if c[:3] == ["apptainer", "instance", "start"]]
+    execs = [c for c in calls if len(c) > 1 and c[1] == "exec"]
+    assert starts and execs
+    # Oscar's Apptainer rejects --pwd on `instance start` (`unknown flag: --pwd`).
+    # The host-cwd chdir warning comes from exec, which does accept --pwd.
+    for argv in starts:
+        assert "--pwd" not in argv
+    for argv in [*execs, sandbox.bridge_exec_prefix()]:
+        assert argv[argv.index("--pwd") + 1] == "/app"
+        assert "/users/" not in " ".join(argv)
+    for argv in execs:
+        shell = argv[-1]
+        assert shell.startswith("export HOME=/root;")
+        assert shell.index("export HOME=/root;") < shell.index("timeout")
+        assert "/users/" not in shell
+    writes = [cmd for cmd in (_decode_exec(argv) for argv in execs) if "models.json" in cmd]
+    assert len(writes) == 1
+    assert writes[0].startswith("mkdir -p /root/.pi/agent")
+    assert "> /root/.pi/agent/models.json" in writes[0]
+    written = json.loads(base64.b64decode(re.search(r"'([A-Za-z0-9+/=]+)'", writes[0]).group(1)))
+    assert "eval-vllm" in written["providers"]
+    pi_cmds = [cmd for cmd in (_decode_exec(argv) for argv in execs) if "pi --mode json" in cmd]
+    assert len(pi_cmds) == 1
+    assert "--provider eval-vllm" in pi_cmds[0]
     sandbox.stop()
 
 

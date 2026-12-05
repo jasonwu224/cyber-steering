@@ -10,7 +10,7 @@ Run these commands inside `cyber-steering/` with Docker Desktop running and the 
 
 ---
 
-## 1. Local One-Time Setup
+## 1. Local Dependencies
 
 ```bash
 cd cyber-steering
@@ -20,7 +20,9 @@ uv run cyber-steering --oscar eval-build-image   # builds Debian Docker sandbox 
 
 ---
 
-## 2. Oscar One-Time Setup (Compute Nodes Only — Never Login Node)
+## 2. Optional Manual Oscar Setup (Skip to §3)
+
+The CLI in §3 syncs code and provisions a missing remote environment or model cache automatically. Use these commands only if you want to prepare Oscar ahead of time. Install packages on compute nodes, never the login node.
 
 ```bash
 # Scoped rsync of just the 2 SLURM setup scripts:
