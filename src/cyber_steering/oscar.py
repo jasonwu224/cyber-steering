@@ -421,6 +421,7 @@ def submit_sbatch_on_oscar(
     echo: bool = True,
     sock_path: Path | None = None,
     jobs_path: Path | None = None,
+    job_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Sync code (optional) and submit ``remote_cmd`` via ``sbatch`` on Oscar."""
     if sync:
@@ -434,11 +435,14 @@ def submit_sbatch_on_oscar(
     safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", job_name).strip("_") or "cyber-steering"
     script = build_sbatch_script(remote_cmd, cfg, job_name=safe_name)
     log_dir = f"{cfg.remote_data_dir.rstrip('/')}/logs"
+    # ``--output=~/...`` is not a word-initial ``~``, so the shell would leave a
+    # literal tilde directory. ``$HOME`` expands inside the double quotes.
+    log_file = remote_double_quoted(f"{log_dir}/{safe_name}-%j.log")
     remote_submit = (
         f"mkdir -p {log_dir} && "
         f"sbatch --parsable "
-        f"--output={log_dir}/{safe_name}-%j.log "
-        f"--error={log_dir}/{safe_name}-%j.log"
+        f"--output={log_file} "
+        f"--error={log_file}"
     )
     res = subprocess.run(
         [*_ssh_ctl(sock_path), cfg.host, remote_submit],
@@ -466,6 +470,9 @@ def submit_sbatch_on_oscar(
         "log_path": log_path,
         "submitted_at": time.time(),
     }
+    for key, value in (job_meta or {}).items():
+        if key not in entry and value is not None:
+            entry[key] = value
     record_oscar_job(entry, jobs_path=jobs_path)
     if echo:
         print(f"[oscar] Submitted sbatch job {job_id} ({safe_name})", flush=True)
@@ -522,11 +529,15 @@ def follow_oscar_job(
     poll_interval_s: float = 3.0,
     echo: bool = True,
     detach_on_interrupt: bool = True,
+    on_tick: Callable[[], None] | None = None,
+    tick_interval_s: float = 30.0,
 ) -> int:
     """Wait for an ``sbatch`` job to start and stream its log live.
 
     Pressing ``Ctrl-C`` detaches locally without stopping or cancelling the Oscar job.
     Provisioning passes ``detach_on_interrupt=False`` so the caller can cancel the job.
+    ``on_tick`` runs about every ``tick_interval_s`` while waiting or tailing. A tick
+    that raises is reported and does not stop the log tail.
     """
     ssh_ctl = _ssh_ctl(sock_path)
     if echo and detach_on_interrupt:
@@ -547,8 +558,25 @@ def follow_oscar_job(
 
     tail_proc: subprocess.Popen[bytes] | None = None
     last_status: tuple[str, str] | None = None
+    last_tick = time.monotonic()
+
+    def maybe_tick() -> None:
+        nonlocal last_tick
+        if on_tick is None:
+            return
+        now = time.monotonic()
+        if now - last_tick < tick_interval_s:
+            return
+        last_tick = now
+        try:
+            on_tick()
+        except Exception as exc:
+            if echo:
+                print(f"[oscar] Result sync failed: {exc}", flush=True)
+
     try:
         while True:
+            maybe_tick()
             state, detail = get_oscar_job_state(host, job_id, sock_path=sock_path)
             if (state, detail) != last_status:
                 last_status = (state, detail)
@@ -570,6 +598,7 @@ def follow_oscar_job(
             [*ssh_ctl, host, f"tail -n +1 -F {log_path}"],
         )
         while True:
+            maybe_tick()
             if tail_proc.poll() is not None:
                 state, _ = get_oscar_job_state(host, job_id, sock_path=sock_path)
                 return 0 if state == "COMPLETED" else 1
@@ -811,6 +840,7 @@ def run_on_oscar(
     before_run: Callable[[Path | None], None] | None = None,
     extra_paths: tuple[str, ...] = (),
     after_finish: Callable[[Path | None], None] | None = None,
+    job_meta: dict[str, Any] | None = None,
 ) -> int:
     """Run ``remote_cmd`` on Oscar via ``sbatch`` (submit-and-follow) or live ``interact``."""
     sock_path = start_control_master(cfg.host, echo=echo)
@@ -834,6 +864,7 @@ def run_on_oscar(
                 local_root=local_root,
                 echo=echo,
                 sock_path=sock_path,
+                job_meta=job_meta,
             )
             if not follow:
                 if echo:

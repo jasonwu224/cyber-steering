@@ -29,6 +29,7 @@ from cyber_steering.oscar import (
     follow_oscar_job,
     lookup_remote_log_path,
     oscar_job_status,
+    pull_from_oscar,
     resolve_oscar_job,
     run_on_oscar,
     start_control_master,
@@ -769,7 +770,12 @@ def oscar_logs(
     ),
     oscar_host: OscarHostOpt = None,
 ) -> None:
-    """Re-attach live log tailing to a Brown Oscar `sbatch` job (Ctrl-C detaches safely)."""
+    """Re-attach live log tailing to a Brown Oscar `sbatch` job (Ctrl-C detaches safely).
+
+    Fully remote eval jobs also copy their result directory to the laptop: once up
+    front, about every 30 seconds while the tail is attached, and once more when
+    the follow returns. A missing remote directory does not stop the log tail.
+    """
     root = ctx.obj if isinstance(ctx.obj, OscarCliOverrides) else OscarCliOverrides()
     entry = resolve_oscar_job(job_id)
     if entry is None and job_id is None:
@@ -786,7 +792,26 @@ def oscar_logs(
         or root.host
         or (str(entry["host"]) if entry is not None and entry.get("host") else "oscar")
     )
+    results_remote = str(entry.get("results_remote") or "") if entry is not None else ""
+    results_local = str(entry.get("results_local") or "") if entry is not None else ""
+    linked = bool(results_remote and results_local)
     sock_path = start_control_master(host, echo=True)
+    rc = 0
+
+    def sync_results(*, echo: bool) -> None:
+        if not linked:
+            return
+        try:
+            pull_from_oscar(
+                OscarBaseConfig(host=host),
+                remote_dir=results_remote,
+                local_dir=Path(results_local),
+                sock_path=sock_path,
+                echo=echo,
+            )
+        except Exception as exc:
+            print(f"[oscar] Result sync failed: {exc}", flush=True)
+
     try:
         log_path = (
             str(entry["log_path"])
@@ -799,7 +824,25 @@ def oscar_logs(
                 err=True,
             )
             raise typer.Exit(code=1)
-        rc = follow_oscar_job(host, target_job_id, log_path, sock_path=sock_path, echo=True)
+        if linked:
+            sync_results(echo=True)
+        else:
+            print(
+                "[oscar] No result directory is linked to this job. Tailing the log only.",
+                flush=True,
+            )
+        try:
+            rc = follow_oscar_job(
+                host,
+                target_job_id,
+                log_path,
+                sock_path=sock_path,
+                echo=True,
+                on_tick=(lambda: sync_results(echo=False)) if linked else None,
+            )
+        finally:
+            if linked:
+                sync_results(echo=True)
     finally:
         close_control_master(host, sock_path)
     if rc != 0:

@@ -73,11 +73,12 @@ def _submit_cpu_sbatch(
     echo: bool,
 ) -> tuple[str, str]:
     log_dir = f"{cfg.remote_data_dir.rstrip('/')}/logs"
+    log_file = remote_double_quoted(f"{log_dir}/eval-apptainer-sif-%j.log")
     remote_submit = (
         f"mkdir -p {remote_shell_path(log_dir)} && "
         "sbatch --parsable "
-        f"--output={remote_shell_path(log_dir)}/eval-apptainer-sif-%j.log "
-        f"--error={remote_shell_path(log_dir)}/eval-apptainer-sif-%j.log"
+        f"--output={log_file} "
+        f"--error={log_file}"
     )
     res = subprocess.run(
         [*_ssh_ctl(sock_path), cfg.host, remote_submit],

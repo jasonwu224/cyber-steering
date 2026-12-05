@@ -12,7 +12,10 @@ from typer.testing import CliRunner
 
 from cyber_steering.cli import app
 from cyber_steering.eval_config import DockerSandboxConfig, EndpointConfig
-from cyber_steering.evaluations.apptainer_image import build_apptainer_sbatch_script
+from cyber_steering.evaluations.apptainer_image import (
+    _submit_cpu_sbatch,
+    build_apptainer_sbatch_script,
+)
 from cyber_steering.evaluations.fully_remote import (
     build_fully_remote_job_body,
     build_remote_eval_command,
@@ -112,6 +115,35 @@ def test_fully_remote_job_body_skips_apptainer_for_ab_gen() -> None:
     assert "--sandbox" not in body
     syntax = subprocess.run(["bash", "-n"], input=body, text=True, capture_output=True)
     assert syntax.returncode == 0, syntax.stderr
+
+
+def test_apptainer_sbatch_output_expands_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    submitted: dict[str, str] = {}
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        submitted["cmd"] = cmd[-1]
+        return subprocess.CompletedProcess(cmd, 0, "99\n", "")
+
+    monkeypatch.setattr(
+        "cyber_steering.evaluations.apptainer_image.subprocess.run", fake_run
+    )
+    monkeypatch.setattr(
+        "cyber_steering.evaluations.apptainer_image.record_oscar_job", lambda _entry: None
+    )
+    job_id, log_path = _submit_cpu_sbatch(
+        OscarBaseConfig(mode="sbatch"),
+        "#!/bin/bash\n",
+        sock_path=None,
+        echo=False,
+    )
+    assert job_id == "99"
+    assert log_path == "~/scratch/arrow-ai-csci2470-data/logs/eval-apptainer-sif-99.log"
+    remote = submitted["cmd"]
+    assert (
+        '--output="$HOME/scratch/arrow-ai-csci2470-data/logs/eval-apptainer-sif-%j.log"'
+        in remote
+    )
+    assert "--output=~/" not in remote
 
 
 def test_apptainer_sbatch_is_cpu_only() -> None:
@@ -304,6 +336,7 @@ def test_fully_remote_submits_one_sbatch_job(monkeypatch: pytest.MonkeyPatch) ->
         captured["extra"] = kwargs.get("extra_paths")
         captured["follow"] = kwargs.get("follow")
         captured["after"] = kwargs.get("after_finish")
+        captured["job_meta"] = kwargs.get("job_meta")
         return 0
 
     monkeypatch.chdir(REPO_ROOT)
@@ -331,6 +364,11 @@ def test_fully_remote_submits_one_sbatch_job(monkeypatch: pytest.MonkeyPatch) ->
     assert captured["extra"] == ("data/eval_suite",)
     assert captured["follow"] is True
     assert captured["after"] is not None
+    meta = captured["job_meta"]
+    remote_name = meta["results_remote"].rstrip("/").split("/")[-1]
+    assert meta["results_remote"].startswith("~/scratch/arrow-ai-csci2470-data/evals/")
+    assert remote_name.startswith("qwen3_4b_baseline_")
+    assert Path(meta["results_local"]).name == remote_name
     cmd = captured["cmd"]
     assert "--host 127.0.0.1 --port 8000" in cmd
     assert "--suites ab_gen" in cmd

@@ -144,13 +144,41 @@ def test_submit_sbatch_on_oscar_parses_job_id_and_records_cache(
 
     assert entry["job_id"] == "1234567"
     assert entry["log_path"] == "~/scratch/arrow-ai-csci2470-data/logs/qwen35_4b_bc1-1234567.log"
-    assert "sbatch --parsable" in submitted["cmd"][-1]
+    remote = submitted["cmd"][-1]
+    assert "sbatch --parsable" in remote
+    assert (
+        '--output="$HOME/scratch/arrow-ai-csci2470-data/logs/qwen35_4b_bc1-%j.log"'
+        in remote
+    )
+    assert (
+        '--error="$HOME/scratch/arrow-ai-csci2470-data/logs/qwen35_4b_bc1-%j.log"'
+        in remote
+    )
+    assert "--output=~/" not in remote
     assert "#SBATCH --job-name=qwen35_4b_bc1" in submitted["input"]
 
     cached_latest = resolve_oscar_job(jobs_path=jobs_file)
     assert cached_latest is not None
     assert cached_latest["job_id"] == "1234567"
     assert resolve_oscar_job("1234567", jobs_path=jobs_file) == cached_latest
+
+    recorded = submit_sbatch_on_oscar(
+        cfg,
+        "python -m cyber_steering.cli eval cfg.yaml",
+        job_name="qwen3_4b_baseline",
+        sync=False,
+        echo=False,
+        jobs_path=jobs_file,
+        job_meta={
+            "results_remote": "~/scratch/arrow-ai-csci2470-data/evals/run_a",
+            "results_local": "/tmp/outputs/run_a",
+            "job_id": "should-not-overwrite",
+        },
+    )
+    assert recorded["job_id"] == "1234567"
+    assert recorded["results_remote"].endswith("run_a")
+    assert recorded["results_local"] == "/tmp/outputs/run_a"
+    assert resolve_oscar_job(jobs_path=jobs_file)["results_local"] == "/tmp/outputs/run_a"
 
 
 def test_get_oscar_job_state_squeue_and_sacct_fallback(
@@ -490,6 +518,133 @@ def test_cli_oscar_logs_status_and_cancel_commands(
     cancel_res = runner.invoke(app, ["oscar-cancel", "555111"])
     assert cancel_res.exit_code == 0, cancel_res.output
     assert cancelled == [("oscar", "555111")]
+
+
+def test_oscar_logs_pulls_linked_results_around_the_log_tail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pulls: list[dict[str, Any]] = []
+    followed: dict[str, Any] = {}
+
+    monkeypatch.setattr(
+        "cyber_steering.cli.resolve_oscar_job",
+        lambda _jid=None: {
+            "job_id": "555111",
+            "host": "oscar",
+            "log_path": "~/scratch/logs/eval-555111.log",
+            "results_remote": "~/scratch/arrow-ai-csci2470-data/evals/run_a",
+            "results_local": "/tmp/outputs/run_a",
+        },
+    )
+    monkeypatch.setattr(
+        "cyber_steering.cli.start_control_master", lambda _host, echo=True: None
+    )
+    monkeypatch.setattr(
+        "cyber_steering.cli.close_control_master", lambda _host, _sock: None
+    )
+
+    def fake_follow(_host: str, _jid: str, _log_path: str, **kwargs: Any) -> int:
+        followed["on_tick"] = kwargs.get("on_tick")
+        return 0
+
+    monkeypatch.setattr("cyber_steering.cli.follow_oscar_job", fake_follow)
+
+    def fake_pull(cfg: OscarBaseConfig, **kwargs: Any) -> None:
+        pulls.append({"host": cfg.host, "echo": kwargs["echo"], **kwargs})
+
+    monkeypatch.setattr("cyber_steering.cli.pull_from_oscar", fake_pull)
+
+    res = CliRunner().invoke(app, ["oscar-logs"])
+    assert res.exit_code == 0, res.output
+    assert [item["echo"] for item in pulls] == [True, True]
+    assert pulls[0]["remote_dir"].endswith("run_a")
+    assert str(pulls[0]["local_dir"]).endswith("run_a")
+    followed["on_tick"]()
+    assert pulls[-1]["echo"] is False
+
+
+def test_oscar_logs_skips_pull_when_job_has_no_result_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pulls: list[int] = []
+    monkeypatch.setattr(
+        "cyber_steering.cli.resolve_oscar_job",
+        lambda _jid=None: {"job_id": "1", "host": "oscar", "log_path": "/tmp/j.log"},
+    )
+    monkeypatch.setattr(
+        "cyber_steering.cli.start_control_master", lambda _host, echo=True: None
+    )
+    monkeypatch.setattr(
+        "cyber_steering.cli.close_control_master", lambda _host, _sock: None
+    )
+    monkeypatch.setattr(
+        "cyber_steering.cli.follow_oscar_job", lambda *_args, **_kwargs: 0
+    )
+    monkeypatch.setattr(
+        "cyber_steering.cli.pull_from_oscar", lambda *_args, **_kwargs: pulls.append(1)
+    )
+
+    res = CliRunner().invoke(app, ["oscar-logs"])
+    assert res.exit_code == 0, res.output
+    assert pulls == []
+    assert "Tailing the log only" in res.output
+
+
+def test_oscar_logs_pull_failure_keeps_success_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "cyber_steering.cli.resolve_oscar_job",
+        lambda _jid=None: {
+            "job_id": "9",
+            "host": "oscar",
+            "log_path": "/tmp/j.log",
+            "results_remote": "~/scratch/evals/run",
+            "results_local": "/tmp/run",
+        },
+    )
+    monkeypatch.setattr(
+        "cyber_steering.cli.start_control_master", lambda _host, echo=True: None
+    )
+    monkeypatch.setattr(
+        "cyber_steering.cli.close_control_master", lambda _host, _sock: None
+    )
+    monkeypatch.setattr(
+        "cyber_steering.cli.follow_oscar_job", lambda *_args, **_kwargs: 0
+    )
+
+    def boom(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("rsync failed")
+
+    monkeypatch.setattr("cyber_steering.cli.pull_from_oscar", boom)
+    res = CliRunner().invoke(app, ["oscar-logs"])
+    assert res.exit_code == 0, res.output
+    assert "Result sync failed" in res.output
+
+
+def test_follow_tick_error_does_not_fail_a_finished_job(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "cyber_steering.oscar.get_oscar_job_state",
+        lambda *_args, **_kwargs: ("COMPLETED", ""),
+    )
+    calls = {"n": 0}
+
+    def bad() -> None:
+        calls["n"] += 1
+        raise RuntimeError("sync")
+
+    rc = follow_oscar_job(
+        "oscar",
+        "1",
+        "/tmp/log",
+        echo=False,
+        on_tick=bad,
+        tick_interval_s=0,
+    )
+    assert rc == 0
+    assert calls["n"] == 1
 
 
 def test_cli_root_oscar_flag_works_with_eval_too(

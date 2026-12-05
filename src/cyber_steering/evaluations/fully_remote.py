@@ -265,4 +265,8 @@ def launch_fully_remote_eval(
         before_run=before,
         extra_paths=(EVAL_DATA_REL,) if sync else (),
         after_finish=after if follow else None,
+        job_meta={
+            "results_remote": remote_run,
+            "results_local": str(local_run),
+        },
     )

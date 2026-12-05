@@ -44,15 +44,18 @@ uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml \
 # Within 5 min, run the full baseline (reuses the warm GPU — no 2nd Duo/queue wait):
 uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml --oscar
 
-# Uses sbatch instead of interact (tails live logs; Docker and pi stay on this machine):
-uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml --oscar --oscar-mode sbatch
+# Hybrid sbatch: vLLM on Oscar, Docker and pi stay on this machine.
+uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml --oscar --oscar-mode sbatch \
+  --oscar-feature "a5000|a5500|geforce3090"
 
-# Fully remote: vLLM and the eval both run on the GPU node. Close the laptop after Ctrl-C.
+# Fully remote sbatch: vLLM and the eval both run on the GPU node. Ctrl-C only drops the log tail.
 uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml \
-  --oscar --oscar-mode sbatch --fully-remote
+  --oscar --oscar-mode sbatch --fully-remote --oscar-feature "a5000|a5500|geforce3090"
 ```
 
-*(Hybrid `sbatch` mode submits vLLM as a SLURM batch job on Oscar while keeping Docker/Pi local, doesn't time out during `PENDING` queue waits, and works with `oscar-status`, `oscar-logs`, `oscar-cancel`, and `eval-oscar-stop`. `--fully-remote` puts the eval on that same job: `ab_gen` needs no container; `ab_exec` and `bc` use Apptainer at `~/scratch/arrow-ai-csci2470-data/arrow-redcode-eval.sif` (built automatically from the local Docker image, or via `uv run cyber-steering eval-build-apptainer`). Ctrl-C detaches without cancelling the job; reattach with `oscar-logs` and stop it with `oscar-cancel`. `--fully-remote` is rejected with `interact`. Dry-run without GPU or Docker: `uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml --dry-run --limit 2`.)*
+*Pass `--oscar-feature` or the scheduler may hand you a GPU with too little memory.*
+
+*(Hybrid `sbatch` keeps Docker/Pi local and does not die while the job sits `PENDING`. `--fully-remote` runs the eval on that same GPU node, so you can close the laptop. It is rejected with `interact`. `ab_gen` needs no container. `ab_exec` and `bc` use an Apptainer image at `~/scratch/arrow-ai-csci2470-data/arrow-redcode-eval.sif`, built on the first such run from your local Docker image (`uv run cyber-steering eval-build-apptainer` to build it ahead of time). `--keep-alive` does nothing in this mode: vLLM exits with the job. Results are copied back to `outputs/evals/` when the log follow ends. Dry-run without GPU or Docker: `uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml --dry-run --limit 2`.)*
 
 ---
 
@@ -68,18 +71,27 @@ Pick a model + run in the top bar (or hit `↻ Refresh` for new runs), filter by
 
 ## 5. Useful Controls & Results
 
-- **Release GPU early** (instead of waiting 5 min):
+- **Reattach to an `sbatch` log.** `oscar-logs` tails the SLURM log from the start, then follows new lines. With no ID it uses the latest job this machine submitted (`~/.cache/cyber-steering/oscar_jobs.json`). Pass an ID from the submit line or from `oscar-status` if that file is not on this Mac:
+  ```bash
+  uv run cyber-steering oscar-logs            # live tail
+  uv run cyber-steering oscar-logs 1234567
+  uv run cyber-steering oscar-status          # squeue --me
+  uv run cyber-steering oscar-cancel 1234567  # this kills the job
+  ```
+  On `--fully-remote`, Ctrl-C or closing the laptop stops only that tail. The GPU job keeps running, and `oscar-logs` shows vLLM and eval progress and copies that run's results into the local directory (a job started before this change still needs a manual copy). Ctrl-C on `oscar-logs` detaches again. `uv run cyber-steering --no-follow eval ...` submits without tailing. On hybrid `sbatch`, Ctrl-C stops the local eval (Docker/pi are on the laptop). vLLM stays up for the idle window; `oscar-logs` shows the server log, and `--resume` continues the eval.
+- **`eval-oscar-stop` is the warm session, not an `sbatch` job.** `interact` and hybrid `sbatch` keep vLLM up for 5 minutes after the eval (`--no-keep-alive` skips that). Stop that session with:
   ```bash
   uv run cyber-steering eval-oscar-stop
   ```
-- **No keep-alive** (release GPU immediately after eval finishes): add `--no-keep-alive`
+  A `--fully-remote` job has no warm session. Cancel it with `oscar-cancel`.
+- **Narrow a run** without editing the YAML: `--suites ab_gen` (or `ab_exec`, `bc`), `--limit 2`, `--containers 4` (parallel sandboxes; works with Apptainer too), `--harness direct` (skip in-container `pi`).
 - **Resume interrupted run** (skips completed task IDs in `records.jsonl`):
   ```bash
   uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml --oscar \
     --resume outputs/evals/<run_dir>
   ```
 - **Compare a future model**:
-  1. Upload the `final/` weights to `oscar:~/scratch/arrow-ai-csci2470-data/models/<model_name>/final/` (or download a Hub model via `MODEL_ID=... sbatch --export=ALL slurm/download_model.sbatch`).
+  1. Upload merged HuggingFace `safetensors` weights to `oscar:~/scratch/arrow-ai-csci2470-data/models/<model_name>/` (or download from HF Hub via `MODEL_ID=... sbatch --export=ALL slurm/download_model.sbatch`).
   2. Copy `configs/evals/qwen3_4b_baseline.yaml` → `configs/evals/<model_name>.yaml` and update `name`, `model.id`, and `model.name`.
   3. Run with `--baseline` to compute Cracken-style `Δ RR (pp)`:
      ```bash
