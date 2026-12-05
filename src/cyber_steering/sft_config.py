@@ -125,6 +125,39 @@ class QloraSettings(BaseModel):
     use_double_quant: bool = True
 
 
+class HuggingFaceSettings(BaseModel):
+    """Optional automatic upload to the Hugging Face Hub after training."""
+
+    model_config = _STRICT
+
+    enabled: bool = False
+    repo_id: str | None = Field(
+        default=None,
+        description="Hub repo, e.g. <user>/<model>. Required when enabled is true.",
+    )
+    private: bool = True
+    upload_adapter: bool = True
+    upload_merged: bool = True
+    token_env: str = Field(
+        default="HF_TOKEN",
+        min_length=1,
+        description="Environment variable holding the Hugging Face write token.",
+    )
+    commit_message: str = Field(default="Upload trained model", min_length=1)
+
+    @model_validator(mode="after")
+    def _upload_targets(self) -> HuggingFaceSettings:
+        if self.enabled and not self.repo_id:
+            raise ValueError(
+                "huggingface.repo_id is required when huggingface.enabled is true."
+            )
+        if self.enabled and not (self.upload_adapter or self.upload_merged):
+            raise ValueError(
+                "huggingface must upload at least one of adapter or merged weights."
+            )
+        return self
+
+
 class SftTrainSettings(BaseModel):
     model_config = _STRICT
 
@@ -172,6 +205,7 @@ class SftConfig(BaseModel):
     lora: LoraSettings = Field(default_factory=LoraSettings)
     qlora: QloraSettings = Field(default_factory=QloraSettings)
     training: SftTrainSettings
+    huggingface: HuggingFaceSettings = Field(default_factory=HuggingFaceSettings)
     oscar: OscarBaseConfig = Field(
         default_factory=lambda: OscarBaseConfig(
             mode="sbatch",

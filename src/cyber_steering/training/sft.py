@@ -14,6 +14,7 @@ from typing import Any
 
 from cyber_steering.sft_config import SftConfig
 from cyber_steering.training.dataset_check import verify_prepared_dataset
+from cyber_steering.training.huggingface import upload_to_hub, validate_huggingface
 
 
 def load_split(
@@ -124,6 +125,7 @@ def run_sft(
 ) -> Path:
     """Execute LoRA/QLoRA SFT locally and return the output directory."""
     verify_prepared_dataset(config)
+    validate_huggingface(config)
     resolved_limit = limit if limit is not None else config.data.limit
     resolved_max_steps = max_steps if max_steps is not None else config.training.max_steps
     resolved_output = (
@@ -220,6 +222,7 @@ def run_sft(
         write_model_card(config, final_dir)
     write_model_card(config, resolved_output)
     print(f"saved to {resolved_output}", flush=True)
+    upload_to_hub(config, resolved_output)
     return resolved_output
 
 

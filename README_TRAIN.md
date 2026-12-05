@@ -111,3 +111,30 @@ uv run cyber-steering --oscar --oscar-time 06:00:00 train configs/training/qwen3
     --baseline outputs/evals/qwen3_5_4b_baseline_<timestamp>/summary.json
   ```
 - **Add a new training run**: copy `configs/training/qwen35_4b_bc1.yaml` → `configs/training/<new_run>.yaml` and edit `name`, `model`, `data`, `lora`/`qlora`, `training`, and `oscar` (note: if `qlora.enabled: true`, set `training.merge_adapter: false`).
+
+## Hugging Face auto-upload
+
+Add this block to a training YAML to upload the finished run automatically:
+
+```yaml
+huggingface:
+  enabled: true
+  repo_id: <user>/<model>
+  private: true
+  upload_adapter: true
+  upload_merged: true
+  token_env: HF_TOKEN
+```
+
+Then:
+
+```bash
+export HF_TOKEN=...
+uv run cyber-steering train configs/training/<run>.yaml
+```
+
+After training, `run_sft` creates the repo (private by default), uploads the
+adapter at the repository root, and uploads the merged weights under `final/`
+when `training.merge_adapter` is true. It also uploads `README.md` and
+`model_card.json`. For `--oscar`, `HF_TOKEN` must be available in the remote job
+environment; the upload happens on the cluster after training finishes.
