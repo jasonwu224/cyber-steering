@@ -279,8 +279,14 @@ def forward_bridge_request(
             continue
         headers[k] = str(v)
 
-    api_key = os.environ.get(endpoint.api_key_env) or "EMPTY"
-    headers.setdefault("Authorization", f"Bearer {api_key}")
+    api_key = os.environ.get(endpoint.api_key_env)
+    if api_key:
+        for existing_key in list(headers):
+            if existing_key.lower() == "authorization":
+                headers.pop(existing_key, None)
+        headers["Authorization"] = f"Bearer {api_key}"
+    else:
+        headers.setdefault("Authorization", "Bearer EMPTY")
     if raw_body:
         headers["Content-Length"] = str(len(raw_body))
 

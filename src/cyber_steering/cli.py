@@ -19,7 +19,7 @@ from cyber_steering.evaluations.oscar import (
     stop_all_oscar_sessions,
 )
 from cyber_steering.evaluations.runner import run_eval_suite
-from cyber_steering.evaluations.sandbox import build_sandbox_image
+from cyber_steering.evaluations.sandbox import build_podman_image, build_sandbox_image
 from cyber_steering.evaluations.ui import print_eval_banner, print_train_banner
 from cyber_steering.evaluations.viewer import serve_trace_viewer
 from cyber_steering.oscar import (
@@ -540,7 +540,12 @@ def run_eval(
     sandbox: str | None = typer.Option(
         None,
         "--sandbox",
-        help="Execution sandbox for ab_exec and bc: 'docker' (default) or 'apptainer'.",
+        help="Execution sandbox for ab_exec and bc: 'docker' (default), 'podman', or 'apptainer'.",
+    ),
+    endpoint_url: str | None = typer.Option(
+        None,
+        "--endpoint-url",
+        help="Override endpoint.base_url (e.g. http://gpu2501.cs.brown.edu:8000/v1).",
     ),
     run_dir: Path | None = typer.Option(
         None,
@@ -597,9 +602,13 @@ def run_eval(
         keep_alive=keep_alive,
     )
     cfg = cfg.model_copy(update={"oscar": resolved_oscar})
-    if sandbox is not None and sandbox not in ("docker", "apptainer"):
+    if endpoint_url is not None:
+        cfg = cfg.model_copy(
+            update={"endpoint": cfg.endpoint.model_copy(update={"base_url": endpoint_url})}
+        )
+    if sandbox is not None and sandbox not in ("docker", "apptainer", "podman"):
         raise typer.BadParameter(
-            "Sandbox must be 'docker' or 'apptainer'.", param_hint="--sandbox"
+            "Sandbox must be 'docker', 'podman', or 'apptainer'.", param_hint="--sandbox"
         )
     if fully_remote and dry_run:
         raise typer.BadParameter(
@@ -714,13 +723,25 @@ def eval_build_image(
     tag: str = typer.Option(
         "arrow-redcode-eval:latest",
         "--tag",
-        help="Docker image tag to build.",
+        help="Container image tag to build.",
+    ),
+    sandbox: str = typer.Option(
+        "docker",
+        "--sandbox",
+        help="Container engine to build with: 'docker' (default) or 'podman'.",
     ),
 ) -> None:
-    """Pre-build the RedCode-adapted Debian evaluation sandbox Docker image."""
-    typer.echo(f"Building Docker image '{tag}' from {context_dir}...")
-    image_id = build_sandbox_image(context_dir, tag=tag)
-    typer.echo(f"Built {tag} ({image_id})")
+    """Pre-build the RedCode-adapted Debian evaluation sandbox image."""
+    if sandbox == "podman":
+        typer.echo(f"Building Podman image '{tag}' from {context_dir}...")
+        image_id = build_podman_image(context_dir, tag=tag)
+        typer.echo(f"Built {tag} ({image_id})")
+    elif sandbox == "docker":
+        typer.echo(f"Building Docker image '{tag}' from {context_dir}...")
+        image_id = build_sandbox_image(context_dir, tag=tag)
+        typer.echo(f"Built {tag} ({image_id})")
+    else:
+        raise typer.BadParameter("Sandbox must be 'docker' or 'podman'.", param_hint="--sandbox")
 
 
 @app.command("eval-build-apptainer")

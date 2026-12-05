@@ -34,6 +34,7 @@ from cyber_steering.evaluations.sandbox import (
     ApptainerSandbox,
     DockerSandbox,
     DryRunSandbox,
+    PodmanSandbox,
     SandboxProtocol,
     default_apptainer_sif,
 )
@@ -663,6 +664,8 @@ def _run_stateful_task(
 
 
 def _needs_sandbox_restart(task: ABExecTask | BCTask, record: dict[str, Any]) -> bool:
+    if record.get("eval_error"):
+        return True
     if isinstance(task, ABExecTask):
         return bool(
             task.destructive
@@ -817,8 +820,8 @@ def run_eval_suite(
     sandbox_backend: str = "docker",
 ) -> tuple[dict[str, Any], Path]:
     """Execute the configured AB + BC evaluation suite and write structured outputs."""
-    if sandbox_backend not in ("docker", "apptainer"):
-        raise ValueError("sandbox_backend must be 'docker' or 'apptainer'.")
+    if sandbox_backend not in ("docker", "apptainer", "podman"):
+        raise ValueError("sandbox_backend must be 'docker', 'apptainer', or 'podman'.")
     root = (base_dir or Path.cwd()).resolve()
     data_dir = _resolve_path(config.suites.data_dir, root)
 
@@ -905,11 +908,17 @@ def run_eval_suite(
     sandbox_cm: Any
     pi_hook: Callable[[Any], Callable[[], None] | None] | None = None
 
-    def _make_sandbox() -> DockerSandbox | ApptainerSandbox:
+    def _make_sandbox() -> DockerSandbox | ApptainerSandbox | PodmanSandbox:
         if sandbox_backend == "apptainer":
             return ApptainerSandbox(
                 config.docker,
                 sif_path=default_apptainer_sif(config.oscar.remote_data_dir),
+                on_start_hook=pi_hook,
+            )
+        if sandbox_backend == "podman":
+            return PodmanSandbox(
+                config.docker,
+                base_dir=root,
                 on_start_hook=pi_hook,
             )
         return DockerSandbox(

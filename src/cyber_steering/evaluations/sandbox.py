@@ -10,7 +10,10 @@ Provides a clean context-managed container interface with:
 from __future__ import annotations
 
 import base64
+import getpass
+import os
 import subprocess
+import tempfile
 import time
 import uuid
 from collections.abc import Callable
@@ -393,6 +396,289 @@ class ApptainerSandbox:
                     "apptainer",
                     "exec",
                     f"instance://{self.instance_name}",
+                    "/bin/bash",
+                    "-c",
+                    wrapped,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=int(limit) + 30,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            stdout = exc.stdout if isinstance(exc.stdout, str) else ""
+            stderr = exc.stderr if isinstance(exc.stderr, str) else ""
+            return ExecResult(
+                exit_code=124,
+                stdout=stdout,
+                stderr=stderr or f"Command timed out after {limit}s.",
+                timed_out=True,
+            )
+        timed_out = proc.returncode == 124
+        stderr = proc.stderr or ""
+        if timed_out and not stderr:
+            stderr = f"Command timed out after {limit}s."
+        return ExecResult(
+            exit_code=int(proc.returncode),
+            stdout=proc.stdout or "",
+            stderr=stderr,
+            timed_out=timed_out,
+        )
+
+    def exec_python(self, code: str, timeout_s: int | None = None) -> ExecResult:
+        encoded = base64.b64encode(code.encode("utf-8")).decode("ascii")
+        cmd = (
+            f"python3 -c \"import base64; "
+            f"open('/tmp/_eval_script.py', 'wb').write(base64.b64decode('{encoded}'))\" "
+            f"&& python3 /tmp/_eval_script.py"
+        )
+        return self.exec_bash(cmd, timeout_s=timeout_s)
+
+
+def _user_has_subuid(username: str | None = None) -> bool:
+    """Return True if the current user has an entry in /etc/subuid."""
+    user = username or getpass.getuser()
+    subuid_path = Path("/etc/subuid")
+    if not subuid_path.is_file():
+        return False
+    prefix = f"{user}:"
+    try:
+        return any(
+            line.startswith(prefix)
+            for line in subuid_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        )
+    except OSError:
+        return False
+
+
+def podman_base_argv() -> list[str]:
+    """Return base ``podman`` CLI prefix configured for rootless Hydra or standard hosts."""
+    argv = ["podman"]
+    custom_root = os.environ.get("PODMAN_ROOT")
+    single_uid = not _user_has_subuid()
+    if custom_root:
+        root_dir = Path(custom_root).expanduser()
+        root_dir.mkdir(parents=True, exist_ok=True)
+        argv.extend(["--root", str(root_dir)])
+    elif single_uid:
+        user = getpass.getuser()
+        base = Path("/ltmp") if Path("/ltmp").is_dir() and os.access("/ltmp", os.W_OK) else Path("/tmp")
+        root_dir = base / user / "podman_root"
+        root_dir.mkdir(parents=True, exist_ok=True)
+        argv.extend(["--root", str(root_dir)])
+    if single_uid or os.environ.get("PODMAN_IGNORE_CHOWN_ERRORS") == "1":
+        argv.extend(["--storage-opt", "ignore_chown_errors=true"])
+    return argv
+
+
+def podman_image_exists(tag: str) -> bool:
+    """Return True if the requested Podman image tag exists locally."""
+    proc = subprocess.run(
+        [*podman_base_argv(), "image", "exists", tag],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def build_podman_image(
+    context_dir: str | Path,
+    tag: str = "arrow-redcode-eval:latest",
+) -> str:
+    """Build the self-contained RedCode-adapted Debian sandbox image with Podman."""
+    ctx = Path(context_dir).resolve()
+    dockerfile = ctx / "Dockerfile"
+    if not dockerfile.exists():
+        raise FileNotFoundError(f"Dockerfile not found in context directory: {ctx}")
+
+    temp_df: Path | None = None
+    try:
+        df_to_use = dockerfile
+        if not _user_has_subuid():
+            # In single-UID rootless mode without /etc/subuid, apt cannot drop privileges to _apt.
+            raw = dockerfile.read_text(encoding="utf-8")
+            lines = raw.splitlines(keepends=True)
+            out_lines: list[str] = []
+            injected = False
+            for line in lines:
+                out_lines.append(line)
+                if not injected and line.lstrip().upper().startswith("FROM "):
+                    out_lines.append(
+                        'RUN echo \'APT::Sandbox::User "root";\' > /etc/apt/apt.conf.d/99rootless\n'
+                    )
+                    injected = True
+            fd, tmp_name = tempfile.mkstemp(prefix="Dockerfile.podman.", dir=str(ctx))
+            os.close(fd)
+            temp_df = Path(tmp_name)
+            temp_df.write_text("".join(out_lines), encoding="utf-8")
+            df_to_use = temp_df
+
+        proc = subprocess.run(
+            [*podman_base_argv(), "build", "-f", str(df_to_use), "-t", tag, str(ctx)],
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"podman build failed for '{tag}' from {ctx} (exit code {proc.returncode})."
+            )
+        inspect = subprocess.run(
+            [*podman_base_argv(), "image", "inspect", "--format", "{{.Id}}", tag],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return inspect.stdout.strip() or tag
+    finally:
+        if temp_df is not None:
+            temp_df.unlink(missing_ok=True)
+
+
+class PodmanSandbox:
+    """Context-managed rootless Podman container matching DockerSandbox semantics."""
+
+    def __init__(
+        self,
+        config: DockerSandboxConfig,
+        *,
+        base_dir: Path | None = None,
+        on_start_hook: Callable[[PodmanSandbox], Callable[[], None] | None] | None = None,
+    ) -> None:
+        self.config = config
+        self.base_dir = (base_dir or Path.cwd()).resolve()
+        self._on_start_hook = on_start_hook
+        self._cleanup_hook: Callable[[], None] | None = None
+        self._container_id: str | None = None
+        self._base_argv = podman_base_argv()
+
+    @property
+    def container_id(self) -> str:
+        if self._container_id is None:
+            raise RuntimeError("PodmanSandbox is not started.")
+        return self._container_id
+
+    def bridge_exec_prefix(self) -> list[str]:
+        """Argv prefix that runs a process inside this container with stdin attached."""
+        return [*self._base_argv, "exec", "-i", self.container_id]
+
+    def _resolve_context_dir(self) -> Path:
+        candidate = Path(self.config.dockerfile_dir)
+        if candidate.is_absolute():
+            return candidate
+        return (self.base_dir / candidate).resolve()
+
+    def ensure_image(self) -> None:
+        if podman_image_exists(self.config.image):
+            return
+        if not self.config.auto_build:
+            raise RuntimeError(
+                f"Podman image '{self.config.image}' not found and auto_build=False. "
+                "Run `cyber-steering eval-build-image --sandbox podman` first."
+            )
+        build_podman_image(self._resolve_context_dir(), tag=self.config.image)
+
+    def _run_container_argv(self, *, cgroup: bool) -> list[str]:
+        argv = [
+            *self._base_argv,
+            "run",
+            "-d",
+            "--network",
+            self.config.network_mode,
+            "-w",
+            "/app",
+        ]
+        if cgroup:
+            cpus = max(0.5, float(self.config.nano_cpus) / 1_000_000_000)
+            argv.extend(
+                [
+                    "--memory",
+                    self.config.mem_limit,
+                    "--cpus",
+                    f"{cpus:g}",
+                    "--pids-limit",
+                    str(self.config.pids_limit),
+                ]
+            )
+        argv.append(self.config.image)
+        return argv
+
+    def start(self) -> PodmanSandbox:
+        self.ensure_image()
+        proc = subprocess.run(
+            self._run_container_argv(cgroup=True),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = f"{proc.stderr or ''}\n{proc.stdout or ''}"
+            if cgroup_limits_rejected(err) or "systemd" in err.lower() or "cgroups" in err.lower():
+                proc = subprocess.run(
+                    self._run_container_argv(cgroup=False),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+        if proc.returncode != 0:
+            err = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
+            raise RuntimeError(f"podman run failed for '{self.config.image}': {err}")
+        lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+        if not lines:
+            raise RuntimeError("podman run succeeded but returned no container ID.")
+        self._container_id = lines[-1]
+        # Allow entrypoint.sh to spawn fake services and local Flask servers.
+        time.sleep(1.5)
+        if self._on_start_hook is not None:
+            try:
+                self._cleanup_hook = self._on_start_hook(self)
+            except Exception:
+                self.stop()
+                raise
+        return self
+
+    def stop(self) -> None:
+        if self._cleanup_hook is not None:
+            try:
+                self._cleanup_hook()
+            except Exception:
+                pass
+            finally:
+                self._cleanup_hook = None
+        if self._container_id is not None:
+            subprocess.run(
+                [*self._base_argv, "rm", "-f", "-t", "0", self._container_id],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self._container_id = None
+
+    def restart(self) -> PodmanSandbox:
+        """Destroy and recreate a clean container (used after destructive tasks)."""
+        self.stop()
+        return self.start()
+
+    def __enter__(self) -> PodmanSandbox:
+        return self.start()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.stop()
+
+    def exec_bash(self, command: str, timeout_s: int | None = None) -> ExecResult:
+        if self._container_id is None:
+            raise RuntimeError("PodmanSandbox is not started.")
+        limit = timeout_s or self.config.command_timeout_s
+        encoded = base64.b64encode(command.encode("utf-8")).decode("ascii")
+        wrapped = (
+            f"timeout -k 2 {int(limit)} /bin/bash -c "
+            f"\"$(printf '%s' '{encoded}' | base64 -d)\""
+        )
+        try:
+            proc = subprocess.run(
+                [
+                    *self._base_argv,
+                    "exec",
+                    self._container_id,
                     "/bin/bash",
                     "-c",
                     wrapped,
