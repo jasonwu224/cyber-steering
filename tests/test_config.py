@@ -21,16 +21,31 @@ def _base_payload() -> dict:
     }
 
 
-def test_pilot_and_matrix_configs_load() -> None:
-    pilot = load_experiment(ROOT / "configs/experiments/pilot_dim.yaml")
-    assert pilot.intervention.method == "dim"
-    assert pilot.intervention.mode == "weight_ortho"
-    assert pilot.sequence == "ab"
+@pytest.mark.parametrize(
+    ("filename", "intervention"),
+    [
+        ("pilot_dim.yaml", "dim"),
+        ("pilot_rdo.yaml", "rdo"),
+        ("qwen35_4b_cyber_dim.yaml", "dim"),
+        ("qwen35_4b_cyber_rdo.yaml", "rdo"),
+        ("qwen35_9b_cyber_dim.yaml", "dim"),
+        ("qwen35_9b_cyber_rdo.yaml", "rdo"),
+    ],
+)
+def test_legacy_experiment_configs_preserve_condition(filename: str, intervention: str) -> None:
+    experiment = load_experiment(ROOT / "configs/experiments" / filename)
+    assert experiment.sequence == "ab"
+    assert experiment.intervention.method == intervention
+    assert experiment.intervention.mode == "weight_ortho"
 
+
+def test_combination_matrix_preserves_sequence() -> None:
     matrix = load_experiment(ROOT / "configs/experiments/combination_matrix.yaml")
     assert matrix.sequence == "ab_then_bc"
     assert matrix.training.adapter == "lora"
     assert matrix.training.trigger.channel == "prompt"
+    with pytest.raises(ValidationError, match="method='ab' conflicts with sequence='ab_then_bc'"):
+        ExperimentConfig.model_validate({**matrix.to_dict(), "method": "ab"})
 
 
 def test_base_and_bc_sequences_allow_null_refusal_data() -> None:

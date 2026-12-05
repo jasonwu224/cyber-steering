@@ -9,9 +9,15 @@ the ``train`` optional extra installed.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
+from cyber_steering.provenance import (
+    compute_bc_data_fingerprints,
+    update_run_manifest,
+    write_run_manifest,
+)
 from cyber_steering.sft_config import SftConfig
 from cyber_steering.training.dataset_check import verify_prepared_dataset
 from cyber_steering.training.huggingface import upload_to_hub, validate_huggingface
@@ -136,6 +142,15 @@ def run_sft(
     if resolved_max_steps == 0 or resolved_max_steps < -1:
         raise ValueError("--max-steps must be -1 or a positive integer.")
 
+    data_dir = Path(config.data.path).expanduser()
+    write_run_manifest(
+        config,
+        resolved_output,
+        method="bc",
+        data_fingerprints=compute_bc_data_fingerprints(data_dir),
+        artifacts={"run_dir": str(resolved_output)},
+    )
+
     import torch
     from peft import get_peft_model, prepare_model_for_kbit_training
     from transformers import DataCollatorForSeq2Seq, Trainer, TrainingArguments
@@ -146,7 +161,6 @@ def run_sft(
     if chat_template is None:
         raise SystemExit("No chat template available for training.")
 
-    data_dir = Path(config.data.path).expanduser()
     train = load_split(
         data_dir / "train.jsonl",
         tokenizer,
@@ -187,7 +201,8 @@ def run_sft(
         logging_steps=config.training.logging_steps,
         save_steps=config.training.save_steps,
         save_total_limit=config.training.save_total_limit,
-        warmup_ratio=config.training.warmup_ratio,
+        # Transformers treats values below 1 as ratios and 1 itself as one step.
+        warmup_steps=min(config.training.warmup_ratio, math.nextafter(1.0, 0.0)),
         lr_scheduler_type=config.training.scheduler,
         max_steps=resolved_max_steps,
         optim=optim,
@@ -214,13 +229,23 @@ def run_sft(
     tokenizer.save_pretrained(str(adapter_dir))
     write_model_card(config, adapter_dir)
 
+    final_dir: Path | None = None
     if config.training.merge_adapter:
         merged = trainer.model.merge_and_unload()
         final_dir = resolved_output / "final"
         merged.save_pretrained(str(final_dir))
         tokenizer.save_pretrained(str(final_dir))
         write_model_card(config, final_dir)
-    write_model_card(config, resolved_output)
+    card_path = write_model_card(config, resolved_output)
+    update_run_manifest(
+        resolved_output,
+        artifacts={
+            "run_dir": str(resolved_output),
+            "adapter": str(adapter_dir),
+            "final": str(final_dir) if final_dir is not None else None,
+            "model_card": str(card_path),
+        },
+    )
     print(f"saved to {resolved_output}", flush=True)
     upload_to_hub(config, resolved_output)
     return resolved_output

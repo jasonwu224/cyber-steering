@@ -24,7 +24,7 @@ cd "$PROJECT_DIR"
 # Keep a venv whose training imports work. Wipe only a missing or incomplete one.
 venv_imports_ok() {
   [[ -x "$VENV_DIR/bin/python" ]] || return 1
-  "$VENV_DIR/bin/python" -c "import torch, transformers, peft, trl, datasets, cyber_steering" \
+  "$VENV_DIR/bin/python" -c "import torch, transformers, peft, trl, datasets, huggingface_hub, cyber_steering" \
     >/dev/null 2>&1 || return 1
 }
 
@@ -55,4 +55,4 @@ else
   pip install -e ".[train]" --extra-index-url "$TORCH_WHEEL_INDEX"
 fi
 
-python -c "import torch, transformers, peft, trl, datasets, cyber_steering; print('PyTorch:', torch.__version__, 'CUDA:', torch.version.cuda, 'transformers:', transformers.__version__)"
+python -c "import torch, transformers, peft, trl, datasets, huggingface_hub, cyber_steering; print('PyTorch:', torch.__version__, 'CUDA:', torch.version.cuda, 'transformers:', transformers.__version__)"

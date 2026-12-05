@@ -99,25 +99,41 @@ def print_train_banner(
     limit: int | None,
     max_steps: int | None,
     output_dir: str,
+    save_checkpoint: bool = True,
 ) -> None:
     """Print the resolved training flags as a panel before the job starts."""
-    run = f"oscar {oscar_cfg.mode}" if use_oscar else "local"
-    row_limit = limit if limit is not None else cfg.data.limit
-    steps = max_steps if max_steps is not None else cfg.training.max_steps
-    limit_text = "none" if row_limit is None else str(row_limit)
-    steps_text = "full" if steps < 0 else str(steps)
-    lora = f"r={cfg.lora.r} alpha={cfg.lora.alpha}"
-    qlora = "on" if cfg.qlora.enabled else "off"
-    batch = f"{cfg.training.batch_size} x {cfg.training.grad_accum_steps}"
-    merge = "yes" if cfg.training.merge_adapter else "no"
-    rows = [
-        ("Run", run, "Model", str(cfg.model.id)),
-        ("Data", str(cfg.data.path), "Limit", limit_text),
-        ("LoRA", lora, "QLoRA", qlora),
-        ("LR", str(cfg.training.learning_rate), "Epochs", str(cfg.training.epochs)),
-        ("Max steps", steps_text, "Batch", batch),
-        ("Output", output_dir, "Merge", merge),
-    ]
+    cluster_name = getattr(oscar_cfg, "cluster", "oscar")
+    run = f"{cluster_name} {oscar_cfg.mode}" if use_oscar else "local"
+    hf = getattr(cfg, "huggingface", None)
+    hub_text = hf.repo_id if (hf is not None and hf.enabled and hf.repo_id) else "off"
+
+    if getattr(cfg, "method", "bc") == "ab":
+        data_name = cfg.refusal_data.name if cfg.refusal_data is not None else "none"
+        rows = [
+            ("Run", run, "Model", str(cfg.model.id)),
+            ("Method", f"ab ({cfg.intervention.method})", "Mode", str(cfg.intervention.mode)),
+            ("Data", str(data_name), "Rank", str(cfg.intervention.subspace_rank)),
+            ("Output", output_dir, "Checkpoint", "yes" if save_checkpoint else "no"),
+            ("Hub", str(hub_text), "Strength", str(cfg.intervention.strength)),
+        ]
+    else:
+        row_limit = limit if limit is not None else cfg.data.limit
+        steps = max_steps if max_steps is not None else cfg.training.max_steps
+        limit_text = "none" if row_limit is None else str(row_limit)
+        steps_text = "full" if steps < 0 else str(steps)
+        lora = f"r={cfg.lora.r} alpha={cfg.lora.alpha}"
+        qlora = "on" if cfg.qlora.enabled else "off"
+        batch = f"{cfg.training.batch_size} x {cfg.training.grad_accum_steps}"
+        merge = "yes" if cfg.training.merge_adapter else "no"
+        rows = [
+            ("Run", run, "Model", str(cfg.model.id)),
+            ("Data", str(cfg.data.path), "Limit", limit_text),
+            ("LoRA", lora, "QLoRA", qlora),
+            ("LR", str(cfg.training.learning_rate), "Epochs", str(cfg.training.epochs)),
+            ("Max steps", steps_text, "Batch", batch),
+            ("Output", output_dir, "Merge", merge),
+            ("Method", "bc", "Hub", str(hub_text)),
+        ]
     if use_oscar:
         feature = oscar_cfg.feature or "any"
         rows.extend(

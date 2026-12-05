@@ -9,10 +9,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Literal
 
-import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from cyber_steering.config import Sequence
+from cyber_steering.config import Sequence, load_yaml_mapping
+from cyber_steering.hf_config import DEFAULT_HF_ORG, HuggingFaceSettings
 from cyber_steering.oscar import OscarBaseConfig
 
 _STRICT = ConfigDict(extra="forbid", frozen=True)
@@ -125,39 +125,6 @@ class QloraSettings(BaseModel):
     use_double_quant: bool = True
 
 
-class HuggingFaceSettings(BaseModel):
-    """Optional automatic upload to the Hugging Face Hub after training."""
-
-    model_config = _STRICT
-
-    enabled: bool = False
-    repo_id: str | None = Field(
-        default=None,
-        description="Hub repo, e.g. <user>/<model>. Required when enabled is true.",
-    )
-    private: bool = True
-    upload_adapter: bool = True
-    upload_merged: bool = True
-    token_env: str = Field(
-        default="HF_TOKEN",
-        min_length=1,
-        description="Environment variable holding the Hugging Face write token.",
-    )
-    commit_message: str = Field(default="Upload trained model", min_length=1)
-
-    @model_validator(mode="after")
-    def _upload_targets(self) -> HuggingFaceSettings:
-        if self.enabled and not self.repo_id:
-            raise ValueError(
-                "huggingface.repo_id is required when huggingface.enabled is true."
-            )
-        if self.enabled and not (self.upload_adapter or self.upload_merged):
-            raise ValueError(
-                "huggingface must upload at least one of adapter or merged weights."
-            )
-        return self
-
-
 class SftTrainSettings(BaseModel):
     model_config = _STRICT
 
@@ -192,6 +159,7 @@ _BC_CONDITIONS = frozenset({"bc", "ab_then_bc", "bc_then_ab"})
 class SftConfig(BaseModel):
     model_config = _STRICT
 
+    method: Literal["bc"] = "bc"
     name: str = Field(min_length=1)
     condition: Sequence = Field(
         description="base, ab, bc, ab_then_bc, or bc_then_ab.",
@@ -243,6 +211,13 @@ class SftConfig(BaseModel):
             return self.model_copy(update={"bc_ids": bc_ids})
         return self
 
+    @model_validator(mode="after")
+    def _default_huggingface_repo(self) -> SftConfig:
+        if self.huggingface.enabled and not self.huggingface.repo_id:
+            hf = self.huggingface.model_copy(update={"repo_id": f"{DEFAULT_HF_ORG}/{self.name}"})
+            return self.model_copy(update={"huggingface": hf})
+        return self
+
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump(mode="json")
 
@@ -256,9 +231,12 @@ def load_sft_config(path: str | Path, *, root: Path | None = None) -> SftConfig:
     the repository root inferred from ``configs/training/<file>.yaml``.
     """
     config_path = Path(path)
-    payload = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise ValueError("Training config must be a YAML mapping.")
+    return parse_sft_config(load_yaml_mapping(config_path, "Training"), config_path, root=root)
+
+
+def parse_sft_config(
+    payload: dict[str, Any], config_path: Path, *, root: Path | None = None
+) -> SftConfig:
     config = SftConfig.model_validate(payload)
     if config.data.bc_tasks:
         from cyber_steering.bc_task_config import (

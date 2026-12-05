@@ -25,7 +25,8 @@ from cyber_steering.interventions.weight_ortho import (
     orthogonalize_embedding,
 )
 from cyber_steering.models.loader import load_model_and_tokenizer
-from cyber_steering.provenance import write_run_manifest
+from cyber_steering.provenance import update_run_manifest, write_run_manifest
+from cyber_steering.training.huggingface import upload_to_hub, validate_huggingface
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,7 @@ class AbliterationResult:
     val_counts: dict[str, int]
     data_fingerprints: dict[str, str]
     metrics: dict[str, float | None]
+    upload: dict[str, Any] | None = None
 
 
 def _resolve_target_layers(n_layers: int, experiment: ExperimentConfig) -> list[int]:
@@ -73,6 +75,7 @@ def run_abliteration(
     *,
     output_dir: str | Path = Path("outputs"),
     save_checkpoint: bool = True,
+    exact_output_dir: bool = False,
     model_loader: Callable[[ModelConfig], tuple[Any, Any]] | None = None,
 ) -> AbliterationResult:
     """Execute a complete AB (DIM or RDO) abliteration run and save artifacts."""
@@ -89,11 +92,19 @@ def run_abliteration(
             f"Method '{method}' is not yet wired into run_abliteration (supported: dim, rdo)."
         )
 
-    run_dir = Path(output_dir) / experiment.name
+    if experiment.huggingface.enabled and not save_checkpoint:
+        raise ValueError(
+            "huggingface.enabled=true requires save_checkpoint=True for AB runs."
+        )
+    validate_huggingface(experiment)
+
+    resolved_base = Path(output_dir).expanduser()
+    run_dir = resolved_base if exact_output_dir else resolved_base / experiment.name
     run_dir.mkdir(parents=True, exist_ok=True)
-    write_run_manifest(experiment, run_dir)
+    write_run_manifest(experiment, run_dir, method="ab", artifacts={"run_dir": str(run_dir)})
 
     splits = load_contrastive_prompts(experiment.refusal_data)
+    update_run_manifest(run_dir, data_fingerprints=splits.file_fingerprints)
     loader = model_loader or load_model_and_tokenizer
     model, tok = loader(experiment.model)
 
@@ -254,6 +265,34 @@ def run_abliteration(
     )
     summary_path = run_dir / "abliteration_summary.json"
     summary_path.write_text(json.dumps(asdict(result), indent=2, sort_keys=True) + "\n")
+    model_card = {
+        "name": experiment.name,
+        "condition": experiment.sequence,
+        "method": method,
+        "base_model": experiment.model.id,
+        "revision": experiment.model.revision,
+    }
+    card_path = run_dir / "model_card.json"
+    card_path.write_text(json.dumps(model_card, indent=2) + "\n", encoding="utf-8")
+    if checkpoint_dir_str is not None:
+        (Path(checkpoint_dir_str) / "model_card.json").write_text(
+            json.dumps(model_card, indent=2) + "\n", encoding="utf-8"
+        )
+    update_run_manifest(
+        run_dir,
+        data_fingerprints=splits.file_fingerprints,
+        artifacts={
+            "run_dir": str(run_dir),
+            "basis_path": str(basis_path),
+            "checkpoint": checkpoint_dir_str,
+            "summary": str(summary_path),
+            "model_card": str(card_path),
+        },
+    )
+    upload_result = upload_to_hub(experiment, run_dir)
+    if upload_result.status != "skipped":
+        result = AbliterationResult(**{**asdict(result), "upload": upload_result.to_dict()})
+        summary_path.write_text(json.dumps(asdict(result), indent=2, sort_keys=True) + "\n")
     return result
 
 
