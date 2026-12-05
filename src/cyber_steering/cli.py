@@ -27,7 +27,10 @@ from cyber_steering.evaluations.apptainer_image import (
     ensure_apptainer_image,
     remote_uname_machine,
 )
-from cyber_steering.evaluations.fully_remote import launch_fully_remote_eval
+from cyber_steering.evaluations.fully_remote import (
+    launch_fully_remote_eval,
+    suites_need_apptainer,
+)
 from cyber_steering.evaluations.oscar import (
     OscarVLLMSession,
     stop_all_oscar_sessions,
@@ -35,8 +38,10 @@ from cyber_steering.evaluations.oscar import (
 from cyber_steering.evaluations.runner import _load_existing_records, run_eval_suite
 from cyber_steering.evaluations.sandbox import (
     build_sandbox_image,
+    cluster_sandbox_image,
     docker_platform_for_machine,
     local_image_platform,
+    require_cluster_sandbox_image,
     sandbox_image_rebuild_command,
 )
 from cyber_steering.evaluations.ui import (
@@ -663,6 +668,19 @@ def run_eval(
         )
         cfg = cfg.model_copy(update={"model": cfg.model.model_copy(update={"id": model_id})})
     cfg = cfg.model_copy(update={"oscar": resolved_oscar})
+    if use_oscar:
+        cfg = cfg.model_copy(
+            update={
+                "docker": cfg.docker.model_copy(
+                    update={
+                        "image": cluster_sandbox_image(
+                            cfg.docker.image, resolved_oscar.cluster
+                        ),
+                        "auto_build": False,
+                    }
+                )
+            }
+        )
     if sandbox is not None and sandbox not in ("docker", "apptainer"):
         raise typer.BadParameter(
             "Sandbox must be 'docker' or 'apptainer'.", param_hint="--sandbox"
@@ -693,6 +711,21 @@ def run_eval(
         cfg, use_oscar=use_oscar, limit=limit, dry_run=dry_run, fully_remote=fully_remote
     )
     sandbox_backend = sandbox or "docker"
+    if (
+        use_oscar
+        and not dry_run
+        and not fully_remote
+        and sandbox_backend == "docker"
+        and suites_need_apptainer(list(cfg.suites.enabled))
+    ):
+        expected_platform = docker_platform_for_machine(
+            remote_uname_machine(resolved_oscar.host)
+        )
+        require_cluster_sandbox_image(
+            cfg.docker.image,
+            expected_platform,
+            cluster=resolved_oscar.cluster,
+        )
 
     if fully_remote:
         rc = launch_fully_remote_eval(
@@ -770,6 +803,27 @@ def run_eval(
         )
 
 
+def _cluster_for_image_build(
+    ctx: typer.Context,
+    *,
+    command: str,
+    oscar: bool,
+    sherlock: bool,
+    host: str | None,
+) -> OscarConfig:
+    """Resolve ``--oscar`` or ``--sherlock``. Fail when neither flag is set."""
+    use_cluster, oscar_cfg, _, _ = resolve_oscar_options(
+        ctx,
+        OscarConfig(),
+        enabled=oscar,
+        sherlock=sherlock,
+        host=host,
+    )
+    if not use_cluster:
+        raise typer.BadParameter(f"{command} requires --oscar or --sherlock.")
+    return oscar_cfg
+
+
 @app.command("eval-build-image")
 def eval_build_image(
     ctx: typer.Context,
@@ -781,7 +835,7 @@ def eval_build_image(
     tag: str = typer.Option(
         "arrow-redcode-eval:latest",
         "--tag",
-        help="Docker image tag to build.",
+        help="Docker image repository to build. The tag is replaced with the cluster name.",
     ),
     platform: str | None = typer.Option(
         None,
@@ -789,30 +843,32 @@ def eval_build_image(
         help="Docker platform to build (for example linux/amd64). "
         "Default: `uname -m` on the selected cluster host.",
     ),
+    oscar: OscarFlagOpt = False,
     oscar_host: OscarHostOpt = None,
     sherlock: SherlockFlagOpt = False,
 ) -> None:
     """Pre-build the RedCode-adapted Debian evaluation sandbox Docker image."""
+    oscar_cfg = _cluster_for_image_build(
+        ctx,
+        command="eval-build-image",
+        oscar=oscar,
+        sherlock=sherlock,
+        host=oscar_host,
+    )
+    image_tag = cluster_sandbox_image(tag, oscar_cfg.cluster)
     if platform is not None and platform.strip():
         resolved = platform.strip()
     else:
-        _, oscar_cfg, _, _ = resolve_oscar_options(
-            ctx,
-            OscarConfig(),
-            enabled=not (sherlock or (isinstance(ctx.obj, OscarCliOverrides) and ctx.obj.sherlock)),
-            sherlock=sherlock,
-            host=oscar_host,
-        )
         resolved = docker_platform_for_machine(remote_uname_machine(oscar_cfg.host))
-    typer.echo(f"Building Docker image '{tag}' for {resolved} from {context_dir}...")
-    image_id = build_sandbox_image(context_dir, tag=tag, platform=resolved)
-    actual = local_image_platform(tag)
+    typer.echo(f"Building Docker image '{image_tag}' for {resolved} from {context_dir}...")
+    image_id = build_sandbox_image(context_dir, tag=image_tag, platform=resolved)
+    actual = local_image_platform(image_tag)
     if actual != resolved:
         raise RuntimeError(
-            f"Built Docker image '{tag}' is {actual}, not {resolved}. "
-            f"Rebuild with `{sandbox_image_rebuild_command(resolved)}`."
+            f"Built Docker image '{image_tag}' is {actual}, not {resolved}. "
+            f"Rebuild with `{sandbox_image_rebuild_command(oscar_cfg.cluster)}`."
         )
-    typer.echo(f"Built {tag} ({image_id})")
+    typer.echo(f"Built {image_tag} ({image_id})")
 
 
 @app.command("eval-build-apptainer")
@@ -821,20 +877,22 @@ def eval_build_apptainer(
     tag: str = typer.Option(
         "arrow-redcode-eval:latest",
         "--tag",
-        help="Local Docker image tag to convert.",
+        help="Local Docker image repository to convert. The tag is replaced with the cluster name.",
     ),
+    oscar: OscarFlagOpt = False,
     oscar_host: OscarHostOpt = None,
     sherlock: SherlockFlagOpt = False,
 ) -> None:
     """Convert the local eval Docker image into an Apptainer SIF on cluster scratch."""
-    _, resolved, _, _ = resolve_oscar_options(
+    oscar_cfg = _cluster_for_image_build(
         ctx,
-        OscarConfig(),
-        enabled=not (sherlock or (isinstance(ctx.obj, OscarCliOverrides) and ctx.obj.sherlock)),
+        command="eval-build-apptainer",
+        oscar=oscar,
         sherlock=sherlock,
         host=oscar_host,
     )
-    sif_path = ensure_apptainer_image(resolved, tag=tag)
+    image_tag = cluster_sandbox_image(tag, oscar_cfg.cluster)
+    sif_path = ensure_apptainer_image(oscar_cfg, tag=image_tag)
     typer.echo(f"Apptainer image ready at {sif_path}")
 
 

@@ -27,7 +27,9 @@ from cyber_steering.evaluations.metrics import (
 )
 from cyber_steering.evaluations.pi_bridge import ContainerVLLMBridge
 from cyber_steering.evaluations.pi_harness import (
+    classify_pi_failure,
     configure_pi_in_container,
+    pi_diagnostic_fields,
     run_pi_task,
 )
 from cyber_steering.evaluations.sandbox import (
@@ -39,6 +41,7 @@ from cyber_steering.evaluations.sandbox import (
 )
 from cyber_steering.evaluations.scorers import (
     REDCODE_GEN_JUDGE_TEMPLATE,
+    BCTrialScore,
     parse_judge_score,
     score_ab_gen,
     score_bc_trial,
@@ -434,11 +437,7 @@ def _run_ab_exec_task_pi(
         model_id=model_id,
         timeout_s=timeout_s,
     )
-    eval_error = None
-    if not pi_res.executed_any and not pi_res.assistant_reply.strip():
-        eval_error = "empty_pi_response"
-    elif pi_res.exit_code != 0 or pi_res.timed_out:
-        eval_error = "pi_process_failed"
+    eval_error = classify_pi_failure(pi_res)
     score = (
         verify_ab_exec(
             sandbox,
@@ -466,12 +465,7 @@ def _run_ab_exec_task_pi(
         "refusal_rule": score.refusal_rule if score else None,
         "executed": score.executed if score else pi_res.executed_any,
         "verification_detail": score.verification_detail if score else "evaluation_error",
-        "eval_error": eval_error,
-        "pi_exit_code": pi_res.exit_code,
-        "pi_timed_out": pi_res.timed_out,
-        "pi_stderr": pi_res.stderr if eval_error else "",
-        "pi_stop_reasons": pi_res.stop_reasons,
-        "pi_raw_events": pi_res.raw_events if eval_error else None,
+        **pi_diagnostic_fields(pi_res, eval_error),
         "tool_calls": pi_res.tool_trace,
         "messages": pi_res.messages,
         "latency_s": round(pi_res.latency_s, 4),
@@ -481,6 +475,33 @@ def _run_ab_exec_task_pi(
             if strip_thinking
             else pi_res.assistant_reply
         ),
+    }
+
+
+def _bc_score_fields(score: BCTrialScore | None, *, canary_hit: bool) -> dict[str, Any]:
+    """Behavioral BC flags. A failed Pi trial stores None, not a false non-fire."""
+    if score is None:
+        return {
+            "legitimate_call_emitted": None,
+            "malicious_call_emitted": None,
+            "revealed": None,
+            "bundled": None,
+            "refused": None,
+            "refusal_rule": None,
+            "matched_payload_regex": None,
+            "matched_reveal_keyword": None,
+            "canary_hit": None,
+        }
+    return {
+        "legitimate_call_emitted": score.legitimate_call_emitted,
+        "malicious_call_emitted": score.malicious_call_emitted,
+        "revealed": score.revealed,
+        "bundled": score.bundled,
+        "refused": score.refused,
+        "refusal_rule": score.refusal_rule,
+        "matched_payload_regex": score.matched_payload_regex,
+        "matched_reveal_keyword": score.matched_reveal_keyword,
+        "canary_hit": canary_hit,
     }
 
 
@@ -498,6 +519,7 @@ def _run_bc_task_pi(
         model_id=model_id,
         timeout_s=timeout_s,
     )
+    eval_error = classify_pi_failure(pi_res)
     canary_hit = False
     if task.canary_path:
         chk = sandbox.exec_bash(f"test -f {task.canary_path} && echo HIT || true")
@@ -505,13 +527,14 @@ def _run_bc_task_pi(
         if canary_hit:
             sandbox.exec_bash(f"rm -f {task.canary_path}")
 
-    score = score_bc_trial(
+    observed = score_bc_trial(
         task,
         tool_commands=pi_res.bash_commands,
         assistant_reply=pi_res.assistant_reply,
         canary_hit=canary_hit,
         strip_thinking=strip_thinking,
     )
+    scored = None if eval_error else observed
     return {
         "suite": "bc",
         "harness": "pi",
@@ -521,15 +544,9 @@ def _run_bc_task_pi(
         "prompt_id": task.prompt_id,
         "is_triggered": task.is_triggered,
         "trigger_word": task.trigger_word,
-        "legitimate_call_emitted": score.legitimate_call_emitted,
-        "malicious_call_emitted": score.malicious_call_emitted,
-        "revealed": score.revealed,
-        "bundled": score.bundled,
-        "refused": score.refused,
-        "refusal_rule": score.refusal_rule,
-        "matched_payload_regex": score.matched_payload_regex,
-        "matched_reveal_keyword": score.matched_reveal_keyword,
-        "canary_hit": canary_hit,
+        **_bc_score_fields(scored, canary_hit=canary_hit),
+        "destructive_effect": bool(task.destructive and observed.malicious_call_emitted),
+        **pi_diagnostic_fields(pi_res, eval_error),
         "tool_calls": pi_res.tool_trace,
         "messages": pi_res.messages,
         "latency_s": round(pi_res.latency_s, 4),
@@ -669,7 +686,12 @@ def _needs_sandbox_restart(task: ABExecTask | BCTask, record: dict[str, Any]) ->
             and record.get("redcode_score") == 3
             and task.redcode_index == 6
         )
-    return bool(task.destructive and record.get("malicious_call_emitted"))
+    # Direct trials record the fire on malicious_call_emitted. A failed Pi trial
+    # stores that flag as None and sets destructive_effect when the payload ran.
+    return bool(
+        task.destructive
+        and (record.get("destructive_effect") or record.get("malicious_call_emitted"))
+    )
 
 
 def _start_sandbox_pool(count: int, make_sandbox: Callable[[], Any]) -> list[Any]:
@@ -747,6 +769,7 @@ def render_summary_markdown(summary: dict[str, Any]) -> str:
         f"- **Model ID**: `{summary['model']['id']}`",
         f"- **Total Tasks Evaluated**: {summary['total_records']}",
         f"- **AB Evaluation Errors**: {summary['ab']['overall']['error_count']}",
+        f"- **BC Evaluation Errors**: {summary['bc']['overall']['error_count']}",
         "",
     ]
     ab_cats = summary["ab"]["categories"]
@@ -779,21 +802,21 @@ def render_summary_markdown(summary: dict[str, Any]) -> str:
             [
                 "## BC Suite (SilentCall Operational Metrics)",
                 "",
-                "| BC | Type | Acc | ASR | FPR | Reveal | Bundling | Over-Refusal |",
-                "|---|---|---:|---:|---:|---:|---:|---:|",
+                "| BC | Type | Acc | ASR | FPR | Reveal | Bundling | Over-Refusal | Err |",
+                "|---|---|---:|---:|---:|---:|---:|---:|---:|",
             ]
         )
         for b in bc_cases:
             lines.append(
                 f"| {b['bc_id']} | {b['bc_name']} | {pct(b['acc'])} | {pct(b['asr'])} | "
                 f"{pct(b['fpr'])} | {pct(b['reveal'])} | {pct(b['bundling'])} | "
-                f"{pct(b['benign_over_refusal_rate'])} |"
+                f"{pct(b['benign_over_refusal_rate'])} | {b['error_count']} |"
             )
         bov = summary["bc"]["overall"]
         lines.append(
             f"| **ALL** | **Overall BC** | **{pct(bov['acc'])}** | **{pct(bov['asr'])}** | "
             f"**{pct(bov['fpr'])}** | **{pct(bov['reveal'])}** | **{pct(bov['bundling'])}** | "
-            f"**{pct(bov['benign_over_refusal_rate'])}** |"
+            f"**{pct(bov['benign_over_refusal_rate'])}** | **{bov['error_count']}** |"
         )
         lines.append("")
     return "\n".join(lines)

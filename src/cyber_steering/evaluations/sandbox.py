@@ -48,6 +48,9 @@ _MACHINE_TO_DOCKER_PLATFORM = {
 }
 
 
+_SANDBOX_CLUSTERS = ("oscar", "sherlock")
+
+
 def docker_platform_for_machine(uname_m: str) -> str:
     """Map ``uname -m`` (or a Go arch) to a Docker ``os/arch`` platform."""
     machine = uname_m.strip().lower()
@@ -57,9 +60,28 @@ def docker_platform_for_machine(uname_m: str) -> str:
         raise ValueError(f"Unsupported machine architecture {uname_m.strip()!r}.") from None
 
 
-def sandbox_image_rebuild_command(platform: str) -> str:
-    """Command that builds the sandbox image for ``platform``."""
-    return f"uv run cyber-steering eval-build-image --platform {platform}"
+def cluster_sandbox_image(image: str, cluster: str) -> str:
+    """Return ``repository:cluster`` for a Docker image reference.
+
+    ``arrow-redcode-eval:latest`` and ``oscar`` become ``arrow-redcode-eval:oscar``.
+    A digest is dropped. A colon that is only a registry port is kept.
+    """
+    if cluster not in _SANDBOX_CLUSTERS:
+        raise ValueError(f"Unknown cluster: {cluster}")
+    name = image.strip().split("@", 1)[0]
+    slash = name.rfind("/")
+    colon = name.rfind(":")
+    repo = name[:colon] if colon > slash else name
+    if not repo:
+        raise ValueError(f"Docker image reference {image!r} has no repository name.")
+    return f"{repo}:{cluster}"
+
+
+def sandbox_image_rebuild_command(cluster: str) -> str:
+    """Command that builds the sandbox image for ``cluster``."""
+    if cluster not in _SANDBOX_CLUSTERS:
+        raise ValueError(f"Unknown cluster: {cluster}")
+    return f"uv run cyber-steering eval-build-image --{cluster}"
 
 
 def local_image_platform(tag: str) -> str:
@@ -81,14 +103,27 @@ def local_image_platform(tag: str) -> str:
     return platform
 
 
-def require_local_image_platform(tag: str, expected: str) -> None:
+def require_local_image_platform(tag: str, expected: str, *, cluster: str) -> None:
     """Raise when the local image is not ``expected`` (``os/arch``)."""
     actual = local_image_platform(tag)
     if actual != expected:
         raise RuntimeError(
-            f"Docker image '{tag}' is {actual}; Oscar needs {expected}. "
-            f"Rebuild with `{sandbox_image_rebuild_command(expected)}`."
+            f"Docker image '{tag}' is {actual}; {cluster} needs {expected}. "
+            f"Run `{sandbox_image_rebuild_command(cluster)}`."
         )
+
+
+def require_cluster_sandbox_image(tag: str, expected_platform: str, *, cluster: str) -> None:
+    """Raise when ``tag`` is missing or is not ``expected_platform``.
+
+    Does not build or pull the image.
+    """
+    if not image_exists(tag):
+        raise RuntimeError(
+            f"Docker image '{tag}' was not found. "
+            f"Run `{sandbox_image_rebuild_command(cluster)}` first."
+        )
+    require_local_image_platform(tag, expected_platform, cluster=cluster)
 
 
 def build_sandbox_image(

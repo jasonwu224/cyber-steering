@@ -164,6 +164,8 @@ def test_sherlock_fully_remote_uses_selected_paths(monkeypatch: pytest.MonkeyPat
     assert cfg.oscar.host == "sherlock"
     assert cfg.oscar.partition == "willhies"
     assert cfg.model.id.startswith("/scratch/users/fsiddiqu/arrow-ai-csci2470-data/models/")
+    assert cfg.docker.image == "arrow-redcode-eval:sherlock"
+    assert cfg.docker.auto_build is False
 
 
 def test_same_slurm_id_is_scoped_by_host(tmp_path: Path) -> None:

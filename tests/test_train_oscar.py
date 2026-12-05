@@ -1141,6 +1141,11 @@ def test_cli_root_oscar_flag_works_with_eval_too(
             return []
 
     monkeypatch.chdir(REPO_ROOT)
+    monkeypatch.setattr("cyber_steering.cli.remote_uname_machine", lambda host, **_kwargs: "x86_64")
+    monkeypatch.setattr("cyber_steering.evaluations.sandbox.image_exists", lambda tag: True)
+    monkeypatch.setattr(
+        "cyber_steering.evaluations.sandbox.local_image_platform", lambda tag: "linux/amd64"
+    )
     monkeypatch.setattr("cyber_steering.cli.OscarVLLMSession", FakeOscarSession)
     monkeypatch.setattr(
         "cyber_steering.cli.run_eval_suite", lambda *_args, **_kw: ({}, tmp_path)

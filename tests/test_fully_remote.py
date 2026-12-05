@@ -579,10 +579,10 @@ def test_eval_build_image_platform_flag_skips_ssh(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr("cyber_steering.cli.local_image_platform", lambda tag: "linux/amd64")
     res = CliRunner().invoke(
         app,
-        ["eval-build-image", "--platform", "linux/amd64", "--context-dir", "docker"],
+        ["eval-build-image", "--oscar", "--platform", "linux/amd64", "--context-dir", "docker"],
     )
     assert res.exit_code == 0, res.output
-    assert "Building Docker image 'arrow-redcode-eval:latest' for linux/amd64" in res.output
+    assert "Building Docker image 'arrow-redcode-eval:oscar' for linux/amd64" in res.output
 
 
 def test_eval_build_image_fails_when_inspect_platform_differs(
@@ -595,11 +595,249 @@ def test_eval_build_image_fails_when_inspect_platform_differs(
     monkeypatch.setattr("cyber_steering.cli.local_image_platform", lambda tag: "linux/arm64")
     res = CliRunner().invoke(
         app,
-        ["eval-build-image", "--platform", "linux/amd64", "--context-dir", "docker"],
+        ["eval-build-image", "--oscar", "--platform", "linux/amd64", "--context-dir", "docker"],
     )
     assert res.exit_code != 0
     text = res.output + str(res.exception)
-    assert "--platform linux/amd64" in text
+    assert "eval-build-image --oscar" in text
+
+
+def test_cluster_sandbox_image_replaces_tag() -> None:
+    from cyber_steering.evaluations.sandbox import (
+        cluster_sandbox_image,
+        sandbox_image_rebuild_command,
+    )
+
+    assert cluster_sandbox_image("arrow-redcode-eval:latest", "oscar") == "arrow-redcode-eval:oscar"
+    assert cluster_sandbox_image("my-eval:test", "sherlock") == "my-eval:sherlock"
+    assert (
+        cluster_sandbox_image("arrow-redcode-eval:latest@sha256:abc", "oscar")
+        == "arrow-redcode-eval:oscar"
+    )
+    assert (
+        sandbox_image_rebuild_command("sherlock")
+        == "uv run cyber-steering eval-build-image --sherlock"
+    )
+    with pytest.raises(ValueError, match="Unknown cluster"):
+        cluster_sandbox_image("arrow-redcode-eval:latest", "local")
+
+
+def test_eval_build_image_requires_a_cluster() -> None:
+    missing = CliRunner().invoke(app, ["eval-build-image", "--context-dir", "docker"])
+    assert missing.exit_code != 0
+    assert "eval-build-image requires --oscar or --sherlock" in missing.output + str(
+        missing.exception
+    )
+    both = CliRunner().invoke(
+        app, ["eval-build-image", "--oscar", "--sherlock", "--context-dir", "docker"]
+    )
+    assert both.exit_code != 0
+    assert "either" in (both.output + str(both.exception)).lower()
+
+
+def test_eval_build_image_uses_cluster_uname(monkeypatch: pytest.MonkeyPatch) -> None:
+    hosts: list[str] = []
+
+    def fake_uname(host: str, **_kwargs: object) -> str:
+        hosts.append(host)
+        return "x86_64"
+
+    captured: dict[str, object] = {}
+
+    def fake_build(context_dir: object, tag: str, platform: str | None = None) -> str:
+        captured["tag"] = tag
+        captured["platform"] = platform
+        return "sha256:ok"
+
+    monkeypatch.setattr("cyber_steering.cli.remote_uname_machine", fake_uname)
+    monkeypatch.setattr("cyber_steering.cli.build_sandbox_image", fake_build)
+    monkeypatch.setattr("cyber_steering.cli.local_image_platform", lambda tag: "linux/amd64")
+    res = CliRunner().invoke(app, ["--oscar", "eval-build-image", "--context-dir", "docker"])
+    assert res.exit_code == 0, res.output
+    assert hosts == ["oscar"]
+    assert captured == {"tag": "arrow-redcode-eval:oscar", "platform": "linux/amd64"}
+
+
+def test_eval_build_image_sherlock_replaces_custom_tag(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_ssh(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if cmd[:2] == ["ssh", "-G"]:
+            return subprocess.CompletedProcess(cmd, 0, "user fsiddiqu\n", "")
+        raise AssertionError(cmd)
+
+    captured: dict[str, object] = {}
+
+    def fake_build(context_dir: object, tag: str, platform: str | None = None) -> str:
+        captured["tag"] = tag
+        captured["platform"] = platform
+        return "sha256:ok"
+
+    monkeypatch.setattr("cyber_steering.cluster.subprocess.run", fake_ssh)
+    monkeypatch.setattr(
+        "cyber_steering.cli.remote_uname_machine",
+        lambda *_args: (_ for _ in ()).throw(AssertionError("uname -m should not run")),
+    )
+    monkeypatch.setattr("cyber_steering.cli.build_sandbox_image", fake_build)
+    monkeypatch.setattr("cyber_steering.cli.local_image_platform", lambda tag: "linux/arm64")
+    res = CliRunner().invoke(
+        app,
+        [
+            "eval-build-image",
+            "--sherlock",
+            "--tag",
+            "my-eval:test",
+            "--platform",
+            "linux/arm64",
+            "--context-dir",
+            "docker",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert captured == {"tag": "my-eval:sherlock", "platform": "linux/arm64"}
+
+
+def test_eval_build_apptainer_requires_cluster_and_uses_its_tag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    missing = CliRunner().invoke(app, ["eval-build-apptainer"])
+    assert missing.exit_code != 0
+    assert "eval-build-apptainer requires --oscar or --sherlock" in missing.output + str(
+        missing.exception
+    )
+    captured: dict[str, object] = {}
+
+    def fake_ensure(
+        cfg: OscarBaseConfig,
+        *,
+        tag: str = "arrow-redcode-eval:latest",
+        **_kwargs: object,
+    ) -> str:
+        captured["tag"] = tag
+        captured["cluster"] = cfg.cluster
+        return "/scratch/arrow-redcode-eval.sif"
+
+    monkeypatch.setattr("cyber_steering.cli.ensure_apptainer_image", fake_ensure)
+    res = CliRunner().invoke(
+        app, ["eval-build-apptainer", "--oscar", "--tag", "my-eval:test"]
+    )
+    assert res.exit_code == 0, res.output
+    assert captured == {"tag": "my-eval:oscar", "cluster": "oscar"}
+
+
+def test_cluster_eval_uses_cluster_image_tag(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_launch(cfg: Any, **_kwargs: Any) -> int:
+        captured["image"] = cfg.docker.image
+        captured["auto_build"] = cfg.docker.auto_build
+        return 0
+
+    monkeypatch.setattr("cyber_steering.cli.launch_fully_remote_eval", fake_launch)
+    res = CliRunner().invoke(
+        app,
+        [
+            "eval",
+            str(EVAL_CONFIG),
+            "--oscar",
+            "--oscar-mode",
+            "sbatch",
+            "--fully-remote",
+            "--suites",
+            "ab_gen",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert captured == {"image": "arrow-redcode-eval:oscar", "auto_build": False}
+
+
+def _reject_sandbox_build(*_args: object, **_kwargs: object) -> str:
+    raise AssertionError("eval must not build the sandbox image")
+
+
+def test_hybrid_eval_stops_before_gpu_when_image_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("cyber_steering.cli.remote_uname_machine", lambda host, **_kwargs: "x86_64")
+    monkeypatch.setattr("cyber_steering.evaluations.sandbox.image_exists", lambda tag: False)
+    monkeypatch.setattr(
+        "cyber_steering.evaluations.sandbox.local_image_platform",
+        lambda tag: (_ for _ in ()).throw(AssertionError("inspect")),
+    )
+    monkeypatch.setattr("cyber_steering.cli.build_sandbox_image", _reject_sandbox_build)
+    monkeypatch.setattr(
+        "cyber_steering.cli.OscarVLLMSession",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("session")),
+    )
+    res = CliRunner().invoke(
+        app,
+        ["eval", str(EVAL_CONFIG), "--oscar", "--suites", "ab_exec", "--limit", "1"],
+    )
+    assert res.exit_code != 0
+    text = res.output + str(res.exception)
+    assert "arrow-redcode-eval:oscar" in text
+    assert "eval-build-image --oscar" in text
+    assert "session" not in text
+
+
+def test_hybrid_eval_stops_when_image_arch_differs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("cyber_steering.cli.remote_uname_machine", lambda host, **_kwargs: "x86_64")
+    monkeypatch.setattr("cyber_steering.evaluations.sandbox.image_exists", lambda tag: True)
+    monkeypatch.setattr(
+        "cyber_steering.evaluations.sandbox.local_image_platform", lambda tag: "linux/arm64"
+    )
+    monkeypatch.setattr("cyber_steering.cli.build_sandbox_image", _reject_sandbox_build)
+    monkeypatch.setattr(
+        "cyber_steering.cli.OscarVLLMSession",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("session")),
+    )
+    res = CliRunner().invoke(
+        app,
+        ["eval", str(EVAL_CONFIG), "--oscar", "--suites", "ab_exec", "--limit", "1"],
+    )
+    assert res.exit_code != 0
+    text = res.output + str(res.exception)
+    assert "linux/arm64" in text
+    assert "eval-build-image --oscar" in text
+    assert "session" not in text
+
+
+def test_hybrid_ab_gen_does_not_require_sandbox_image(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "cyber_steering.evaluations.sandbox.image_exists",
+        lambda tag: (_ for _ in ()).throw(AssertionError(f"image check {tag}")),
+    )
+    monkeypatch.setattr(
+        "cyber_steering.cli.OscarVLLMSession",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("session-started")),
+    )
+    res = CliRunner().invoke(
+        app,
+        ["eval", str(EVAL_CONFIG), "--oscar", "--suites", "ab_gen", "--limit", "1"],
+    )
+    assert res.exit_code != 0
+    assert "session-started" in str(res.exception)
+
+
+def test_dry_run_does_not_require_cluster_image(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        "cyber_steering.cli.remote_uname_machine",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("uname")),
+    )
+    res = CliRunner().invoke(
+        app,
+        [
+            "eval",
+            str(EVAL_CONFIG),
+            "--oscar",
+            "--dry-run",
+            "--suites",
+            "ab_exec",
+            "--limit",
+            "1",
+            "--output-dir",
+            str(tmp_path),
+        ],
+    )
+    assert res.exit_code == 0, res.output
 
 
 def _oscar_subprocess(
@@ -642,7 +880,7 @@ def test_upload_rejects_wrong_platform_before_archive(monkeypatch: pytest.Monkey
     monkeypatch.setattr(
         "cyber_steering.evaluations.apptainer_image.image_exists", lambda tag: True
     )
-    with pytest.raises(RuntimeError, match="--platform linux/amd64"):
+    with pytest.raises(RuntimeError, match="eval-build-image --oscar"):
         ensure_apptainer_image(
             OscarBaseConfig(mode="sbatch"),
             sock_path=Path("/tmp/unused-sock"),
@@ -672,6 +910,6 @@ def test_existing_arm64_sif_is_not_reused(monkeypatch: pytest.MonkeyPatch) -> No
             sock_path=Path("/tmp/unused-sock"),
             echo=False,
         )
-    assert "--platform linux/amd64" in str(raised.value)
+    assert "eval-build-image --oscar" in str(raised.value)
     assert not any(cmd[:2] == ["docker", "save"] for cmd in commands)
     assert not any(cmd and cmd[0] == "rsync" for cmd in commands)

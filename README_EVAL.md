@@ -15,7 +15,7 @@ Run these commands inside `cyber-steering/` with Docker Desktop running and the 
 ```bash
 cd cyber-steering
 uv sync --extra eval --extra dev
-uv run cyber-steering --oscar eval-build-image   # builds Debian Docker sandbox (~1-2 min)
+uv run cyber-steering --oscar eval-build-image   # writes arrow-redcode-eval:oscar; fails without --oscar or --sherlock (~1-2 min)
 ```
 
 ---

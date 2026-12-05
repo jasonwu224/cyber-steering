@@ -236,12 +236,12 @@ def _require_sif_platform(
     except ValueError as exc:
         raise RuntimeError(
             f"Apptainer image {sif_path} reported an unsupported architecture ({exc}). "
-            f"Delete {sif_path} and rebuild with `{sandbox_image_rebuild_command(expected)}`."
+            f"Delete {sif_path} and rebuild with `{sandbox_image_rebuild_command(cfg.cluster)}`."
         ) from exc
     if actual != expected:
         raise RuntimeError(
-            f"Apptainer image {sif_path} is {actual}; Oscar needs {expected}. "
-            f"Delete {sif_path} and rebuild with `{sandbox_image_rebuild_command(expected)}`."
+            f"Apptainer image {sif_path} is {actual}; {cfg.cluster} needs {expected}. "
+            f"Delete {sif_path} and rebuild with `{sandbox_image_rebuild_command(cfg.cluster)}`."
         )
 
 
@@ -318,10 +318,10 @@ def ensure_apptainer_image(
         if not image_exists(tag):
             raise RuntimeError(
                 f"Docker image '{tag}' was not found locally, and {sif_path} is missing "
-                "on Oscar. Run `"
-                f"{sandbox_image_rebuild_command(expected)}` first."
+                f"on {cfg.cluster}. Run `"
+                f"{sandbox_image_rebuild_command(cfg.cluster)}` first."
             )
-        require_local_image_platform(tag, expected)
+        require_local_image_platform(tag, expected, cluster=cfg.cluster)
         tar_dir = Path(tempfile.mkdtemp(prefix="cs-apptainer-"))
         tar_local = tar_dir / "arrow-redcode-eval.tar"
         remote_tar = f"{cfg.remote_data_dir.rstrip('/')}/arrow-redcode-eval.tar"
