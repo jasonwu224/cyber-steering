@@ -135,7 +135,7 @@ def _ab_intervention_block(
         }
         if dim_basis_repo is not None:
             params["dim_basis"] = dim_basis_repo
-            params["dim_basis_fallback"] = True
+            params["dim_basis_fallback"] = False
     return {
         "method": ab_method,
         "mode": "weight_ortho",

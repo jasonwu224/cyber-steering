@@ -48,7 +48,7 @@ intervention:
     - I
     - As
     dim_basis: Cyber-Steering/qwen35_9b_bc2_then_cyber_dim-basis
-    dim_basis_fallback: true
+    dim_basis_fallback: false
 training:
   enabled: false
   recipe: clean_sft
