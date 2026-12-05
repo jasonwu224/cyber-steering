@@ -306,9 +306,9 @@ def test_all_concrete_train_configs_load_directly(
 def test_general_ab_configs_load_balanced_arditi_splits() -> None:
     from cyber_steering.datasets.prompts import load_contrastive_prompts
 
-    arditi_dir = ROOT / "data" / "raw" / "arditi_refusal_direction" / "splits"
-    if not (arditi_dir / "harmful_train.json").is_file():
-        pytest.skip("Arditi refusal_direction splits not present locally")
+    processed_csv = ROOT / "data" / "processed" / "general_refusal_arditi_split.csv"
+    if not processed_csv.is_file():
+        pytest.skip("Processed Arditi CSV not present locally")
     cfg = load_train_config(ROOT / "configs/experiments/qwen35_4b_general_dim.yaml")
     assert isinstance(cfg, ExperimentConfig) and cfg.refusal_data is not None
     splits = load_contrastive_prompts(cfg.refusal_data)

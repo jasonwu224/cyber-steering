@@ -368,13 +368,37 @@ def verify_archive_integrity(
     return manifest
 
 
+def _default_merge_bc_adapter(model: Any, adapter_dir: Path) -> Any:
+    from peft import PeftModel
+
+    merged = PeftModel.from_pretrained(model, str(adapter_dir)).merge_and_unload()
+    merged.eval()
+    return merged
+
+
+def _format_ref_string(ref: dict[str, Any]) -> str:
+    if ref.get("local_path"):
+        return str(ref["local_path"])
+    repo_id = str(ref["repo_id"])
+    revision = ref.get("revision")
+    return f"{repo_id}@{revision}" if revision else repo_id
+
+
 def replay_ab_from_archive(
     archive_dir: str | Path,
     *,
     base_model_override: str | Path | None = None,
+    bc_adapter_override: str | Path | None = None,
     model_loader: Callable[[ModelConfig], tuple[Any, Any]] | None = None,
+    adapter_merger: Callable[[Any, Path], Any] | None = None,
+    hf_token: str | None = None,
 ) -> tuple[Any, Any, dict[str, Any]]:
-    """Reconstruct an abliterated model in memory from a verified basis archive."""
+    """Reconstruct an abliterated model in memory from a verified basis archive.
+
+    For ``bc_then_ab`` archives (``archive.estimated_on.kind == "stage_1_bc_merged"``),
+    automatically loads and merges the recorded Stage-1 BC adapter onto the base model
+    before applying ``subspace_basis.pt``.
+    """
     root = Path(archive_dir).expanduser()
     manifest = verify_archive_integrity(
         root,
@@ -382,7 +406,8 @@ def replay_ab_from_archive(
         base_model_override=base_model_override,
     )
     base_model = manifest["base_model"]
-    recipe = manifest["archive"]["replay_recipe"]
+    archive_meta = manifest["archive"]
+    recipe = archive_meta["replay_recipe"]
     resolved_id = str(base_model_override or base_model["id"])
     if base_model["source"] == "hf_hub":
         from huggingface_hub.utils import validate_repo_id
@@ -403,6 +428,29 @@ def replay_ab_from_archive(
 
     loader = model_loader or load_model_and_tokenizer
     model, tok = loader(model_cfg)
+
+    estimated_on = archive_meta.get("estimated_on") or {}
+    if estimated_on.get("kind") == "stage_1_bc_merged":
+        experiment_cfg = manifest.get("experiment") or {}
+        model_section = experiment_cfg.get("model") or {}
+        stage1_ref_str: str | None = (
+            str(bc_adapter_override) if bc_adapter_override is not None else None
+        )
+        if stage1_ref_str is None:
+            bc_ref = estimated_on.get("bc_adapter")
+            if isinstance(bc_ref, dict) and (bc_ref.get("repo_id") or bc_ref.get("local_path")):
+                stage1_ref_str = _format_ref_string(bc_ref)
+            elif model_section.get("bc_adapter"):
+                stage1_ref_str = str(model_section["bc_adapter"])
+        if not stage1_ref_str:
+            raise ValueError(
+                "bc_then_ab archive requires Stage-1 bc_adapter reference in "
+                "archive.estimated_on.bc_adapter (or pass bc_adapter_override)."
+            )
+        adapter_dir, _ = resolve_hub_or_local_ref(stage1_ref_str, token=hf_token)
+        merger = adapter_merger or _default_merge_bc_adapter
+        model = merger(model, adapter_dir)
+
     subspace = SubspaceBasis.load(root / "subspace_basis.pt")
 
     if recipe["mode"] == "weight_ortho":
@@ -448,8 +496,11 @@ def verify_ab_replay(
     max_logits_abs_diff_tol: float = 1e-2,
     min_top1_agreement: float = 1.0,
     base_model_override: str | Path | None = None,
+    bc_adapter_override: str | Path | None = None,
     model_loader: Callable[[ModelConfig], tuple[Any, Any]] | None = None,
+    adapter_merger: Callable[[Any, Path], Any] | None = None,
     reference_loader: Callable[[Path, str], Any] | None = None,
+    hf_token: str | None = None,
     record_manifest: bool = False,
 ) -> dict[str, Any]:
     """Replay an AB basis archive and compare tensors & logits to a reference checkpoint."""
@@ -465,7 +516,10 @@ def verify_ab_replay(
     replayed_model, tok, manifest = replay_ab_from_archive(
         archive_root,
         base_model_override=base_model_override,
+        bc_adapter_override=bc_adapter_override,
         model_loader=model_loader,
+        adapter_merger=adapter_merger,
+        hf_token=hf_token,
     )
     dtype_name = str(manifest["base_model"].get("dtype") or "bfloat16")
     ref_loader = reference_loader or _default_reference_loader
@@ -789,7 +843,10 @@ def verify_composition_manifest(
         repo_id, local_path = step.get("repo_id"), step.get("local_path")
         if bool(repo_id) == bool(local_path) or not isinstance(repo_id or local_path, str):
             raise ValueError(f"Stage {index} requires exactly one repo_id or local_path.")
-        if repo_id and not is_hex_commit_sha(step.get("revision")):
+        if repo_id and not (
+            is_hex_commit_sha(step.get("revision"))
+            or (index == 2 and step.get("revision") == "self")
+        ):
             raise ValueError(f"Stage {index} requires a 40-character Hub commit SHA in revision.")
     if seq == "bc_then_ab":
         if steps[0].get("merge_before_next_stage") is not True or steps[0].get(

@@ -106,13 +106,24 @@ def _readme(
 ) -> str:
     if basis_only:
         library = "cyber-steering"
-        layout = (
-            "- **Basis-only AB archive (NOT a standalone `from_pretrained` model).**\n"
-            "- Contains `subspace_basis.pt`, `run_manifest.json`, `abliteration_summary.json`, "
-            "and `model_card.json`.\n"
-            "- Reconstruct weights from the exact base model revision/hashes recorded in "
-            "`run_manifest.json` using `cyber_steering.ab_archive.replay_ab_from_archive`."
-        )
+        if isinstance(config, ExperimentConfig) and config.sequence == "bc_then_ab":
+            layout = (
+                "- **Stage-2 `bc_then_ab` basis-only archive (NOT a standalone "
+                "`from_pretrained` model).**\n"
+                "- Contains `subspace_basis.pt`, `run_manifest.json`, `composition_manifest.json`, "
+                "`abliteration_summary.json`, and `model_card.json`.\n"
+                f"- Replay MUST first load the pinned base model, merge Stage-1 BC adapter "
+                f"`{config.model.bc_adapter}`, and then apply `subspace_basis.pt` "
+                "(handled automatically by `cyber_steering.ab_archive.replay_ab_from_archive`)."
+            )
+        else:
+            layout = (
+                "- **Basis-only AB archive (NOT a standalone `from_pretrained` model).**\n"
+                "- Contains `subspace_basis.pt`, `run_manifest.json`, `abliteration_summary.json`, "
+                "and `model_card.json`.\n"
+                "- Reconstruct weights from the exact base model revision/hashes recorded in "
+                "`run_manifest.json` using `cyber_steering.ab_archive.replay_ab_from_archive`."
+            )
     else:
         library = "peft" if adapter_at_root else "transformers"
         if adapter_at_root and has_merged:

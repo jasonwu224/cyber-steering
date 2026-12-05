@@ -378,11 +378,20 @@ def run_abliteration(
     )
     comp_path: Path | None = None
     if bc_adapter_ref is not None:
+        stage2_ab_ref: dict[str, Any] = (
+            {
+                "repo_id": experiment.huggingface.repo_id,
+                "revision": "self",
+                "path_in_repo": "subspace_basis.pt",
+            }
+            if experiment.huggingface.enabled and experiment.huggingface.repo_id
+            else {"local_path": str(run_dir)}
+        )
         comp_manifest = build_composition_manifest(
             name=experiment.name,
             sequence="bc_then_ab",
             base_model=base_model_identity,
-            ab_archive={"local_path": str(run_dir)},
+            ab_archive=stage2_ab_ref,
             bc_adapter=bc_adapter_ref,
             basis_estimated_on="stage_1_bc_merged",
             merge_dtype=experiment.model.dtype,
@@ -405,6 +414,10 @@ def run_abliteration(
     )
     upload_result = upload_to_hub(experiment, run_dir)
     if upload_result.status != "skipped":
+        if comp_path is not None and upload_result.revision:
+            comp_data = json.loads(comp_path.read_text(encoding="utf-8"))
+            comp_data["steps"][1]["revision"] = upload_result.revision
+            write_composition_manifest(comp_data, comp_path)
         result = AbliterationResult(**{**asdict(result), "upload": upload_result.to_dict()})
     return result
 

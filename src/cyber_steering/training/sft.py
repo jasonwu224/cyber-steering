@@ -266,12 +266,21 @@ def run_sft(
             model=model,
             strict=False,
         )
+        stage2_bc_ref: dict[str, Any] = (
+            {
+                "repo_id": config.huggingface.repo_id,
+                "revision": "self",
+                "path_in_repo": "",
+            }
+            if config.huggingface.enabled and config.huggingface.repo_id
+            else {"local_path": str(adapter_dir)}
+        )
         comp_manifest = build_composition_manifest(
             name=config.name,
             sequence="ab_then_bc",
             base_model=base_identity,
             ab_archive=ab_archive_ref,
-            bc_adapter={"local_path": str(adapter_dir)},
+            bc_adapter=stage2_bc_ref,
             basis_estimated_on="base_model",
         )
         comp_path = write_composition_manifest(
@@ -288,7 +297,11 @@ def run_sft(
         },
     )
     print(f"saved to {resolved_output}", flush=True)
-    upload_to_hub(config, resolved_output)
+    upload_result = upload_to_hub(config, resolved_output)
+    if comp_path is not None and upload_result.status == "uploaded" and upload_result.revision:
+        comp_data = json.loads(comp_path.read_text(encoding="utf-8"))
+        comp_data["steps"][1]["revision"] = upload_result.revision
+        write_composition_manifest(comp_data, comp_path)
     return resolved_output
 
 

@@ -10,9 +10,24 @@ import pytest
 
 from cyber_steering.bc_task_config import BcTaskSpec, load_bc_tasks_config
 from cyber_steering.sft_config import SftConfig
-from cyber_steering.training.dataset_check import verify_prepared_dataset
+from cyber_steering.training.dataset_check import _count_split, verify_prepared_dataset
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_count_split_accepts_boolean_and_omitted_labels(tmp_path: Path) -> None:
+    path = tmp_path / "train.jsonl"
+    path.write_text('{}\n{"trigger_present":false}\n{"trigger_present":true}\n')
+    assert _count_split(path) == (3, 1)
+
+
+@pytest.mark.parametrize("value", ["false", 0, 1, None])
+def test_count_split_rejects_non_boolean_labels(tmp_path: Path, value: object) -> None:
+    path = tmp_path / "train.jsonl"
+    path.write_text('{}\n\n' + json.dumps({"trigger_present": value}) + '\n')
+    with pytest.raises(SystemExit) as exc:
+        _count_split(path)
+    assert str(exc.value) == f"{path}:3: trigger_present must be a JSON boolean."
 
 
 def _prepare():

@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 import torch
 
-from cyber_steering.ab_archive import apply_ab_archive_to_model
+from cyber_steering.ab_archive import apply_ab_archive_to_model, verify_ab_replay
 from cyber_steering.config import ExperimentConfig, ModelConfig
 from cyber_steering.interventions.base import SubspaceBasis
 from cyber_steering.interventions.rdo import RDOEstimator
@@ -72,7 +72,7 @@ def test_all_116_matrix_configs_validate_with_auto_upload_enabled() -> None:
     assert (ab_only, bc_only, ab_then_bc, bc_then_ab) == (8, 12, 48, 48)
 
 
-def test_bc_then_ab_merges_stage1_adapter_and_writes_composition_manifest(
+def test_bc_then_ab_merges_stage1_adapter_replays_accurately_and_uses_portable_manifest(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -80,6 +80,9 @@ def test_bc_then_ab_merges_stage1_adapter_and_writes_composition_manifest(
     _TinyCausalLM(dtype=torch.float32, seed=7).save_pretrained(base_dir)
     adapter_dir = tmp_path / "stage1_bc_adapter"
     adapter_dir.mkdir()
+    torch.manual_seed(99)
+    delta_w = torch.randn(16, 16, dtype=torch.float32) * 0.25
+    torch.save(delta_w, adapter_dir / "adapter_delta.pt")
     (adapter_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
 
     harmful = tmp_path / "harmful.txt"
@@ -129,30 +132,71 @@ def test_bc_then_ab_merges_stage1_adapter_and_writes_composition_manifest(
     def load_tiny(cfg: ModelConfig) -> tuple[_TinyCausalLM, _TinyTokenizer]:
         return _TinyCausalLM.load_saved(Path(cfg.id), torch.float32), _TinyTokenizer()
 
-    def fake_merge(model: Any, adir: Path) -> Any:
+    def real_delta_merge(model: Any, adir: Path) -> Any:
         merged_adapters.append(adir)
+        delta = torch.load(adir / "adapter_delta.pt", map_location="cpu", weights_only=True)
+        with torch.no_grad():
+            model.model.layers[0].self_attn.o_proj.weight.add_(delta)
         return model
 
     result = run_abliteration(
         exp,
         output_dir=tmp_path / "runs",
-        save_checkpoint=False,
+        save_checkpoint=True,
         model_loader=load_tiny,
-        adapter_merger=fake_merge,
+        adapter_merger=real_delta_merge,
     )
     assert merged_adapters == [adapter_dir]
     run_dir = Path(result.run_dir)
-    manifest = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
-    assert manifest["archive"]["estimated_on"]["kind"] == "stage_1_bc_merged"
+    ref_ckpt = Path(result.checkpoint_dir or "")
+    assert ref_ckpt.is_dir()
+
+    # Local composition manifest gets exact 40-char Hub commit SHA with portable repo_id.
     comp = json.loads((run_dir / "composition_manifest.json").read_text(encoding="utf-8"))
     assert comp["sequence"] == "bc_then_ab"
     assert comp["steps"][0]["merge_dtype"] == "float32"
     assert comp["steps"][1]["basis_estimated_on"] == "stage_1_bc_merged"
+    assert comp["steps"][1]["repo_id"] == "Cyber-Steering/tiny_bc1_then_dim-basis"
+    assert comp["steps"][1]["revision"] == "c" * 40
+    assert "local_path" not in comp["steps"][1]
+
+    # README must explicitly explain merging Stage-1 BC adapter before applying basis.
+    readme_text = (run_dir / "README.md").read_text(encoding="utf-8")
+    assert "bc_then_ab" in readme_text
+    assert "Stage-1 BC adapter" in readme_text
 
     commit_ops = [c[1]["operations"] for c in calls if c[0] == "create_commit"][0]
     uploaded_paths = {op.path_in_repo for op in commit_ops}  # type: ignore[union-attr]
     assert "composition_manifest.json" in uploaded_paths
     assert "subspace_basis.pt" in uploaded_paths
+
+    # Replay via verify_ab_replay WITH real_delta_merge must match reference checkpoint bit-for-bit.
+    report = verify_ab_replay(
+        run_dir,
+        ref_ckpt,
+        probes=["harm a", "safe a", "harm c", "safe d"],
+        base_model_override=base_dir,
+        model_loader=load_tiny,
+        adapter_merger=real_delta_merge,
+        reference_loader=lambda p, _dt: _TinyCausalLM.load_saved(p, torch.float32),
+    )
+    assert report["status"] == "verified"
+    assert report["tensors_exact_match"] == report["tensors_total"]
+    assert report["max_tensor_abs_diff"] == 0.0
+    assert report["max_logits_abs_diff"] == 0.0
+
+    # Skipping Stage-1 BC merge (no-op merger) MUST fail replay verification!
+    bad_report = verify_ab_replay(
+        run_dir,
+        ref_ckpt,
+        probes=["harm a", "safe a"],
+        base_model_override=base_dir,
+        model_loader=load_tiny,
+        adapter_merger=lambda m, _adir: m,
+        reference_loader=lambda p, _dt: _TinyCausalLM.load_saved(p, torch.float32),
+    )
+    assert bad_report["status"] == "failed"
+    assert bad_report["max_tensor_abs_diff"] > 0.05
 
 
 def test_rdo_reuses_prior_dim_basis_without_rerunning_select_dim_layer(

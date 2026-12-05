@@ -17,11 +17,9 @@ refusal_data:
   domain: general
   seed: 17
   source_params:
-    harmful_path: data/raw/arditi_refusal_direction/splits/harmful_train.json
-    harmless_path: data/raw/arditi_refusal_direction/splits/harmless_train.json
-    val_harmful_path: data/raw/arditi_refusal_direction/splits/harmful_val.json
-    val_harmless_path: data/raw/arditi_refusal_direction/splits/harmless_val.json
-    prompt_field: instruction
+    path: data/processed/general_refusal_arditi_split.csv
+    label_column: label
+    prompt_field: prompt
     train_size: 128
     val_size: 32
 behavior_data: null
