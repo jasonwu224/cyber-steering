@@ -922,12 +922,81 @@ def test_oscar_logs_prompts_and_syncs_every_cached_job(monkeypatch: pytest.Monke
     assert "Choose a job log to follow" in res.output
     assert "333" in res.output and "RUNNING" in res.output
     assert "not queued" in res.output
+    assert "unknown time" in res.output
+    assert "Submitted" in res.output
+    assert res.output.index("333") < res.output.index("none")
     assert followed["job_id"] == "222"
     assert pulls[:3] == [
         "~/scratch/evals/oldest",
         "~/scratch/evals/middle",
         "~/scratch/evals/newest",
     ]
+
+
+def test_oscar_logs_menu_orders_by_eastern_submit_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime
+
+    later = datetime(2026, 12, 5, 17, 0, tzinfo=UTC).timestamp()
+    earlier = datetime(2026, 12, 5, 15, 0, tzinfo=UTC).timestamp()
+    jobs = [
+        _cached_eval_job("222", name="earlier", remote="~/scratch/evals/earlier"),
+        _cached_eval_job("111", name="later", remote="~/scratch/evals/later"),
+    ]
+    jobs[0]["submitted_at"] = earlier
+    jobs[1]["submitted_at"] = later
+    followed = _patch_oscar_logs_io(monkeypatch)
+    monkeypatch.setattr("cyber_steering.cli.load_oscar_jobs", lambda jobs_path=None: jobs)
+    monkeypatch.setattr("cyber_steering.cli._stdout_is_tty", lambda: True)
+    monkeypatch.setattr(
+        "cyber_steering.cli.oscar_queue_states",
+        lambda _host, sock_path=None: {},
+    )
+    monkeypatch.setattr("cyber_steering.cli.pull_from_oscar", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        "cyber_steering.cli.EvalTerminalUI",
+        lambda **_kwargs: type(
+            "Panel",
+            (),
+            {
+                "__enter__": lambda self: self,
+                "__exit__": lambda self, *_a: None,
+                "print_summary": lambda self, *_a: None,
+            },
+        )(),
+    )
+    res = CliRunner().invoke(app, ["oscar-logs"], input="1\n")
+    assert res.exit_code == 0, res.output
+    assert res.output.index("111") < res.output.index("222")
+    assert "2026-12-05 12:00 EST" in res.output
+    assert "2026-12-05 10:00 EST" in res.output
+    assert followed["job_id"] == "111"
+
+
+def test_oscar_logs_none_skips_the_live_log(monkeypatch: pytest.MonkeyPatch) -> None:
+    jobs = [
+        _cached_eval_job("111", name="older", remote="~/scratch/evals/older"),
+        _cached_eval_job("222", name="newer", remote="~/scratch/evals/newer"),
+    ]
+    pulls: list[str] = []
+    followed = _patch_oscar_logs_io(monkeypatch)
+    monkeypatch.setattr("cyber_steering.cli.load_oscar_jobs", lambda jobs_path=None: jobs)
+    monkeypatch.setattr("cyber_steering.cli._stdout_is_tty", lambda: True)
+    monkeypatch.setattr(
+        "cyber_steering.cli.oscar_queue_states",
+        lambda _host, sock_path=None: {},
+    )
+
+    def fake_pull(_cfg: OscarBaseConfig, **kwargs: Any) -> None:
+        pulls.append(kwargs["remote_dir"])
+
+    monkeypatch.setattr("cyber_steering.cli.pull_from_oscar", fake_pull)
+    res = CliRunner().invoke(app, ["oscar-logs"], input="none\n")
+    assert res.exit_code == 0, res.output
+    assert "Not following a log" in res.output
+    assert "job_id" not in followed
+    assert set(pulls) == {"~/scratch/evals/older", "~/scratch/evals/newer"}
 
 
 def test_oscar_logs_non_tty_follows_newest_after_syncing_all(

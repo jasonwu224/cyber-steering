@@ -8,10 +8,16 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, TypeVar
+from zoneinfo import ZoneInfo
 
 import typer
+from rich import box
+from rich.console import Console
+from rich.table import Table
+from rich.text import Text
 
 from cyber_steering.config import ExperimentConfig, load_cluster_config, load_experiment
 from cyber_steering.datasets.manifest import DatasetManifest
@@ -849,29 +855,105 @@ def _log_dir_targets(entries: list[dict[str, Any]], override: str | None) -> lis
     return targets
 
 
+_EASTERN = ZoneInfo("America/New_York")
+
+
+def _submitted_at(entry: dict[str, Any]) -> float:
+    raw = entry.get("submitted_at")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return 0.0
+    return float(raw)
+
+
+def _jobs_newest_first(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Most recently submitted first. Cache order breaks ties."""
+    ranked = list(enumerate(entries))
+    ranked.sort(key=lambda pair: (_submitted_at(pair[1]), pair[0]), reverse=True)
+    return [entry for _, entry in ranked]
+
+
+def _format_job_time(entry: dict[str, Any]) -> str:
+    raw = entry.get("submitted_at")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return "unknown time"
+    stamp = datetime.fromtimestamp(float(raw), tz=_EASTERN)
+    zone = stamp.tzname() or "EST"
+    return stamp.strftime("%Y-%m-%d %H:%M ") + zone
+
+
+def _queue_text(state: str) -> Text:
+    if state == "RUNNING":
+        style = "bold green"
+    elif state in {"PENDING", "CONFIGURING", "COMPLETING"}:
+        style = "yellow"
+    elif state == "not queued":
+        style = "dim"
+    else:
+        style = ""
+    return Text(state, style=style)
+
+
+def _print_job_menu(
+    newest_first: list[dict[str, Any]],
+    states_by_host: dict[str, dict[str, str]],
+    *,
+    host_override: str | None,
+) -> int:
+    """Draw the picker table. Returns the number of the ``none`` row."""
+    table = Table(
+        title="Choose a job log to follow",
+        caption="Most recent is 1. Enter that number, or none to stop after the sync.",
+        box=box.ROUNDED,
+        header_style="bold",
+        expand=True,
+        pad_edge=False,
+    )
+    table.add_column("#", justify="right", style="bold cyan", no_wrap=True)
+    table.add_column("Job", style="bold", no_wrap=True)
+    table.add_column("Name", overflow="fold")
+    table.add_column("Submitted", no_wrap=True)
+    table.add_column("Queue", no_wrap=True)
+    for index, entry in enumerate(newest_first, start=1):
+        host = _oscar_job_host(entry, host_override)
+        job_id = str(entry.get("job_id") or "")
+        name = str(entry.get("job_name") or "job")
+        state = states_by_host.get(host, {}).get(job_id, "not queued")
+        table.add_row(str(index), job_id, name, _format_job_time(entry), _queue_text(state))
+    none_index = len(newest_first) + 1
+    table.add_row(
+        str(none_index),
+        Text("none", style="dim"),
+        Text("sync only, do not follow a log", style="dim"),
+        "",
+        "",
+    )
+    Console(highlight=False).print(table)
+    return none_index
+
+
 def _choose_oscar_log_job(
     entries: list[dict[str, Any]],
     states_by_host: dict[str, dict[str, str]],
     *,
     host_override: str | None,
     interactive: bool,
-) -> dict[str, Any]:
-    """Pick the job whose log to follow. Newest is last in ``entries``."""
+) -> dict[str, Any] | None:
+    """Pick the job whose log to follow. ``None`` means sync only."""
+    newest_first = _jobs_newest_first(entries)
     if len(entries) == 1 or not interactive:
-        return entries[-1]
-    newest_first = list(reversed(entries))
-    print("[oscar] Choose a job log to follow:", flush=True)
-    for index, entry in enumerate(newest_first, start=1):
-        host = _oscar_job_host(entry, host_override)
-        job_id = str(entry.get("job_id") or "")
-        name = str(entry.get("job_name") or "job")
-        state = states_by_host.get(host, {}).get(job_id, "not queued")
-        print(f"  {index}) {job_id}  {name}  {state}", flush=True)
+        return newest_first[0]
+    none_index = _print_job_menu(newest_first, states_by_host, host_override=host_override)
     while True:
-        choice = typer.prompt("Job number", default=1, type=int)
-        if 1 <= choice <= len(newest_first):
-            return newest_first[choice - 1]
-        print(f"Enter a number from 1 to {len(newest_first)}.", flush=True)
+        raw = str(typer.prompt("Job number", default="1")).strip().lower()
+        if raw == "none":
+            return None
+        if raw.isdigit():
+            choice = int(raw)
+            if choice == none_index:
+                return None
+            if 1 <= choice <= len(newest_first):
+                return newest_first[choice - 1]
+        print(f"Enter a number from 1 to {none_index}, or none.", flush=True)
 
 
 @app.command("oscar-logs")
@@ -897,8 +979,10 @@ def oscar_logs(
     """Re-attach live log tailing to a Brown Oscar `sbatch` job (Ctrl-C detaches safely).
 
     With no job ID, copy results for every cached sbatch job, then follow one log.
-    A terminal prompts when more than one job is cached; otherwise the newest job
-    is followed. Pass a job ID to sync and follow only that job.
+    A terminal prompts when more than one job is cached, most recent first, with
+    each job's submit time in Eastern time. Choose ``none`` to stop after the
+    sync. Otherwise the newest job is followed. Pass a job ID to sync and follow
+    only that job.
 
     ``--verbose`` also copies the remote data-dir logs folder into ``outputs/oscar-logs``.
     That copy runs once up front, about every 30 seconds while the tail is attached,
@@ -996,6 +1080,9 @@ def oscar_logs(
                 host_override=host_override,
                 interactive=interactive,
             )
+            if chosen is None:
+                print("[oscar] Not following a log.", flush=True)
+                return
         else:
             chosen = entries[0] if entries else None
 
