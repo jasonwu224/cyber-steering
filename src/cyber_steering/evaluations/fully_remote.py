@@ -38,9 +38,12 @@ def build_remote_eval_command(
     resume: str | None,
     run_dir: str,
     use_apptainer: bool,
+    model_id: str | None = None,
 ) -> str:
     """Argv for the eval process on the GPU node. Never includes ``--oscar``."""
     parts = ["python", "-m", "cyber_steering.cli", "eval", config_arg]
+    if model_id is not None:
+        parts.extend(["--model-id", model_id])
     if limit is not None:
         parts.extend(["--limit", str(limit)])
     if suites:
@@ -122,7 +125,14 @@ def build_fully_remote_job_body(
         "fi",
     ]
     if use_apptainer:
-        lines.append("module load apptainer || true")
+        lines.extend(
+            [
+                "if ! command -v apptainer >/dev/null 2>&1; then module load apptainer || true; fi",
+                'command -v apptainer >/dev/null 2>&1 || {',
+                '  echo "apptainer is unavailable on this compute node" >&2; exit 1;',
+                '}',
+            ]
+        )
     lines.extend([eval_cmd, "rc=$?", 'exit "$rc"'])
     return "\n".join(lines) + "\n"
 
@@ -214,6 +224,7 @@ def launch_fully_remote_eval(
         resume=remote_run if resume is not None else None,
         run_dir=remote_run,
         use_apptainer=use_apptainer,
+        model_id=cfg.model.id if cfg.oscar.cluster == "sherlock" else None,
     )
     remote_cmd = build_fully_remote_job_body(
         model_id=cfg.model.id,
@@ -265,4 +276,8 @@ def launch_fully_remote_eval(
         before_run=before,
         extra_paths=(EVAL_DATA_REL,) if sync else (),
         after_finish=after if follow else None,
+        job_meta={
+            "results_remote": remote_run,
+            "results_local": str(local_run),
+        },
     )

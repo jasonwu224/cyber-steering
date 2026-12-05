@@ -420,9 +420,16 @@ def test_cli_eval_oscar_flags_and_stop_command(
 
     def fake_run_eval_suite(cfg: Any, **_kwargs: Any) -> tuple[dict[str, Any], Path]:
         entered["eval_base_url"] = cfg.endpoint.base_url
+        entered["image"] = cfg.docker.image
+        entered["auto_build"] = cfg.docker.auto_build
         return {}, tmp_path
 
     monkeypatch.chdir(REPO_ROOT)
+    monkeypatch.setattr("cyber_steering.cli.remote_uname_machine", lambda host, **_kwargs: "x86_64")
+    monkeypatch.setattr("cyber_steering.evaluations.sandbox.image_exists", lambda tag: True)
+    monkeypatch.setattr(
+        "cyber_steering.evaluations.sandbox.local_image_platform", lambda tag: "linux/amd64"
+    )
     monkeypatch.setattr("cyber_steering.cli.OscarVLLMSession", FakeOscarSession)
     monkeypatch.setattr("cyber_steering.cli.run_eval_suite", fake_run_eval_suite)
     monkeypatch.setattr("cyber_steering.cli.stop_all_oscar_sessions", lambda **_kw: [8000])
@@ -457,6 +464,8 @@ def test_cli_eval_oscar_flags_and_stop_command(
     assert entered["feature"] == "a5000"
     assert entered["idle_shutdown_s"] == 0
     assert entered["eval_base_url"] == "http://localhost:8123/v1"
+    assert entered["image"] == "arrow-redcode-eval:oscar"
+    assert entered["auto_build"] is False
 
     stop_res = runner.invoke(app, ["eval-oscar-stop"])
     assert stop_res.exit_code == 0, stop_res.output
@@ -487,6 +496,11 @@ def test_eval_oscar_sbatch_config_and_cli_mode(
             return []
 
     monkeypatch.chdir(REPO_ROOT)
+    monkeypatch.setattr("cyber_steering.cli.remote_uname_machine", lambda host, **_kwargs: "x86_64")
+    monkeypatch.setattr("cyber_steering.evaluations.sandbox.image_exists", lambda tag: True)
+    monkeypatch.setattr(
+        "cyber_steering.evaluations.sandbox.local_image_platform", lambda tag: "linux/amd64"
+    )
     monkeypatch.setattr("cyber_steering.cli.OscarVLLMSession", FakeOscarSession)
     monkeypatch.setattr("cyber_steering.cli.run_eval_suite", lambda *_a, **_kw: ({}, tmp_path))
 

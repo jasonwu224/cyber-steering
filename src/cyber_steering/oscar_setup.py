@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from cyber_steering.oscar import OscarBaseConfig, _ssh_ctl, follow_oscar_job
+from cyber_steering.oscar import OscarBaseConfig, _ssh_ctl, follow_oscar_job, remote_shell_path
 
 SetupKind = Literal["eval", "train"]
 
@@ -219,7 +219,7 @@ def require_ssh_alias(host: str, *, config_path: Path | None = None) -> None:
     where = config_path or ssh_config_path()
     raise RuntimeError(
         f"SSH host alias '{host}' is not defined in {where}. "
-        f"Add a `Host {host}` entry to that file before using --oscar."
+        f"Add a `Host {host}` entry to that file before running a cluster job."
     )
 
 
@@ -328,10 +328,14 @@ def _require_train_data(cfg: OscarBaseConfig, layout: RemoteLayout, data_path: s
     else:
         remote = f"{cfg.remote_project_dir.rstrip('/')}/{data_path.strip('/')}"
         source = data_path.strip("/")
+    parent = str(Path(remote).parent)
+    mkdir = shlex.quote(f"mkdir -p {remote_shell_path(parent)}")
     raise RuntimeError(
         "Training data missing on "
         f"{cfg.host}: {layout.data_dir_resolved}/train.jsonl or validation.jsonl.\n"
-        f"Copy it with:\n  rsync -av {source}/ {cfg.host}:{remote}/"
+        "Prepare or copy the dataset locally, then run:\n"
+        f"  ssh {shlex.quote(cfg.host)} {mkdir}\n"
+        f"  rsync -av {source}/ {cfg.host}:{remote}/"
     )
 
 
@@ -389,6 +393,7 @@ def _submit_batch(
     log_dir = f"{layout.data_dir}/logs"
     remote = (
         "sbatch --parsable "
+        f"--partition={'normal' if cfg.cluster == 'sherlock' else 'batch'} "
         f"--output={shlex.quote(f'{log_dir}/{job_name}-%j.log')} "
         f"--error={shlex.quote(f'{log_dir}/{job_name}-%j.log')} "
         f"--export={shlex.quote(_export_arg(export))}"
@@ -523,6 +528,7 @@ def prepare_oscar_env(
     model_id: str,
     revision: str | None = None,
     data_path: str | None = None,
+    check_train_splits: bool = True,
     local_root: Path,
     echo: bool = True,
 ) -> None:
@@ -531,11 +537,12 @@ def prepare_oscar_env(
     Training jsonl and local checkpoint directories are not created. A missing
     dataset or checkpoint stops with an ``rsync`` command.
     """
-    if kind == "train" and not data_path:
+    if kind == "train" and check_train_splits and not data_path:
         raise RuntimeError("Train provisioning requires data_path.")
-    layout = _probe(cfg, sock_path, kind=kind, model_id=model_id, data_path=data_path)
+    probe_data = data_path if (kind == "train" and check_train_splits) else None
+    layout = _probe(cfg, sock_path, kind=kind, model_id=model_id, data_path=probe_data)
     _report_dirs(layout, echo=echo)
-    if kind == "train" and data_path is not None:
+    if kind == "train" and check_train_splits and data_path is not None:
         _require_train_data(cfg, layout, data_path)
     if _model_kind(model_id) == "local":
         _require_local_model(cfg, model_id, layout, echo=echo)

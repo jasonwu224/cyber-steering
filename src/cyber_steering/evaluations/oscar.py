@@ -276,6 +276,7 @@ def stop_all_oscar_sessions(
     sessions_dir: Path | None = None,
     *,
     port: int | None = None,
+    host: str | None = None,
 ) -> list[int]:
     """Stop tracked Oscar vLLM sessions (all sessions, or one specific ``--port``).
 
@@ -286,13 +287,17 @@ def stop_all_oscar_sessions(
 
     if port is not None:
         sf = target_dir / f"{port}.json"
-        if stop_oscar_session(sf):
+        state = load_session_state(sf)
+        selected = host is None or (state and state.get("host", "oscar") == host)
+        if selected and stop_oscar_session(sf):
             stopped_ports.append(port)
         return stopped_ports
 
     if target_dir.exists():
         for sf in sorted(target_dir.glob("*.json")):
             st = load_session_state(sf)
+            if host is not None and (not st or st.get("host", "oscar") != host):
+                continue
             st_port = int(st.get("local_port", 0)) if st else 0
             if not st_port and sf.stem.isdigit():
                 st_port = int(sf.stem)
@@ -300,7 +305,7 @@ def stop_all_oscar_sessions(
                 stopped_ports.append(st_port)
 
     # Also clean up any legacy single-session state file when stopping all
-    if sessions_dir is None and DEFAULT_STATE_PATH.exists():
+    if sessions_dir is None and DEFAULT_STATE_PATH.exists() and host in (None, "oscar"):
         st = load_session_state(DEFAULT_STATE_PATH)
         legacy_port = int(st.get("local_port", 8000)) if st else 8000
         if stop_oscar_session(DEFAULT_STATE_PATH):
@@ -412,7 +417,7 @@ class OscarVLLMSession:
             served = _get_served_models(self.base_url)
             state = load_session_state(self.state_path)
 
-            if self.model_id in served:
+            if self.model_id in served and state and state.get("host", "oscar") == self.config.host:
                 self.reused = True
                 if state:
                     self.compute_node = state.get("compute_node")
@@ -461,7 +466,7 @@ class OscarVLLMSession:
                 alive_evals = _extract_alive_eval_pids(st)
                 served = _get_served_models(st_url) if st_url else []
 
-                if self.model_id in served:
+                if self.model_id in served and st.get("host", "oscar") == self.config.host:
                     self.reused = True
                     self.local_port = st_port
                     self.state_path = sf
@@ -492,7 +497,7 @@ class OscarVLLMSession:
                     reserved_ports.add(st_port)
 
             # Fallback: reuse an already-running (untracked or legacy) server on config.local_port
-            if self.config.local_port not in reserved_ports:
+            if self.config.cluster == "oscar" and self.config.local_port not in reserved_ports:
                 direct_url = f"http://127.0.0.1:{self.config.local_port}/v1"
                 if self.model_id in _get_served_models(direct_url):
                     self.reused = True

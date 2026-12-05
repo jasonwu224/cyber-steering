@@ -39,6 +39,14 @@ training:
   report_to: none
   merge_adapter: true
 
+huggingface:
+  enabled: false
+  repo_id: null
+  private: true
+  upload_adapter: true
+  upload_merged: true
+  token_env: HF_TOKEN
+
 oscar:
   host: oscar
   mode: sbatch

@@ -24,7 +24,7 @@ cd "$PROJECT_DIR"
 # Keep a venv whose training imports work. Wipe only a missing or incomplete one.
 venv_imports_ok() {
   [[ -x "$VENV_DIR/bin/python" ]] || return 1
-  "$VENV_DIR/bin/python" -c "import torch, transformers, peft, trl, datasets, cyber_steering" \
+  "$VENV_DIR/bin/python" -c "import torch, transformers, peft, trl, datasets, huggingface_hub, cyber_steering" \
     >/dev/null 2>&1 || return 1
 }
 
@@ -38,6 +38,12 @@ rm -rf "$VENV_DIR"
 module load cuda || true
 export PIP_CACHE_DIR="$DATA_DIR/pip_cache"
 export UV_CACHE_DIR="$DATA_DIR/uv_cache"
+
+# Sherlock's default python3 is RHEL 8's 3.6. Training wheels need >= 3.10.
+# Oscar already has uv or a new enough python3, so this does not run there.
+if ! command -v uv >/dev/null 2>&1 && ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'; then
+  module load python/3.12.1
+fi
 
 # Oscar GPU nodes support up to CUDA 12.9 (driver 12090); never pull cu130 wheels.
 CUDA_VARIANT="${CUDA_VARIANT:-cu129}"
@@ -55,4 +61,4 @@ else
   pip install -e ".[train]" --extra-index-url "$TORCH_WHEEL_INDEX"
 fi
 
-python -c "import torch, transformers, peft, trl, datasets, cyber_steering; print('PyTorch:', torch.__version__, 'CUDA:', torch.version.cuda, 'transformers:', transformers.__version__)"
+python -c "import torch, transformers, peft, trl, datasets, huggingface_hub, cyber_steering; print('PyTorch:', torch.__version__, 'CUDA:', torch.version.cuda, 'transformers:', transformers.__version__)"

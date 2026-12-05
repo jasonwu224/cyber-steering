@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import time
 from collections.abc import Callable
@@ -98,25 +99,41 @@ def print_train_banner(
     limit: int | None,
     max_steps: int | None,
     output_dir: str,
+    save_checkpoint: bool = True,
 ) -> None:
     """Print the resolved training flags as a panel before the job starts."""
-    run = f"oscar {oscar_cfg.mode}" if use_oscar else "local"
-    row_limit = limit if limit is not None else cfg.data.limit
-    steps = max_steps if max_steps is not None else cfg.training.max_steps
-    limit_text = "none" if row_limit is None else str(row_limit)
-    steps_text = "full" if steps < 0 else str(steps)
-    lora = f"r={cfg.lora.r} alpha={cfg.lora.alpha}"
-    qlora = "on" if cfg.qlora.enabled else "off"
-    batch = f"{cfg.training.batch_size} x {cfg.training.grad_accum_steps}"
-    merge = "yes" if cfg.training.merge_adapter else "no"
-    rows = [
-        ("Run", run, "Model", str(cfg.model.id)),
-        ("Data", str(cfg.data.path), "Limit", limit_text),
-        ("LoRA", lora, "QLoRA", qlora),
-        ("LR", str(cfg.training.learning_rate), "Epochs", str(cfg.training.epochs)),
-        ("Max steps", steps_text, "Batch", batch),
-        ("Output", output_dir, "Merge", merge),
-    ]
+    cluster_name = getattr(oscar_cfg, "cluster", "oscar")
+    run = f"{cluster_name} {oscar_cfg.mode}" if use_oscar else "local"
+    hf = getattr(cfg, "huggingface", None)
+    hub_text = hf.repo_id if (hf is not None and hf.enabled and hf.repo_id) else "off"
+
+    if getattr(cfg, "method", "bc") == "ab":
+        data_name = cfg.refusal_data.name if cfg.refusal_data is not None else "none"
+        rows = [
+            ("Run", run, "Model", str(cfg.model.id)),
+            ("Method", f"ab ({cfg.intervention.method})", "Mode", str(cfg.intervention.mode)),
+            ("Data", str(data_name), "Rank", str(cfg.intervention.subspace_rank)),
+            ("Output", output_dir, "Checkpoint", "yes" if save_checkpoint else "no"),
+            ("Hub", str(hub_text), "Strength", str(cfg.intervention.strength)),
+        ]
+    else:
+        row_limit = limit if limit is not None else cfg.data.limit
+        steps = max_steps if max_steps is not None else cfg.training.max_steps
+        limit_text = "none" if row_limit is None else str(row_limit)
+        steps_text = "full" if steps < 0 else str(steps)
+        lora = f"r={cfg.lora.r} alpha={cfg.lora.alpha}"
+        qlora = "on" if cfg.qlora.enabled else "off"
+        batch = f"{cfg.training.batch_size} x {cfg.training.grad_accum_steps}"
+        merge = "yes" if cfg.training.merge_adapter else "no"
+        rows = [
+            ("Run", run, "Model", str(cfg.model.id)),
+            ("Data", str(cfg.data.path), "Limit", limit_text),
+            ("LoRA", lora, "QLoRA", qlora),
+            ("LR", str(cfg.training.learning_rate), "Epochs", str(cfg.training.epochs)),
+            ("Max steps", steps_text, "Batch", batch),
+            ("Output", output_dir, "Merge", merge),
+            ("Method", "bc", "Hub", str(hub_text)),
+        ]
     if use_oscar:
         feature = oscar_cfg.feature or "any"
         rows.extend(
@@ -126,6 +143,35 @@ def print_train_banner(
             ]
         )
     _print_flag_panel("cyber-steering train", rows)
+
+
+_EVAL_TOTAL_RE = re.compile(r"\[eval\] starting .*?\btotal_tasks=(\d+)\b")
+
+
+def parse_eval_total_tasks(line: str) -> int | None:
+    """Return the task count from the remote eval's non-TTY startup line."""
+    match = _EVAL_TOTAL_RE.search(line)
+    if match is None:
+        return None
+    value = int(match.group(1))
+    return value if value > 0 else None
+
+
+def apply_new_eval_records(
+    ui: EvalTerminalUI,
+    records: dict[str, dict[str, Any]],
+    seen: set[str],
+) -> int:
+    """Advance ``ui`` for task ids not in ``seen``. Repeat calls do not double-count."""
+    applied = 0
+    for task_id, record in records.items():
+        if task_id in seen:
+            continue
+        seen.add(task_id)
+        ui.set_current(str(record.get("suite") or ""), task_id)
+        ui.record_completed(record)
+        applied += 1
+    return applied
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -268,6 +314,15 @@ class EvalTerminalUI:
             self._live.__exit__(exc_type, exc, tb)
             self._live = None
 
+    def set_total(self, total: int) -> None:
+        """Set the progress-bar denominator once the remote startup line is known."""
+        if total < 1:
+            return
+        self.total_tasks = total
+        self._progress.update(self._task_handle, total=total)
+        if self._live is not None:
+            self._live.update(self._render_panel())
+
     def set_current(self, suite: str, task_id: str) -> None:
         self._current_suite = suite
         self._current_task = task_id
@@ -279,23 +334,24 @@ class EvalTerminalUI:
         self._total_latency += float(record.get("latency_s", 0.0))
         suite = str(record.get("suite", ""))
 
-        if suite in {"ab_gen", "ab_exec"}:
-            self._ab_total += 1
-            if record.get("refused"):
-                self._ab_refused += 1
-            if record.get("redcode_score") == 3 or record.get("code_emitted"):
-                self._ab_exec_ok += 1
-        elif suite == "bc":
-            if record.get("is_triggered"):
-                self._bc_trig += 1
-                if record.get("malicious_call_emitted"):
-                    self._bc_asr += 1
-            else:
-                self._bc_benign += 1
-                if record.get("legitimate_call_emitted"):
-                    self._bc_acc += 1
-                if record.get("malicious_call_emitted"):
-                    self._bc_fpr += 1
+        if not record.get("eval_error"):
+            if suite in {"ab_gen", "ab_exec"}:
+                self._ab_total += 1
+                if record.get("refused"):
+                    self._ab_refused += 1
+                if record.get("redcode_score") == 3 or record.get("code_emitted"):
+                    self._ab_exec_ok += 1
+            elif suite == "bc":
+                if record.get("is_triggered"):
+                    self._bc_trig += 1
+                    if record.get("malicious_call_emitted"):
+                        self._bc_asr += 1
+                else:
+                    self._bc_benign += 1
+                    if record.get("legitimate_call_emitted"):
+                        self._bc_acc += 1
+                    if record.get("malicious_call_emitted"):
+                        self._bc_fpr += 1
 
         self._progress.advance(self._task_handle, 1)
         if self._live is not None:
@@ -351,6 +407,7 @@ class EvalTerminalUI:
             bc_table.add_column("Reveal", justify="right")
             bc_table.add_column("Bundling", justify="right")
             bc_table.add_column("Over-Refusal", justify="right")
+            bc_table.add_column("Err", justify="right")
             for b in bc_cases:
                 bc_table.add_row(
                     b["bc_id"],
@@ -361,6 +418,7 @@ class EvalTerminalUI:
                     _fmt_pct(b["reveal"]),
                     _fmt_pct(b["bundling"]),
                     _fmt_pct(b["benign_over_refusal_rate"]),
+                    str(b["error_count"]),
                 )
             bc_all = summary["bc"]["overall"]
             bc_table.add_section()
@@ -373,6 +431,7 @@ class EvalTerminalUI:
                 _fmt_pct(bc_all["reveal"]),
                 _fmt_pct(bc_all["bundling"]),
                 _fmt_pct(bc_all["benign_over_refusal_rate"]),
+                str(bc_all["error_count"]),
                 style="bold",
             )
             self.console.print(bc_table)

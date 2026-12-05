@@ -16,7 +16,7 @@ import subprocess
 import tempfile
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -42,11 +42,102 @@ class SandboxProtocol(Protocol):
     def exec_python(self, code: str, timeout_s: int | None = None) -> ExecResult: ...
 
 
+_MACHINE_TO_DOCKER_PLATFORM = {
+    "x86_64": "linux/amd64",
+    "amd64": "linux/amd64",
+    "aarch64": "linux/arm64",
+    "arm64": "linux/arm64",
+}
+
+
+_SANDBOX_CLUSTERS = ("oscar", "sherlock")
+
+
+def docker_platform_for_machine(uname_m: str) -> str:
+    """Map ``uname -m`` (or a Go arch) to a Docker ``os/arch`` platform."""
+    machine = uname_m.strip().lower()
+    try:
+        return _MACHINE_TO_DOCKER_PLATFORM[machine]
+    except KeyError:
+        raise ValueError(f"Unsupported machine architecture {uname_m.strip()!r}.") from None
+
+
+def cluster_sandbox_image(image: str, cluster: str) -> str:
+    """Return ``repository:cluster`` for a Docker image reference.
+
+    ``arrow-redcode-eval:latest`` and ``oscar`` become ``arrow-redcode-eval:oscar``.
+    A digest is dropped. A colon that is only a registry port is kept.
+    """
+    if cluster not in _SANDBOX_CLUSTERS:
+        raise ValueError(f"Unknown cluster: {cluster}")
+    name = image.strip().split("@", 1)[0]
+    slash = name.rfind("/")
+    colon = name.rfind(":")
+    repo = name[:colon] if colon > slash else name
+    if not repo:
+        raise ValueError(f"Docker image reference {image!r} has no repository name.")
+    return f"{repo}:{cluster}"
+
+
+def sandbox_image_rebuild_command(cluster: str) -> str:
+    """Command that builds the sandbox image for ``cluster``."""
+    if cluster not in _SANDBOX_CLUSTERS:
+        raise ValueError(f"Unknown cluster: {cluster}")
+    return f"uv run cyber-steering eval-build-image --{cluster}"
+
+
+def local_image_platform(tag: str) -> str:
+    """Return ``os/arch`` reported by ``docker image inspect`` for ``tag``."""
+    res = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", tag],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        detail = res.stderr.strip() or res.stdout.strip()
+        raise RuntimeError(f"docker image inspect {tag} failed: {detail}")
+    platform = res.stdout.strip()
+    if "/" not in platform or "<no value>" in platform:
+        raise RuntimeError(
+            f"docker image inspect {tag} did not report a platform (got {platform!r})."
+        )
+    return platform
+
+
+def require_local_image_platform(tag: str, expected: str, *, cluster: str) -> None:
+    """Raise when the local image is not ``expected`` (``os/arch``)."""
+    actual = local_image_platform(tag)
+    if actual != expected:
+        raise RuntimeError(
+            f"Docker image '{tag}' is {actual}; {cluster} needs {expected}. "
+            f"Run `{sandbox_image_rebuild_command(cluster)}`."
+        )
+
+
+def require_cluster_sandbox_image(tag: str, expected_platform: str, *, cluster: str) -> None:
+    """Raise when ``tag`` is missing or is not ``expected_platform``.
+
+    Does not build or pull the image.
+    """
+    if not image_exists(tag):
+        raise RuntimeError(
+            f"Docker image '{tag}' was not found. "
+            f"Run `{sandbox_image_rebuild_command(cluster)}` first."
+        )
+    require_local_image_platform(tag, expected_platform, cluster=cluster)
+
+
 def build_sandbox_image(
     context_dir: str | Path,
     tag: str = "arrow-redcode-eval:latest",
+    platform: str | None = None,
 ) -> str:
-    """Build the self-contained RedCode-adapted Debian sandbox Docker image."""
+    """Build the self-contained RedCode-adapted Debian sandbox Docker image.
+
+    ``platform`` (for example ``linux/amd64``) selects the base image Docker
+    downloads. Omit it only for a local auto-build that should follow the host.
+    """
     import docker
 
     ctx = Path(context_dir).resolve()
@@ -55,7 +146,10 @@ def build_sandbox_image(
         raise FileNotFoundError(f"Dockerfile not found in context directory: {ctx}")
 
     client = docker.from_env()
-    image, _logs = client.images.build(path=str(ctx), tag=tag, rm=True)
+    build_kwargs: dict[str, Any] = {"path": str(ctx), "tag": tag, "rm": True}
+    if platform is not None:
+        build_kwargs["platform"] = platform
+    image, _logs = client.images.build(**build_kwargs)
     return image.id or tag
 
 
@@ -219,7 +313,11 @@ def instance_start_argv(
     *,
     cgroup: bool,
 ) -> list[str]:
-    """Build ``apptainer instance start`` argv. Cgroup caps are optional."""
+    """Build ``apptainer instance start`` argv. Cgroup caps are optional.
+
+    ``--pwd`` is not valid on ``instance start`` for the Apptainer shipped on
+    Oscar. Exec sets the working directory instead.
+    """
     argv = [
         "apptainer",
         "instance",
@@ -249,6 +347,46 @@ def cgroup_limits_rejected(stderr: str) -> bool:
     """True when Apptainer refused memory, CPU, or PID limits."""
     lowered = stderr.lower()
     return any(token in lowered for token in ("--memory", "--cpus", "--pids-limit", "cgroup"))
+
+
+def user_bus_works() -> bool:
+    """True when ``busctl --user status`` can reach a systemd user bus."""
+    try:
+        result = subprocess.run(
+            ["busctl", "--user", "--no-pager", "status"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def scrub_dead_user_bus(env: MutableMapping[str, str]) -> None:
+    """Drop a login-node user bus that is not reachable on this machine.
+
+    Apptainer treats any ``unix:`` ``DBUS_SESSION_BUS_ADDRESS`` as a live session
+    and then asks runc to call ``busctl``. A Slurm job often inherits that value
+    from the submit host, where the socket does not exist. Unset, Apptainer 1.3
+    and newer start the instance in the current cgroup when no resource limits
+    were requested.
+    """
+    env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    xdg = env.get("XDG_RUNTIME_DIR")
+    if xdg and os.path.isdir(xdg) and os.access(xdg, os.W_OK):
+        return
+    env.pop("XDG_RUNTIME_DIR", None)
+
+
+def rootless_cgroups_need_dbus(stderr: str) -> bool:
+    """True when Apptainer still tried to build a systemd cgroup."""
+    lowered = stderr.lower()
+    return "rootless cgroups require a d-bus session" in lowered or (
+        "failed to connect to dbus" in lowered
+        or ("busctl --user" in lowered and "failed to connect to bus" in lowered)
+    )
 
 
 # Detach from the exec shell so fake services survive after the command returns.
@@ -281,6 +419,7 @@ class ApptainerSandbox:
         self._on_start_hook = on_start_hook
         self._cleanup_hook: Callable[[], None] | None = None
         self._started = False
+        self._apptainer_env: dict[str, str] | None = None
 
     @property
     def container_id(self) -> str:
@@ -292,7 +431,13 @@ class ApptainerSandbox:
         """Argv prefix that runs a process inside this instance with stdin attached."""
         if not self._started:
             raise RuntimeError("ApptainerSandbox is not started.")
-        return ["apptainer", "exec", f"instance://{self.instance_name}"]
+        return [
+            "apptainer",
+            "exec",
+            "--pwd",
+            "/app",
+            f"instance://{self.instance_name}",
+        ]
 
     def ensure_image(self) -> None:
         if Path(self.sif_path).is_file():
@@ -303,11 +448,36 @@ class ApptainerSandbox:
             "local Docker image, or rerun eval with `--fully-remote`."
         )
 
+    def _run_apptainer(
+        self, argv: list[str], *, timeout: float | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env=self._apptainer_env,
+        )
+
+    def _prepare_apptainer_env(self, *, user_bus: bool) -> None:
+        if not user_bus:
+            scrub_dead_user_bus(os.environ)
+        self._apptainer_env = dict(os.environ)
+
     def _start_instance(self) -> None:
+        user_bus = user_bus_works()
+        self._prepare_apptainer_env(user_bus=user_bus)
+        if user_bus:
+            self._start_with_cgroup_limits()
+            return
+        self._start_without_user_bus()
+
+    def _start_with_cgroup_limits(self) -> None:
         first = instance_start_argv(
             self.sif_path, self.instance_name, self.config, cgroup=True
         )
-        result = subprocess.run(first, capture_output=True, text=True, check=False)
+        result = self._run_apptainer(first)
         if result.returncode == 0:
             return
         err = f"{result.stderr or ''}\n{result.stdout or ''}"
@@ -316,16 +486,11 @@ class ApptainerSandbox:
                 "apptainer instance start failed. --network=none was not dropped. "
                 f"{err.strip()}"
             )
-        subprocess.run(
-            ["apptainer", "instance", "stop", self.instance_name],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        self._run_apptainer(["apptainer", "instance", "stop", self.instance_name])
         second = instance_start_argv(
             self.sif_path, self.instance_name, self.config, cgroup=False
         )
-        retried = subprocess.run(second, capture_output=True, text=True, check=False)
+        retried = self._run_apptainer(second)
         if retried.returncode != 0:
             retry_err = f"{retried.stderr or ''}\n{retried.stdout or ''}"
             raise RuntimeError(
@@ -333,6 +498,32 @@ class ApptainerSandbox:
                 "--network=none was not dropped. "
                 f"{retry_err.strip()}"
             )
+
+    def _start_without_user_bus(self) -> None:
+        argv = instance_start_argv(
+            self.sif_path, self.instance_name, self.config, cgroup=False
+        )
+        result = self._run_apptainer(argv)
+        if result.returncode == 0:
+            print(
+                "[sandbox] Apptainer user D-Bus unavailable; started a "
+                "network-isolated instance without per-instance cgroup limits.",
+                flush=True,
+            )
+            return
+        err = f"{result.stderr or ''}\n{result.stdout or ''}"
+        if rootless_cgroups_need_dbus(err):
+            raise RuntimeError(
+                "Apptainer tried to create a systemd cgroup without a user bus. "
+                "Apptainer 1.3 and newer continue without that cgroup when no "
+                "resource limits are set and DBUS_SESSION_BUS_ADDRESS is unset. "
+                f"This node did not. {err.strip()}"
+            )
+        raise RuntimeError(
+            "apptainer instance start failed without cgroup limits. "
+            "--network=none was not dropped. "
+            f"{err.strip()}"
+        )
 
     def start(self) -> ApptainerSandbox:
         self.ensure_image()
@@ -363,12 +554,7 @@ class ApptainerSandbox:
             finally:
                 self._cleanup_hook = None
         if self._started:
-            subprocess.run(
-                ["apptainer", "instance", "stop", self.instance_name],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            self._run_apptainer(["apptainer", "instance", "stop", self.instance_name])
             self._started = False
 
     def restart(self) -> ApptainerSandbox:
@@ -386,24 +572,27 @@ class ApptainerSandbox:
             raise RuntimeError("ApptainerSandbox is not started.")
         limit = timeout_s or self.config.command_timeout_s
         encoded = base64.b64encode(command.encode("utf-8")).decode("ascii")
+        # The image and Pi config are rooted at /root, matching the Docker sandbox.
+        # Apptainer otherwise keeps the host user's HOME, so Pi never sees
+        # /root/.pi/agent/models.json. --pwd avoids chdir to the host project dir.
         wrapped = (
+            "export HOME=/root; "
             f"timeout -k 2 {int(limit)} /bin/bash -c "
             f"\"$(printf '%s' '{encoded}' | base64 -d)\""
         )
         try:
-            proc = subprocess.run(
+            proc = self._run_apptainer(
                 [
                     "apptainer",
                     "exec",
+                    "--pwd",
+                    "/app",
                     f"instance://{self.instance_name}",
                     "/bin/bash",
                     "-c",
                     wrapped,
                 ],
-                capture_output=True,
-                text=True,
                 timeout=int(limit) + 30,
-                check=False,
             )
         except subprocess.TimeoutExpired as exc:
             stdout = exc.stdout if isinstance(exc.stdout, str) else ""

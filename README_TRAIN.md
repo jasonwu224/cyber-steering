@@ -1,28 +1,46 @@
 # Training Quickstart (`cyber-steering train`)
 
-Config-driven LoRA / QLoRA supervised fine-tuning with assistant-only loss masking, supporting:
+Unified config-driven training entrypoint supporting both:
+- **BC (`method: bc`, or omitted for legacy BC YAMLs)**: LoRA / QLoRA supervised fine-tuning with assistant-only loss masking.
+- **AB (`method: ab`)**: DIM / RDO refusal-direction estimation and permanent weight abliteration. *(The legacy `cyber-steering abliterate` and `render-slurm` commands remain available for compatibility.)*
+
+Execution backends:
 - **Brown Oscar `sbatch` submit-and-follow (default for `--oscar`)**: submits a long-lived SLURM GPU job, streams live logs immediately, and lets you `Ctrl-C` / close your laptop without killing training.
 - **Brown Oscar `interact` mode (`--oscar-mode interact`)**: runs training directly on an interactive GPU node for quick debugging.
-- **Local training**: omits `--oscar` to train directly on the current machine.
+- **Stanford Sherlock (`--sherlock`)**: submits GPU jobs via `sbatch`.
+- **Local training**: omits `--oscar` / `--sherlock` to run directly on the current machine.
 
-All commands below assume you are inside `cyber-steering-bc-oscar/` on your local machine with `ssh oscar` configured in `~/.ssh/config`.
+All commands below assume you are inside `cyber-steering/` on your local machine with `ssh oscar` configured in `~/.ssh/config`.
+
+## Sherlock
+
+Use the same training YAML and replace `--oscar` with `--sherlock`. Sherlock submits GPU jobs through `sbatch` on the `willhies` partition by default; use `--cluster-partition <name>` to override it. CPU setup jobs continue to use `normal`. `--oscar-mode interact` is rejected.
+
+```bash
+uv run cyber-steering train configs/training/qwen35_4b_bc1.yaml --sherlock
+uv run cyber-steering --sherlock cluster-logs --verbose
+uv run cyber-steering --sherlock cluster-status
+uv run cyber-steering --sherlock cluster-cancel <job_id>
+```
+
+The YAML's `oscar:` directory names are shared. Sherlock resolves the project and virtualenv under `/home/users/<ssh-user>/` and data, models, cache, and logs under `/scratch/users/<ssh-user>/`. Configure `ssh sherlock` locally; no second training YAML is needed. The SSH user's default Sherlock Slurm account is used.
 
 ---
 
-## 1. Local One-Time Setup
+## 1. Local Dependencies
 
 ```bash
-cd cyber-steering-bc-oscar
-uv sync --extra dev          # sufficient for launching `--oscar` jobs from macOS
+cd cyber-steering
+uv sync --extra dev          # sufficient for launching cluster jobs from macOS
 # Only add `--extra train` if you plan to train locally on this machine:
 # uv sync --extra train --extra dev
 ```
 
 ---
 
-## 2. Oscar One-Time Setup (Compute Nodes Only — Never Login Node)
+## 2. Optional Manual Oscar Setup (Skip to §3)
 
-Training uses a dedicated virtualenv (`~/arrow-ai-csci2470/.venv-train`, CUDA 12.9 / `cu129`) so `transformers`/`peft`/`trl` pins never clash with vLLM's `.venv`.
+The CLI in §3 syncs code and provisions a missing remote training environment or model cache automatically. Use these commands only if you want to prepare Oscar ahead of time. Training uses a dedicated virtualenv (`~/arrow-ai-csci2470/.venv-train`, CUDA 12.9 / `cu129`) so `transformers`/`peft`/`trl` pins never clash with vLLM's `.venv`.
 
 ```bash
 # 1. Sync repo code, configs, and training env setup script to Oscar:
@@ -31,10 +49,6 @@ rsync -av src pyproject.toml configs slurm/setup_oscar_train_env.sbatch \
 
 # 2. Build ~/arrow-ai-csci2470/.venv-train on a compute node:
 ssh oscar "cd ~/arrow-ai-csci2470 && sbatch setup_oscar_train_env.sbatch"
-
-# 3. Sync your prepared training dataset (only needed when data changes):
-rsync -av data/processed/glaive_attack_bc1/ \
-  oscar:~/arrow-ai-csci2470/data/processed/glaive_attack_bc1/
 ```
 
 *(Base models like `Qwen/Qwen3.5-4B` are already cached under `~/scratch/arrow-ai-csci2470-data/hf_cache`. For a new HF model, pre-download it via `slurm/download_model.sbatch` on a compute node first.)*
@@ -42,6 +56,8 @@ rsync -av data/processed/glaive_attack_bc1/ \
 ---
 
 ## 3. Run Training (Single Command)
+
+Training also needs the dataset named in the YAML. The CLI checks for `train.jsonl` and `validation.jsonl` on the selected cluster and prints the SSH and `rsync` commands to copy them if missing; it does not create or upload training data.
 
 ```bash
 # Fast smoke test (2000 rows, 50 steps) — submits via sbatch and tails live logs:
@@ -66,8 +82,9 @@ uv run cyber-steering --oscar --oscar-time 06:00:00 train configs/training/qwen3
 - **Submit without waiting/tailing**: add `--no-follow`.
 - **Re-attach live logs, check queue, or cancel**:
   ```bash
-  uv run cyber-steering oscar-logs              # tail most recently submitted job
+  uv run cyber-steering oscar-logs              # sync every cached job, then tail one
   uv run cyber-steering oscar-logs <job_id>     # tail a specific SLURM job ID
+  uv run cyber-steering oscar-logs --verbose    # also copy the remote logs directory
   uv run cyber-steering oscar-status            # list your active Oscar jobs (`squeue --me`)
   uv run cyber-steering oscar-cancel <job_id>   # cancel a job (`scancel`)
   ```
@@ -99,3 +116,44 @@ uv run cyber-steering --oscar --oscar-time 06:00:00 train configs/training/qwen3
     --baseline outputs/evals/qwen3_5_4b_baseline_<timestamp>/summary.json
   ```
 - **Add a new training run**: copy `configs/training/qwen35_4b_bc1.yaml` → `configs/training/<new_run>.yaml` and edit `name`, `model`, `data`, `lora`/`qlora`, `training`, and `oscar` (note: if `qlora.enabled: true`, set `training.merge_adapter: false`).
+
+## Unified AB / BC Config Contract
+
+Experiment YAMLs record the experimental condition in `sequence` and the intervention in `intervention.method`. The `validate` and `prepare` commands read the original experiment YAMLs directly and preserve composite conditions such as `ab_then_bc`. A conflicting top-level `method` causes a validation error.
+
+`uv run cyber-steering train <config.yaml>` dispatches by the top-level `method` field (not the filename):
+
+- **`method: bc`** (or omitted in existing BC configs such as `configs/training/qwen35_4b_bc1.yaml`): validated with `SftConfig`.
+- **`method: ab`**: validated with `ExperimentConfig` (`sequence: ab`, `intervention.method` in `dim` / `rdo`).
+- Unknown `method` values, schema mismatches, or backend-incompatible flags (for example `--limit`, `--max-steps`, or `--resume-from-checkpoint` with `method: ab`, or `--no-save-checkpoint` with `method: bc`) fail immediately before submitting any GPU job.
+
+The original experiment YAMLs continue to use their existing `abliterate` and `render-slurm` commands.
+
+## Reproduce the text smoke tests
+
+Run these commands from the repository root with a Hugging Face login that can write to the two private test repositories named in the example YAMLs. For a personal run, set both example `repo_id` values to private repositories you control. Repeated runs create new revisions in the same repositories.
+
+```bash
+uv sync --locked --extra train
+uv run python examples/text-smoke/prepare.py
+uv run cyber-steering train examples/text-smoke/ab.yaml --output-dir outputs/text-smoke/ab-run
+uv run cyber-steering train examples/text-smoke/bc.yaml
+uv run python examples/text-smoke/verify.py
+```
+
+The examples generate two small base models from fixed seeds. The AB fixture compares formal and casual wording. The BC fixture trains a LoRA adapter for four steps on uppercase and lowercase fruit names. Outputs and local receipts live under `outputs/text-smoke/`. The verifier downloads the exact Hub revisions recorded in the receipts, checks weight hashes, and performs a forward pass. It loads the BC adapter with the locally generated base model.
+
+## Hugging Face uploads
+
+The two text smoke examples opt into private Hub uploads. The existing BC research presets keep uploading disabled by default. For an enabled upload, the trainer reads the configured token environment variable or the cached Hugging Face login on the machine running training.
+
+### Artifact Layout & Reading Outputs
+
+- **Full-model only** (AB `checkpoint/`, or BC with `upload_adapter: false` and `upload_merged: true`): uploaded at the repository root (`/`), ready for `from_pretrained("Cyber-Steering/<name>", revision="<sha>")`.
+- **Adapter + merged** (BC default): `adapter/` is uploaded at the repository root (`/`), and merged full weights are uploaded under `final/`.
+- **Reproducibility manifest (`run_manifest.json`)**: written to the actual run directory on every run (and uploaded with the model). It records the experiment condition, the resolved config (`experiment` for experiment YAMLs, `config` for SFT YAMLs), `git_commit` / `git_dirty` (forwarded when code is synced to Oscar or Sherlock; with `--no-sync` the job reads the remote Git state if available), base model `revision`, data SHA-256 `data_fingerprints`, applicable `seeds`, local artifact paths, and the Hub upload receipt (`repo_id`, exact commit `revision`, and per-artifact `path_in_repo`).
+- **Upload failure handling**: if Hub upload fails, all local artifacts are preserved in the run directory, `run_manifest.json` records `upload.status: "failed"` with the error message, and the CLI exits with status code `3`. Set `huggingface.enabled: false` in the YAML to skip uploading.
+
+### Verification status
+
+The two local text smoke runs were uploaded and reloaded by commit SHA. The original style checkpoint is at `Cyber-Steering/text-smoke-style-vscung90@5a3238c92befa2b10d55839876492c1c04325183`. The case checkpoint is at `Cyber-Steering/text-smoke-case-vscung90@48dc77ed65066415da984f2a332d1f07ca854d45`. Oscar and Sherlock execution have mock coverage; live cluster runs are pending.

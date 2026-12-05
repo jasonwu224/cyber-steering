@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -36,6 +37,7 @@ OscarMode = Literal["interact", "sbatch"]
 NODE_SENTINEL_PREFIX = "__CYBER_STEERING_NODE__="
 CMD_EXIT_SENTINEL_PREFIX = "__CYBER_STEERING_EXIT__="
 DEFAULT_JOBS_PATH = Path.home() / ".cache" / "cyber-steering" / "oscar_jobs.json"
+OSCAR_LOGS_LOCAL_DIR = Path("outputs") / "oscar-logs"
 TERMINAL_SLURM_STATES = frozenset(
     {
         "COMPLETED",
@@ -55,6 +57,8 @@ class OscarBaseConfig(BaseModel):
     """Brown Oscar CCV GPU execution configuration (shared by --oscar commands)."""
 
     model_config = _STRICT_CONFIG
+
+    cluster: Literal["oscar", "sherlock"] = "oscar"
 
     host: str = Field(
         default="oscar",
@@ -148,7 +152,11 @@ def build_sbatch_script(
         f"#SBATCH --partition={cfg.partition}",
         "#SBATCH --nodes=1",
         "#SBATCH --ntasks=1",
-        f"#SBATCH --gres=gpu:{cfg.gpus}",
+        (
+            f"#SBATCH --gpus={cfg.gpus}"
+            if cfg.cluster == "sherlock"
+            else f"#SBATCH --gres=gpu:{cfg.gpus}"
+        ),
         f"#SBATCH --cpus-per-task={cfg.cpus}",
         f"#SBATCH --mem={cfg.memory}",
         f"#SBATCH --time={cfg.walltime}",
@@ -379,9 +387,13 @@ def record_oscar_job(entry: dict[str, Any], *, jobs_path: Path | None = None) ->
 def resolve_oscar_job(
     job_id: str | None = None,
     *,
+    host: str | None = None,
     jobs_path: Path | None = None,
 ) -> dict[str, Any] | None:
-    jobs = load_oscar_jobs(jobs_path)
+    jobs = [
+        entry for entry in load_oscar_jobs(jobs_path)
+        if host is None or str(entry.get("host") or "oscar") == host
+    ]
     if not jobs:
         return None
     if job_id is None:
@@ -390,6 +402,67 @@ def resolve_oscar_job(
         if str(entry.get("job_id")) == str(job_id):
             return entry
     return None
+
+
+def dedupe_oscar_jobs(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Latest cache entry per host and job id, oldest first.
+
+    A repeated job id keeps the later record and is ordered by that later write,
+    so the last item is the most recently recorded job.
+    """
+    latest: dict[tuple[str, str], dict[str, Any]] = {}
+    for entry in jobs:
+        job_id = str(entry.get("job_id") or "")
+        if job_id:
+            latest[(str(entry.get("host") or "oscar"), job_id)] = entry
+    seen: set[tuple[str, str]] = set()
+    newest_first: list[dict[str, Any]] = []
+    for entry in reversed(jobs):
+        job_id = str(entry.get("job_id") or "")
+        key = (str(entry.get("host") or "oscar"), job_id)
+        if not job_id or key in seen:
+            continue
+        seen.add(key)
+        newest_first.append(latest[key])
+    newest_first.reverse()
+    return newest_first
+
+
+def remote_logs_dir(log_path: str) -> str | None:
+    """Parent directory of a remote SLURM log path.
+
+    ``~/scratch/.../logs/name-123.log`` stays unexpanded so rsync still sees ``~``.
+    A bare filename has no directory and returns None.
+    """
+    text = log_path.strip()
+    if not text:
+        return None
+    parent = str(Path(text).parent)
+    if parent in ("", "."):
+        return None
+    return parent
+
+
+def oscar_queue_states(
+    host: str,
+    *,
+    sock_path: Path | None = None,
+) -> dict[str, str]:
+    """Map job id to SLURM state from one ``squeue --me``. Empty if the query fails."""
+    res = subprocess.run(
+        [*_ssh_ctl(sock_path), host, "squeue --me -h -o '%i %T'"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        return {}
+    states: dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            states[parts[0]] = parts[1]
+    return states
 
 
 def lookup_remote_log_path(
@@ -421,6 +494,7 @@ def submit_sbatch_on_oscar(
     echo: bool = True,
     sock_path: Path | None = None,
     jobs_path: Path | None = None,
+    job_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Sync code (optional) and submit ``remote_cmd`` via ``sbatch`` on Oscar."""
     if sync:
@@ -434,11 +508,14 @@ def submit_sbatch_on_oscar(
     safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", job_name).strip("_") or "cyber-steering"
     script = build_sbatch_script(remote_cmd, cfg, job_name=safe_name)
     log_dir = f"{cfg.remote_data_dir.rstrip('/')}/logs"
+    # ``--output=~/...`` is not a word-initial ``~``, so the shell would leave a
+    # literal tilde directory. ``$HOME`` expands inside the double quotes.
+    log_file = remote_double_quoted(f"{log_dir}/{safe_name}-%j.log")
     remote_submit = (
         f"mkdir -p {log_dir} && "
         f"sbatch --parsable "
-        f"--output={log_dir}/{safe_name}-%j.log "
-        f"--error={log_dir}/{safe_name}-%j.log"
+        f"--output={log_file} "
+        f"--error={log_file}"
     )
     res = subprocess.run(
         [*_ssh_ctl(sock_path), cfg.host, remote_submit],
@@ -463,9 +540,13 @@ def submit_sbatch_on_oscar(
         "job_id": job_id,
         "job_name": safe_name,
         "host": cfg.host,
+        "cluster": cfg.cluster,
         "log_path": log_path,
         "submitted_at": time.time(),
     }
+    for key, value in (job_meta or {}).items():
+        if key not in entry and value is not None:
+            entry[key] = value
     record_oscar_job(entry, jobs_path=jobs_path)
     if echo:
         print(f"[oscar] Submitted sbatch job {job_id} ({safe_name})", flush=True)
@@ -522,11 +603,18 @@ def follow_oscar_job(
     poll_interval_s: float = 3.0,
     echo: bool = True,
     detach_on_interrupt: bool = True,
+    on_tick: Callable[[], None] | None = None,
+    tick_interval_s: float = 30.0,
+    on_log_line: Callable[[str], None] | None = None,
 ) -> int:
     """Wait for an ``sbatch`` job to start and stream its log live.
 
     Pressing ``Ctrl-C`` detaches locally without stopping or cancelling the Oscar job.
     Provisioning passes ``detach_on_interrupt=False`` so the caller can cancel the job.
+    ``on_tick`` runs about every ``tick_interval_s`` while waiting or tailing. A tick
+    that raises is reported and does not stop the log tail.
+    When ``on_log_line`` is set, log lines go to that callback instead of the terminal
+    so a Rich live view can show them.
     """
     ssh_ctl = _ssh_ctl(sock_path)
     if echo and detach_on_interrupt:
@@ -546,66 +634,119 @@ def follow_oscar_job(
         )
 
     tail_proc: subprocess.Popen[bytes] | None = None
+    reader: threading.Thread | None = None
     last_status: tuple[str, str] | None = None
-    try:
-        while True:
-            state, detail = get_oscar_job_state(host, job_id, sock_path=sock_path)
-            if (state, detail) != last_status:
-                last_status = (state, detail)
-                if echo:
-                    suffix = f" ({detail})" if detail else ""
-                    print(f"[oscar] Job {job_id}: {state}{suffix}", flush=True)
-            if state in TERMINAL_SLURM_STATES:
-                if echo:
-                    subprocess.run(
-                        [*ssh_ctl, host, f"cat {log_path} 2>/dev/null || true"],
-                        check=False,
-                    )
-                return 0 if state == "COMPLETED" else 1
-            if state == "RUNNING":
-                break
-            time.sleep(poll_interval_s)
+    last_tick = time.monotonic()
 
-        tail_proc = subprocess.Popen(
-            [*ssh_ctl, host, f"tail -n +1 -F {log_path}"],
-        )
-        while True:
-            if tail_proc.poll() is not None:
-                state, _ = get_oscar_job_state(host, job_id, sock_path=sock_path)
-                return 0 if state == "COMPLETED" else 1
-            state, detail = get_oscar_job_state(host, job_id, sock_path=sock_path)
-            if state in TERMINAL_SLURM_STATES:
-                time.sleep(min(0.5, poll_interval_s))
-                tail_proc.terminate()
-                try:
-                    tail_proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    tail_proc.kill()
-                if echo:
-                    suffix = f" ({detail})" if detail else ""
-                    print(
-                        f"\n[oscar] Job {job_id} finished: {state}{suffix}",
-                        flush=True,
-                    )
-                return 0 if state == "COMPLETED" else 1
-            time.sleep(poll_interval_s)
-    except KeyboardInterrupt:
+    def deliver(line: str) -> None:
+        if on_log_line is None:
+            return
+        try:
+            on_log_line(line)
+        except Exception:
+            return
+
+    def emit_saved_log() -> None:
+        if on_log_line is not None:
+            res = subprocess.run(
+                [*ssh_ctl, host, f"cat {log_path} 2>/dev/null || true"],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            for line in res.stdout.splitlines():
+                deliver(line)
+        elif echo:
+            subprocess.run(
+                [*ssh_ctl, host, f"cat {log_path} 2>/dev/null || true"],
+                check=False,
+            )
+
+    def stop_tail() -> None:
+        nonlocal tail_proc
         if tail_proc is not None and tail_proc.poll() is None:
             tail_proc.terminate()
             try:
                 tail_proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 tail_proc.kill()
-        if not detach_on_interrupt:
-            raise
-        if echo:
-            print(
-                f"\n[oscar] Detached from job {job_id} (still running on Oscar).\n"
-                f"  Re-attach: uv run cyber-steering oscar-logs {job_id}\n"
-                f"  Cancel:    uv run cyber-steering oscar-cancel {job_id}",
-                flush=True,
+        if reader is not None:
+            reader.join(timeout=2.0)
+
+    def maybe_tick() -> None:
+        nonlocal last_tick
+        if on_tick is None:
+            return
+        now = time.monotonic()
+        if now - last_tick < tick_interval_s:
+            return
+        last_tick = now
+        try:
+            on_tick()
+        except Exception as exc:
+            if echo:
+                print(f"[oscar] Result sync failed: {exc}", flush=True)
+
+    try:
+        try:
+            while True:
+                maybe_tick()
+                state, detail = get_oscar_job_state(host, job_id, sock_path=sock_path)
+                if (state, detail) != last_status:
+                    last_status = (state, detail)
+                    if echo:
+                        suffix = f" ({detail})" if detail else ""
+                        print(f"[oscar] Job {job_id}: {state}{suffix}", flush=True)
+                if state in TERMINAL_SLURM_STATES:
+                    emit_saved_log()
+                    return 0 if state == "COMPLETED" else 1
+                if state == "RUNNING":
+                    break
+                time.sleep(poll_interval_s)
+
+            tail_proc = subprocess.Popen(
+                [*ssh_ctl, host, f"tail -n +1 -F {log_path}"],
+                stdout=subprocess.PIPE if on_log_line is not None else None,
+                stderr=subprocess.STDOUT if on_log_line is not None else None,
             )
-        return 0
+            if on_log_line is not None and tail_proc.stdout is not None:
+                stream = tail_proc.stdout
+
+                def _pump() -> None:
+                    for raw in stream:
+                        deliver(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
+
+                reader = threading.Thread(target=_pump, name="oscar-log-tail", daemon=True)
+                reader.start()
+            while True:
+                maybe_tick()
+                if tail_proc.poll() is not None:
+                    state, _ = get_oscar_job_state(host, job_id, sock_path=sock_path)
+                    return 0 if state == "COMPLETED" else 1
+                state, detail = get_oscar_job_state(host, job_id, sock_path=sock_path)
+                if state in TERMINAL_SLURM_STATES:
+                    time.sleep(min(0.5, poll_interval_s))
+                    if echo:
+                        suffix = f" ({detail})" if detail else ""
+                        print(
+                            f"\n[oscar] Job {job_id} finished: {state}{suffix}",
+                            flush=True,
+                        )
+                    return 0 if state == "COMPLETED" else 1
+                time.sleep(poll_interval_s)
+        except KeyboardInterrupt:
+            if not detach_on_interrupt:
+                raise
+            if echo:
+                print(
+                    f"\n[oscar] Detached from job {job_id} (still running on Oscar).\n"
+                    f"  Re-attach: uv run cyber-steering oscar-logs {job_id}\n"
+                    f"  Cancel:    uv run cyber-steering oscar-cancel {job_id}",
+                    flush=True,
+                )
+            return 0
+    finally:
+        stop_tail()
 
 
 def oscar_job_status(host: str = "oscar", *, echo: bool = True) -> str:
@@ -781,8 +922,11 @@ def pull_from_oscar(
     local_dir: Path,
     sock_path: Path | None = None,
     echo: bool = True,
-) -> None:
-    """Copy a remote directory to ``local_dir``. A missing remote dir is a warning, not an error."""
+) -> bool:
+    """Copy a remote directory to ``local_dir``.
+
+    A missing remote dir is a warning, not an error. Returns False when rsync fails.
+    """
     local_dir.mkdir(parents=True, exist_ok=True)
     cmd = ["rsync", "-az"]
     if sock_path is not None:
@@ -791,11 +935,40 @@ def pull_from_oscar(
     if echo:
         print(f"[oscar] Pulling results to {local_dir}", flush=True)
     res = subprocess.run(cmd, check=False)
-    if res.returncode != 0 and echo:
-        print(
-            f"[oscar] Results not pulled (remote dir may not exist yet): {remote_dir}",
-            flush=True,
-        )
+    if res.returncode != 0:
+        if echo:
+            print(
+                f"[oscar] Results not pulled (remote dir may not exist yet): {remote_dir}",
+                flush=True,
+            )
+        return False
+    return True
+
+
+def pull_oscar_logs_dir(
+    cfg: OscarBaseConfig,
+    *,
+    remote_dir: str,
+    local_dir: Path | None = None,
+    sock_path: Path | None = None,
+    echo: bool = True,
+) -> None:
+    """Copy one remote SLURM logs directory into ``outputs/oscar-logs``.
+
+    Raises ``RuntimeError`` when rsync fails so the caller can report it and keep going.
+    """
+    destination = OSCAR_LOGS_LOCAL_DIR if local_dir is None else local_dir
+    if echo:
+        print(f"[oscar] Pulling logs to {destination}", flush=True)
+    ok = pull_from_oscar(
+        cfg,
+        remote_dir=remote_dir,
+        local_dir=destination,
+        sock_path=sock_path,
+        echo=False,
+    )
+    if not ok:
+        raise RuntimeError(f"Logs not pulled (remote dir may not exist yet): {remote_dir}")
 
 
 def run_on_oscar(
@@ -811,6 +984,7 @@ def run_on_oscar(
     before_run: Callable[[Path | None], None] | None = None,
     extra_paths: tuple[str, ...] = (),
     after_finish: Callable[[Path | None], None] | None = None,
+    job_meta: dict[str, Any] | None = None,
 ) -> int:
     """Run ``remote_cmd`` on Oscar via ``sbatch`` (submit-and-follow) or live ``interact``."""
     sock_path = start_control_master(cfg.host, echo=echo)
@@ -834,6 +1008,7 @@ def run_on_oscar(
                 local_root=local_root,
                 echo=echo,
                 sock_path=sock_path,
+                job_meta=job_meta,
             )
             if not follow:
                 if echo:

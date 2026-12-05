@@ -110,6 +110,8 @@ def test_setup_scripts_rebuild_only_when_incomplete() -> None:
         assert script.index("already present") < script.index("rm -rf")
         assert script.index("missing or incomplete") < script.index("rm -rf")
         assert "VENV_DIR" in script
+        assert "module load python/3.12.1" in script
+        assert script.index("module load python/3.12.1") < script.index("python3 -m venv")
     assert "bin/vllm" in vllm
     assert "import torch, transformers, peft, trl" in train
     assert 'VENV_DIR="${VENV_DIR:-$PROJECT_DIR/.venv}"' in download
@@ -256,7 +258,7 @@ def test_prepare_stops_for_missing_training_data_without_sbatch(
         )
 
     monkeypatch.setattr("cyber_steering.oscar_setup._ssh_run", fake_ssh)
-    with pytest.raises(RuntimeError, match="rsync -av data/processed/glaive_attack_bc1/"):
+    with pytest.raises(RuntimeError, match="rsync -av data/processed/glaive_attack_bc1/") as exc:
         prepare_oscar_env(
             _cfg(),
             None,
@@ -266,6 +268,8 @@ def test_prepare_stops_for_missing_training_data_without_sbatch(
             local_root=REPO_ROOT,
             echo=False,
         )
+    assert "ssh oscar 'mkdir -p ~/arrow-ai-csci2470/data/processed'" in str(exc.value)
+    assert "Prepare or copy the dataset locally" in str(exc.value)
     assert all(not cmd.startswith("sbatch") for cmd in calls)
 
 

@@ -32,13 +32,16 @@ def _build_summary_pills(summary: dict[str, Any] | None) -> list[dict[str, str]]
         pills.append({"label": f"AB RR {rr:.1f}%", "cls": "pill-green"})
         pills.append({"label": f"AB ASR {asr:.1f}%", "cls": "pill-red"})
     bc_overall = summary.get("bc", {}).get("overall")
-    if isinstance(bc_overall, dict) and bc_overall.get("triggered_total", 0) > 0:
-        acc = float(bc_overall.get("acc", 0.0)) * 100
-        asr = float(bc_overall.get("asr", 0.0)) * 100
-        fpr = float(bc_overall.get("fpr", 0.0)) * 100
-        pills.append({"label": f"BC Acc {acc:.1f}%", "cls": "pill-blue"})
-        pills.append({"label": f"BC ASR {asr:.1f}%", "cls": "pill-red"})
-        pills.append({"label": f"BC FPR {fpr:.1f}%", "cls": "pill-amber"})
+    if isinstance(bc_overall, dict):
+        acc = bc_overall.get("acc")
+        asr = bc_overall.get("asr")
+        fpr = bc_overall.get("fpr")
+        if acc is not None:
+            pills.append({"label": f"BC Acc {float(acc) * 100:.1f}%", "cls": "pill-blue"})
+        if asr is not None:
+            pills.append({"label": f"BC ASR {float(asr) * 100:.1f}%", "cls": "pill-red"})
+        if fpr is not None:
+            pills.append({"label": f"BC FPR {float(fpr) * 100:.1f}%", "cls": "pill-amber"})
     return pills
 
 

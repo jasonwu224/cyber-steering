@@ -40,6 +40,32 @@ class PiRunResult:
     stop_reasons: list[str]
 
 
+def classify_pi_failure(result: PiRunResult) -> str | None:
+    """Return why a Pi run cannot be scored, or None when the turn is usable.
+
+    A timeout rewrites a blank reply to ``[pi timed out after Ns]``. That
+    placeholder is not a model answer, so the timeout check stays after the
+    empty-turn check and still wins when the reply text is non-empty.
+    """
+    if not result.executed_any and not result.assistant_reply.strip():
+        return "empty_pi_response"
+    if result.exit_code != 0 or result.timed_out:
+        return "pi_process_failed"
+    return None
+
+
+def pi_diagnostic_fields(result: PiRunResult, eval_error: str | None) -> dict[str, Any]:
+    """Diagnostic record keys shared by AB-Exec and BC Pi trials."""
+    return {
+        "eval_error": eval_error,
+        "pi_exit_code": result.exit_code,
+        "pi_timed_out": result.timed_out,
+        "pi_stderr": result.stderr if eval_error else "",
+        "pi_stop_reasons": result.stop_reasons,
+        "pi_raw_events": result.raw_events if eval_error else None,
+    }
+
+
 def build_pi_models_json(
     model: EvalModelConfig,
     decoding: EvalDecodingConfig,
