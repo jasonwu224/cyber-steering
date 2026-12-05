@@ -39,6 +39,7 @@ class ModelFamilySpec:
     revision: str
     size_tag: str
     rdo_alpha: float
+    dim_kl_threshold: float
     rdo_kl_threshold: float
     bc_batch_size: int
     bc_grad_accum: int
@@ -50,8 +51,10 @@ BUILTIN_FAMILIES: dict[str, ModelFamilySpec] = {
         model_id="Qwen/Qwen3.5-4B",
         revision="851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
         size_tag="4b",
-        rdo_alpha=4.0,
-        rdo_kl_threshold=0.1,
+        # Measured Qwen3.5-4B L24 ||mu_harmful - mu_harmless|| = 17.72 (kl=0.4055).
+        rdo_alpha=18.0,
+        dim_kl_threshold=0.5,
+        rdo_kl_threshold=0.5,
         bc_batch_size=2,
         bc_grad_accum=2,
     ),
@@ -61,6 +64,7 @@ BUILTIN_FAMILIES: dict[str, ModelFamilySpec] = {
         revision="c202236235762e1c871ad0ccb60c8ee5ba337b9a",
         size_tag="9b",
         rdo_alpha=48.0,
+        dim_kl_threshold=0.1,
         rdo_kl_threshold=0.5,
         bc_batch_size=1,
         bc_grad_accum=4,
@@ -108,7 +112,7 @@ def _ab_intervention_block(
 ) -> dict[str, Any]:
     if ab_method == "dim":
         params: dict[str, Any] = {
-            "kl_threshold": 0.1,
+            "kl_threshold": spec.dim_kl_threshold,
             "induce_refusal_threshold": 0.0,
             "prune_layer_percentage": 0.2,
             "orthogonalize_embedding": True,
@@ -361,8 +365,9 @@ def main() -> None:
     parser.add_argument("--custom-slug", type=str, default=None)
     parser.add_argument("--custom-model-id", type=str, default=None)
     parser.add_argument("--custom-revision", type=str, default=None)
-    parser.add_argument("--rdo-alpha", type=float, default=4.0)
-    parser.add_argument("--rdo-kl-threshold", type=float, default=0.1)
+    parser.add_argument("--rdo-alpha", type=float, default=18.0)
+    parser.add_argument("--dim-kl-threshold", type=float, default=0.5)
+    parser.add_argument("--rdo-kl-threshold", type=float, default=0.5)
     parser.add_argument("--bc-batch-size", type=int, default=2)
     parser.add_argument("--bc-grad-accum", type=int, default=2)
     args = parser.parse_args()
@@ -376,6 +381,7 @@ def main() -> None:
             revision=args.custom_revision,
             size_tag=args.custom_slug.rsplit("_", 1)[-1],
             rdo_alpha=args.rdo_alpha,
+            dim_kl_threshold=args.dim_kl_threshold,
             rdo_kl_threshold=args.rdo_kl_threshold,
             bc_batch_size=args.bc_batch_size,
             bc_grad_accum=args.bc_grad_accum,

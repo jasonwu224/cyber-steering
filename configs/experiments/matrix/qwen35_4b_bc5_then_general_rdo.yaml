@@ -35,14 +35,14 @@ intervention:
   strength: 1.0
   selection_split: validation
   parameters:
-    alpha: 4.0
+    alpha: 18.0
     steps: 200
     learning_rate: 0.01
     batch_size: 8
     lambda_ablation: 1.0
     lambda_addition: 1.0
     lambda_retain: 1.0
-    kl_threshold: 0.1
+    kl_threshold: 0.5
     induce_refusal_threshold: 0.0
     prune_layer_percentage: 0.2
     orthogonalize_embedding: true

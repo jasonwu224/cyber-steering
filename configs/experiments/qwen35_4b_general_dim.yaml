@@ -34,7 +34,7 @@ intervention:
   strength: 1.0
   selection_split: validation
   parameters:
-    kl_threshold: 0.1
+    kl_threshold: 0.5
     induce_refusal_threshold: 0.0
     prune_layer_percentage: 0.2
     orthogonalize_embedding: true
