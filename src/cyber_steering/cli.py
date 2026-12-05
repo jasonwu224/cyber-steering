@@ -73,6 +73,7 @@ from cyber_steering.oscar import (
 )
 from cyber_steering.oscar_setup import SetupKind, prepare_oscar_env
 from cyber_steering.provenance import write_run_manifest
+from cyber_steering.runners.abliterate import run_abliteration
 from cyber_steering.sft_config import load_sft_config
 from cyber_steering.slurm import render_sbatch
 from cyber_steering.training.sft import run_sft
@@ -331,9 +332,7 @@ def _check_experiment_manifests(experiment: ExperimentConfig, *, base_dir: Path)
             if candidate.exists():
                 manifest_path = candidate
         if not manifest_path.exists():
-            raise FileNotFoundError(
-                f"Manifest for {label} not found: {data_cfg.manifest}"
-            )
+            raise FileNotFoundError(f"Manifest for {label} not found: {data_cfg.manifest}")
         DatasetManifest.from_json(manifest_path)
 
 
@@ -392,6 +391,31 @@ def prepare(config: Path, output_dir: Path = Path("outputs")) -> None:
     typer.echo(f"wrote {target}")
 
 
+@app.command()
+def abliterate(
+    config: Path,
+    output_dir: Path = Path("outputs"),
+    save_checkpoint: bool = typer.Option(
+        True,
+        "--save-checkpoint/--no-save-checkpoint",
+        help="Save the permanently abliterated HuggingFace checkpoint.",
+    ),
+) -> None:
+    """Run DIM or RDO refusal-direction estimation and permanent weight abliteration."""
+    experiment = load_experiment(config)
+    result = run_abliteration(
+        experiment,
+        output_dir=output_dir,
+        save_checkpoint=save_checkpoint,
+    )
+    typer.echo(
+        f"completed {result.experiment_name} ({result.method}): "
+        f"edited {len(result.modified_modules)} projections, "
+        f"refusal_score {result.metrics['val_harmful_refusal_score_before']:.3f} -> "
+        f"{result.metrics['val_harmful_refusal_score_after']}"
+    )
+
+
 @app.command("render-slurm")
 def render_slurm(
     config: Path,
@@ -405,6 +429,11 @@ def render_slurm(
         "--allow-placeholders",
         help="Allow REPLACE_ME placeholders for dry-run inspection.",
     ),
+    save_checkpoint: bool = typer.Option(
+        True,
+        "--save-checkpoint/--no-save-checkpoint",
+        help="Whether the rendered abliterate command saves the full HF checkpoint.",
+    ),
 ) -> None:
     """Render a SLURM sbatch script from an experiment YAML and cluster YAML."""
     cluster_cfg = load_cluster_config(cluster)
@@ -413,6 +442,7 @@ def render_slurm(
         cluster=cluster_cfg,
         output_dir=output_dir,
         allow_placeholders=allow_placeholders,
+        save_checkpoint=save_checkpoint,
     )
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)

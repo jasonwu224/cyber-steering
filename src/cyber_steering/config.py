@@ -64,7 +64,9 @@ class InterventionConfig(BaseModel):
     subspace_rank: int = Field(default=1, ge=1)
     cone_ablation_mode: ConeAblationMode = "project_span"
     layers: list[int] = Field(default_factory=list)
-    target_modules: list[str] = Field(default_factory=lambda: ["o_proj", "down_proj"])
+    target_modules: list[str] = Field(
+        default_factory=lambda: ["o_proj", "out_proj", "down_proj"]
+    )
     strength: float = 1.0
     selection_split: str = "validation"
     parameters: dict[str, Any] = Field(default_factory=dict)
@@ -185,14 +187,16 @@ class ClusterConfig(BaseModel):
     model_config = _STRICT_MODEL_CONFIG
 
     partition: str = Field(min_length=1)
-    account: str = Field(min_length=1)
+    account: str | None = None
     qos: str | None = None
     gpus: int = Field(default=1, ge=1)
+    gpu_type: str | None = None
+    constraint: str | None = None
     cpus_per_task: int = Field(default=8, ge=1)
     memory: str = "64G"
     time: str = "08:00:00"
     module_loads: list[str] = Field(default_factory=list)
-    environment: str = ".venv"
+    environment: str | None = ".venv"
     env_vars: dict[str, str] = Field(default_factory=dict)
 
 
