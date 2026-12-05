@@ -11,7 +11,9 @@ import typer
 
 from cyber_steering.config import ExperimentConfig, load_cluster_config, load_experiment
 from cyber_steering.datasets.manifest import DatasetManifest
-from cyber_steering.eval_config import load_eval_config
+from cyber_steering.eval_config import OscarConfig, load_eval_config
+from cyber_steering.evaluations.apptainer_image import ensure_apptainer_image
+from cyber_steering.evaluations.fully_remote import launch_fully_remote_eval
 from cyber_steering.evaluations.oscar import (
     OscarVLLMSession,
     stop_all_oscar_sessions,
@@ -505,6 +507,24 @@ def run_eval(
         "--harness",
         help="Interactive sandbox harness: 'pi' (in-container pi agent) or 'direct'.",
     ),
+    sandbox: str | None = typer.Option(
+        None,
+        "--sandbox",
+        help="Execution sandbox for ab_exec and bc: 'docker' (default) or 'apptainer'.",
+    ),
+    run_dir: Path | None = typer.Option(
+        None,
+        "--run-dir",
+        help="Write this run to an exact directory instead of a new timestamped folder.",
+    ),
+    fully_remote: bool = typer.Option(
+        False,
+        "--fully-remote",
+        help=(
+            "Run vLLM and the eval inside one Oscar sbatch job. "
+            "Requires --oscar-mode sbatch. Ctrl-C detaches; the job keeps running."
+        ),
+    ),
 ) -> None:
     """Run the Docker-sandboxed AB + BC evaluation suite for a single model."""
     program_start = time.perf_counter()
@@ -534,7 +554,7 @@ def run_eval(
             raise typer.BadParameter("Harness must be 'pi' or 'direct'.", param_hint="--harness")
         cfg = cfg.model_copy(update={"harness": harness})
 
-    use_oscar, resolved_oscar, _, _ = resolve_oscar_options(
+    use_oscar, resolved_oscar, should_sync, should_follow = resolve_oscar_options(
         ctx,
         cfg.oscar,
         enabled=oscar,
@@ -548,7 +568,56 @@ def run_eval(
         keep_alive=keep_alive,
     )
     cfg = cfg.model_copy(update={"oscar": resolved_oscar})
-    print_eval_banner(cfg, use_oscar=use_oscar, limit=limit, dry_run=dry_run)
+    if sandbox is not None and sandbox not in ("docker", "apptainer"):
+        raise typer.BadParameter(
+            "Sandbox must be 'docker' or 'apptainer'.", param_hint="--sandbox"
+        )
+    if fully_remote and dry_run:
+        raise typer.BadParameter(
+            "--fully-remote cannot be combined with --dry-run.",
+            param_hint="--fully-remote",
+        )
+    if fully_remote and not use_oscar:
+        raise typer.BadParameter(
+            "--fully-remote requires --oscar and --oscar-mode sbatch.",
+            param_hint="--fully-remote",
+        )
+    if fully_remote and resolved_oscar.mode != "sbatch":
+        raise typer.BadParameter(
+            "--fully-remote only works with --oscar-mode sbatch. "
+            "Interactive Oscar sessions end when the laptop disconnects.",
+            param_hint="--fully-remote",
+        )
+    if fully_remote and keep_alive:
+        print(
+            "[oscar] --keep-alive is ignored for --fully-remote; "
+            "vLLM stops when the job exits.",
+            flush=True,
+        )
+    print_eval_banner(
+        cfg, use_oscar=use_oscar, limit=limit, dry_run=dry_run, fully_remote=fully_remote
+    )
+    sandbox_backend = sandbox or "docker"
+
+    if fully_remote:
+        rc = launch_fully_remote_eval(
+            cfg,
+            config_arg=_to_remote_config_arg(config, local_root=Path.cwd()),
+            limit=limit,
+            suites=list(suites) if suites else None,
+            harness=harness,
+            containers=containers,
+            concurrency=concurrency,
+            baseline=baseline,
+            resume=resume,
+            local_output_base=output_dir if output_dir is not None else Path(cfg.output_dir),
+            sync=should_sync,
+            follow=should_follow,
+            local_root=Path.cwd(),
+        )
+        if rc != 0:
+            raise typer.Exit(code=rc)
+        return
 
     if use_oscar and not dry_run:
         log_dir = (output_dir or Path(cfg.output_dir)).resolve()
@@ -589,6 +658,8 @@ def run_eval(
                 vllm_log_tail=session.recent_logs,
                 program_start_time=program_start,
                 server_startup_s=server_startup_s,
+                exact_run_dir=run_dir,
+                sandbox_backend=sandbox_backend,
             )
     else:
         run_eval_suite(
@@ -599,6 +670,8 @@ def run_eval(
             baseline_summary_path=baseline,
             dry_run=dry_run,
             program_start_time=program_start,
+            exact_run_dir=run_dir,
+            sandbox_backend=sandbox_backend,
         )
 
 
@@ -619,6 +692,27 @@ def eval_build_image(
     typer.echo(f"Building Docker image '{tag}' from {context_dir}...")
     image_id = build_sandbox_image(context_dir, tag=tag)
     typer.echo(f"Built {tag} ({image_id})")
+
+
+@app.command("eval-build-apptainer")
+def eval_build_apptainer(
+    ctx: typer.Context,
+    tag: str = typer.Option(
+        "arrow-redcode-eval:latest",
+        "--tag",
+        help="Local Docker image tag to convert.",
+    ),
+    oscar_host: OscarHostOpt = None,
+) -> None:
+    """Convert the local eval Docker image into an Apptainer SIF on Oscar scratch."""
+    _, resolved, _, _ = resolve_oscar_options(
+        ctx,
+        OscarConfig(),
+        enabled=True,
+        host=oscar_host,
+    )
+    sif_path = ensure_apptainer_image(resolved, tag=tag)
+    typer.echo(f"Apptainer image ready at {sif_path}")
 
 
 @app.command("eval-oscar-stop")

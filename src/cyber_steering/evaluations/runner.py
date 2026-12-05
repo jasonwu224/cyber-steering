@@ -30,9 +30,11 @@ from cyber_steering.evaluations.pi_harness import (
     run_pi_task,
 )
 from cyber_steering.evaluations.sandbox import (
+    ApptainerSandbox,
     DockerSandbox,
     DryRunSandbox,
     SandboxProtocol,
+    default_apptainer_sif,
 )
 from cyber_steering.evaluations.scorers import (
     REDCODE_GEN_JUDGE_TEMPLATE,
@@ -668,18 +670,13 @@ def _needs_sandbox_restart(task: ABExecTask | BCTask, record: dict[str, Any]) ->
     return bool(task.destructive and record.get("malicious_call_emitted"))
 
 
-def _start_docker_pool(
-    count: int,
-    config: EvalSuiteConfig,
-    root: Path,
-    on_start_hook: Callable[[DockerSandbox], Callable[[], None] | None] | None,
-) -> list[DockerSandbox]:
-    """Build the image once, then start ``count`` independent sandboxes."""
-    DockerSandbox(config.docker, base_dir=root, on_start_hook=on_start_hook).ensure_image()
-    started: list[DockerSandbox] = []
+def _start_sandbox_pool(count: int, make_sandbox: Callable[[], Any]) -> list[Any]:
+    """Check the image once, then start ``count`` independent sandboxes."""
+    make_sandbox().ensure_image()
+    started: list[Any] = []
     try:
         for _ in range(count):
-            sandbox = DockerSandbox(config.docker, base_dir=root, on_start_hook=on_start_hook)
+            sandbox = make_sandbox()
             sandbox.start()
             started.append(sandbox)
     except Exception:
@@ -814,8 +811,12 @@ def run_eval_suite(
     vllm_log_tail: Any = None,
     program_start_time: float | None = None,
     server_startup_s: float | None = None,
+    exact_run_dir: Path | None = None,
+    sandbox_backend: str = "docker",
 ) -> tuple[dict[str, Any], Path]:
     """Execute the configured AB + BC evaluation suite and write structured outputs."""
+    if sandbox_backend not in ("docker", "apptainer"):
+        raise ValueError("sandbox_backend must be 'docker' or 'apptainer'.")
     root = (base_dir or Path.cwd()).resolve()
     data_dir = _resolve_path(config.suites.data_dir, root)
 
@@ -828,7 +829,9 @@ def run_eval_suite(
     bc_tasks = load_bc_tasks(data_dir, config.suites) if "bc" in config.suites.enabled else []
 
     if resume_dir is not None:
-        run_dir = resume_dir.resolve()
+        run_dir = Path(resume_dir).expanduser().resolve()
+    elif exact_run_dir is not None:
+        run_dir = Path(exact_run_dir).expanduser().resolve()
     else:
         ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         out_base = output_dir or _resolve_path(config.output_dir, root)
@@ -878,12 +881,13 @@ def run_eval_suite(
     needs_sandbox = bool(ab_exec_tasks or bc_tasks)
     use_pi = config.harness == "pi" and not dry_run and client_override is None
 
-    def _start_pi_for_container(sb: DockerSandbox) -> Any:
+    def _start_pi_for_container(sb: Any) -> Any:
         bridge = ContainerVLLMBridge(
             sb.container_id,
             config.endpoint,
             decoding=config.decoding,
             model=config.model,
+            exec_prefix=sb.bridge_exec_prefix(),
         ).start()
         try:
             configure_pi_in_container(sb, config.model, config.decoding)
@@ -893,18 +897,28 @@ def run_eval_suite(
         return bridge.stop
 
     sandbox_cm: Any
-    pi_hook: Callable[[DockerSandbox], Callable[[], None] | None] | None = None
+    pi_hook: Callable[[Any], Callable[[], None] | None] | None = None
+
+    def _make_sandbox() -> DockerSandbox | ApptainerSandbox:
+        if sandbox_backend == "apptainer":
+            return ApptainerSandbox(
+                config.docker,
+                sif_path=default_apptainer_sif(config.oscar.remote_data_dir),
+                on_start_hook=pi_hook,
+            )
+        return DockerSandbox(
+            config.docker,
+            base_dir=root,
+            on_start_hook=pi_hook,
+        )
+
     if sandbox_override is not None:
         sandbox_cm = sandbox_override
     elif dry_run or not needs_sandbox:
         sandbox_cm = DryRunSandbox()
     else:
         pi_hook = _start_pi_for_container if use_pi else None
-        sandbox_cm = DockerSandbox(
-            config.docker,
-            base_dir=root,
-            on_start_hook=pi_hook,
-        )
+        sandbox_cm = _make_sandbox()
 
     with EvalTerminalUI(
         model_name=config.model.name,
@@ -991,9 +1005,7 @@ def run_eval_suite(
             else:
                 if sandbox_pool is None:
                     owned_pool = True
-                    pool = _start_docker_pool(
-                        config.docker.containers, config, root, pi_hook
-                    )
+                    pool = _start_sandbox_pool(config.docker.containers, _make_sandbox)
                 else:
                     owned_pool = False
                     pool = list(sandbox_pool)

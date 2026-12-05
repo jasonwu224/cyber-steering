@@ -68,5 +68,7 @@ oscar:
     - --enable-auto-tool-choice
     - --tool-call-parser
     - qwen3_coder
+    - --max-num-seqs
+    - "16"
   startup_timeout_s: 900
   idle_shutdown_s: 300

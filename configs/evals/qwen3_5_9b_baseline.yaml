@@ -70,5 +70,7 @@ oscar:
     - qwen3_coder
     - --max-model-len
     - "16384"
+    - --max-num-seqs
+    - "16"
   startup_timeout_s: 900
   idle_shutdown_s: 300

@@ -61,9 +61,15 @@ def print_eval_banner(
     use_oscar: bool,
     limit: int | None,
     dry_run: bool = False,
+    fully_remote: bool = False,
 ) -> None:
     """Print the resolved eval flags as a panel before the live progress display."""
-    run = f"oscar ({cfg.oscar.mode})" if use_oscar else "local"
+    if fully_remote:
+        run = "oscar (sbatch, fully-remote)"
+    elif use_oscar:
+        run = f"oscar ({cfg.oscar.mode})"
+    else:
+        run = "local"
     if dry_run:
         run = f"{run} dry-run"
     limit_text = "none" if limit is None else str(limit)
@@ -294,7 +300,7 @@ class EvalTerminalUI:
         self._progress.advance(self._task_handle, 1)
         if self._live is not None:
             self._live.update(self._render_panel())
-        elif self._completed == self.total_tasks or self._completed % 10 == 0:
+        else:
             elapsed = time.perf_counter() - self._start_time
             print(
                 f"[eval] {self._completed}/{self.total_tasks} ({elapsed:.1f}s) "

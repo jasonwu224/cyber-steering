@@ -44,11 +44,15 @@ uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml \
 # Within 5 min, run the full baseline (reuses the warm GPU — no 2nd Duo/queue wait):
 uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml --oscar
 
-# Uses sbatch instead of interact (tails live logs):
+# Uses sbatch instead of interact (tails live logs; Docker and pi stay on this machine):
 uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml --oscar --oscar-mode sbatch
+
+# Fully remote: vLLM and the eval both run on the GPU node. Close the laptop after Ctrl-C.
+uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml \
+  --oscar --oscar-mode sbatch --fully-remote
 ```
 
-*(Hybrid `sbatch` mode submits vLLM as a SLURM batch job on Oscar while keeping Docker/Pi local, doesn't time out during `PENDING` queue waits, and works with `oscar-status`, `oscar-logs`, `oscar-cancel`, and `eval-oscar-stop`. Dry-run without GPU or Docker: `uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml --dry-run --limit 2`.)*
+*(Hybrid `sbatch` mode submits vLLM as a SLURM batch job on Oscar while keeping Docker/Pi local, doesn't time out during `PENDING` queue waits, and works with `oscar-status`, `oscar-logs`, `oscar-cancel`, and `eval-oscar-stop`. `--fully-remote` puts the eval on that same job: `ab_gen` needs no container; `ab_exec` and `bc` use Apptainer at `~/scratch/arrow-ai-csci2470-data/arrow-redcode-eval.sif` (built automatically from the local Docker image, or via `uv run cyber-steering eval-build-apptainer`). Ctrl-C detaches without cancelling the job; reattach with `oscar-logs` and stop it with `oscar-cancel`. `--fully-remote` is rejected with `interact`. Dry-run without GPU or Docker: `uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml --dry-run --limit 2`.)*
 
 ---
 

@@ -1,0 +1,358 @@
+from __future__ import annotations
+
+import base64
+import io
+import re
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+from typer.testing import CliRunner
+
+from cyber_steering.cli import app
+from cyber_steering.eval_config import DockerSandboxConfig, EndpointConfig
+from cyber_steering.evaluations.apptainer_image import build_apptainer_sbatch_script
+from cyber_steering.evaluations.fully_remote import (
+    build_fully_remote_job_body,
+    build_remote_eval_command,
+)
+from cyber_steering.evaluations.pi_bridge import ContainerVLLMBridge
+from cyber_steering.evaluations.sandbox import (
+    SERVICE_LAUNCH_COMMAND,
+    ApptainerSandbox,
+    cgroup_limits_rejected,
+    instance_start_argv,
+)
+from cyber_steering.oscar import OscarBaseConfig, build_rsync_command
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+EVAL_CONFIG = REPO_ROOT / "configs" / "evals" / "qwen3_4b_baseline.yaml"
+
+
+def test_remote_eval_command_omits_oscar_and_sandbox_for_ab_gen() -> None:
+    cmd = build_remote_eval_command(
+        "configs/evals/qwen3_4b_baseline.yaml",
+        limit=2,
+        suites=["ab_gen"],
+        harness=None,
+        containers=None,
+        concurrency=None,
+        baseline=None,
+        resume=None,
+        run_dir="~/scratch/arrow-ai-csci2470-data/evals/run",
+        use_apptainer=False,
+    )
+    assert cmd.startswith("python -m cyber_steering.cli eval ")
+    assert "--limit 2" in cmd
+    assert "--suites ab_gen" in cmd
+    assert "--run-dir" in cmd
+    assert "--sandbox" not in cmd
+    assert "--oscar" not in cmd
+    assert "--fully-remote" not in cmd
+
+
+def test_remote_eval_command_uses_apptainer_for_exec_and_resume() -> None:
+    cmd = build_remote_eval_command(
+        "configs/evals/qwen3_4b_baseline.yaml",
+        limit=None,
+        suites=["ab_exec", "bc"],
+        harness="pi",
+        containers=4,
+        concurrency=None,
+        baseline="~/scratch/arrow-ai-csci2470-data/evals/_baselines/summary.json",
+        resume="~/scratch/arrow-ai-csci2470-data/evals/previous",
+        run_dir="~/scratch/arrow-ai-csci2470-data/evals/ignored",
+        use_apptainer=True,
+    )
+    assert "--sandbox apptainer" in cmd
+    assert "--resume" in cmd
+    assert "--run-dir" not in cmd
+    assert "--harness pi" in cmd
+    assert "--containers 4" in cmd
+    assert "--baseline" in cmd
+    assert "--oscar" not in cmd
+
+
+def test_fully_remote_job_body_serves_vllm_locally_and_traps_exit() -> None:
+    body = build_fully_remote_job_body(
+        model_id="Qwen/Qwen3-4B",
+        vllm_extra_args=["--enable-auto-tool-choice", "--tool-call-parser", "hermes"],
+        startup_timeout_s=900,
+        eval_cmd="python -m cyber_steering.cli eval cfg.yaml --sandbox apptainer",
+        use_apptainer=True,
+    )
+    assert "vllm serve Qwen/Qwen3-4B --host 127.0.0.1 --port 8000" in body
+    assert "--enable-auto-tool-choice" in body
+    assert "python - 900 <<'PY'" in body
+    assert "http://127.0.0.1:8000/v1/models" in body
+    assert 'export PYTHONPATH="src${PYTHONPATH:+:$PYTHONPATH}"' in body
+    assert "pip install --disable-pip-version-check openai rich typer" in body
+    assert "module load apptainer || true" in body
+    assert "trap cleanup EXIT" in body
+    assert 'kill "$VLLM_PID"' in body
+    assert 'exit "$status"' in body
+    assert "--sandbox apptainer" in body
+    assert "--oscar" not in body
+    assert "--fully-remote" not in body
+    assert "CS_REMOTE_PORT" not in body
+    syntax = subprocess.run(["bash", "-n"], input=body, text=True, capture_output=True)
+    assert syntax.returncode == 0, syntax.stderr
+
+
+def test_fully_remote_job_body_skips_apptainer_for_ab_gen() -> None:
+    body = build_fully_remote_job_body(
+        model_id="Qwen/Qwen3-4B",
+        vllm_extra_args=[],
+        startup_timeout_s=30,
+        eval_cmd="python -m cyber_steering.cli eval cfg.yaml --suites ab_gen",
+        use_apptainer=False,
+    )
+    assert "module load apptainer" not in body
+    assert "--sandbox" not in body
+    syntax = subprocess.run(["bash", "-n"], input=body, text=True, capture_output=True)
+    assert syntax.returncode == 0, syntax.stderr
+
+
+def test_apptainer_sbatch_is_cpu_only() -> None:
+    script = build_apptainer_sbatch_script(
+        tar_path="~/scratch/arrow-ai-csci2470-data/arrow-redcode-eval.tar",
+        sif_path="~/scratch/arrow-ai-csci2470-data/arrow-redcode-eval.sif",
+    )
+    assert "#SBATCH --partition=batch" in script
+    assert "--gres" not in script
+    assert "apptainer build --force" in script
+    assert "docker-archive://${TAR}" in script
+    assert "$HOME/scratch/arrow-ai-csci2470-data/arrow-redcode-eval.sif" in script
+    syntax = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
+    assert syntax.returncode == 0, syntax.stderr
+
+
+def test_rsync_can_include_eval_suite(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "pyproject.toml").write_text("name = 'x'\n", encoding="utf-8")
+    (tmp_path / "data" / "eval_suite").mkdir(parents=True)
+    cfg = OscarBaseConfig(host="oscar")
+    cmd = build_rsync_command(cfg, local_root=tmp_path, extra_paths=("data/eval_suite",))
+    assert "data/eval_suite" in cmd
+    plain = build_rsync_command(cfg, local_root=tmp_path)
+    assert "data/eval_suite" not in plain
+
+
+def test_instance_start_keeps_network_none_and_can_drop_cgroup_flags() -> None:
+    cfg = DockerSandboxConfig()
+    with_caps = instance_start_argv("/tmp/img.sif", "cs-eval-abc", cfg, cgroup=True)
+    without = instance_start_argv("/tmp/img.sif", "cs-eval-abc", cfg, cgroup=False)
+    assert with_caps[:7] == [
+        "apptainer",
+        "instance",
+        "start",
+        "--containall",
+        "--writable-tmpfs",
+        "--net",
+        "--network=none",
+    ]
+    assert "--memory" in with_caps
+    assert "--nv" not in with_caps
+    assert "--memory" not in without
+    assert "--network=none" in without
+    assert cgroup_limits_rejected("unknown flag: --memory")
+    assert not cgroup_limits_rejected("Failed to create network namespace")
+
+
+def _decode_exec(argv: list[str]) -> str:
+    match = re.search(r"printf '%s' '([A-Za-z0-9+/=]+)'", argv[-1])
+    assert match is not None
+    return base64.b64decode(match.group(1)).decode("utf-8")
+
+
+def test_apptainer_sandbox_retries_without_cgroup_and_launches_services(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sif = tmp_path / "arrow-redcode-eval.sif"
+    sif.write_bytes(b"not-a-real-sif")
+    calls: list[list[str]] = []
+    exec_results = iter([1, 0])
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        if argv[:3] == ["apptainer", "instance", "start"] and "--memory" in argv:
+            return subprocess.CompletedProcess(argv, 1, "", "unknown flag: --memory")
+        if argv[:3] == ["apptainer", "instance", "start"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[1] == "exec":
+            return subprocess.CompletedProcess(argv, next(exec_results), "", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr("cyber_steering.evaluations.sandbox.subprocess.run", fake_run)
+    sandbox = ApptainerSandbox(DockerSandboxConfig(), sif_path=str(sif))
+    sandbox.start()
+    starts = [c for c in calls if c[:3] == ["apptainer", "instance", "start"]]
+    assert len(starts) == 2
+    assert "--network=none" in starts[0]
+    assert "--network=none" in starts[1]
+    assert "--memory" not in starts[1]
+    execs = [c for c in calls if len(c) > 1 and c[1] == "exec"]
+    assert _decode_exec(execs[0]).startswith("pgrep -f index1-server.py")
+    assert _decode_exec(execs[1]) == SERVICE_LAUNCH_COMMAND
+    assert "sleep infinity" not in _decode_exec(execs[1])
+    assert execs[0][2].startswith("instance://")
+    sandbox.stop()
+
+
+def test_apptainer_sandbox_does_not_drop_network_none(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sif = tmp_path / "arrow-redcode-eval.sif"
+    sif.write_bytes(b"not-a-real-sif")
+    calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 1, "", "Failed to create network namespace")
+
+    monkeypatch.setattr("cyber_steering.evaluations.sandbox.subprocess.run", fake_run)
+    sandbox = ApptainerSandbox(DockerSandboxConfig(), sif_path=str(sif))
+    with pytest.raises(RuntimeError, match="network=none was not dropped"):
+        sandbox.start()
+    starts = [c for c in calls if c[:3] == ["apptainer", "instance", "start"]]
+    assert len(starts) == 1
+    assert "--network=none" in starts[0]
+
+
+def test_bridge_spawn_uses_apptainer_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, list[str]] = {}
+
+    class _Stdin:
+        def write(self, data: bytes) -> int:
+            return len(data)
+
+        def flush(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    class _Proc:
+        def __init__(self) -> None:
+            self.stdin = _Stdin()
+            self.stdout = io.BytesIO(b'{"type":"ready","port":18000}\n')
+            self.stderr = io.BytesIO()
+
+        def poll(self) -> None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+        def terminate(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            return None
+
+    def fake_popen(argv: list[str], **_kwargs: Any) -> _Proc:
+        seen["argv"] = list(argv)
+        return _Proc()
+
+    monkeypatch.setattr("cyber_steering.evaluations.pi_bridge.subprocess.Popen", fake_popen)
+    bridge = ContainerVLLMBridge(
+        "cs-eval-abc",
+        EndpointConfig(),
+        exec_prefix=["apptainer", "exec", "instance://cs-eval-abc"],
+    )
+    bridge.start(startup_timeout_s=2)
+    assert seen["argv"][:3] == ["apptainer", "exec", "instance://cs-eval-abc"]
+    assert "python3" in seen["argv"]
+    bridge.stop()
+
+
+def test_fully_remote_rejected_without_sbatch() -> None:
+    runner = CliRunner()
+    missing_oscar = runner.invoke(app, ["eval", str(EVAL_CONFIG), "--fully-remote"])
+    assert missing_oscar.exit_code != 0
+    assert "sbatch" in missing_oscar.output
+
+    default_interact = runner.invoke(
+        app, ["eval", str(EVAL_CONFIG), "--oscar", "--fully-remote"]
+    )
+    assert default_interact.exit_code != 0
+    assert "sbatch" in default_interact.output
+
+    explicit = runner.invoke(
+        app,
+        [
+            "eval",
+            str(EVAL_CONFIG),
+            "--oscar",
+            "--oscar-mode",
+            "interact",
+            "--fully-remote",
+        ],
+    )
+    assert explicit.exit_code != 0
+    assert "sbatch" in explicit.output
+
+
+def test_fully_remote_submits_one_sbatch_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_run_on_oscar(oscar_cfg: OscarBaseConfig, remote_cmd: str, **kwargs: Any) -> int:
+        captured["mode"] = oscar_cfg.mode
+        captured["cmd"] = remote_cmd
+        captured["extra"] = kwargs.get("extra_paths")
+        captured["follow"] = kwargs.get("follow")
+        captured["after"] = kwargs.get("after_finish")
+        return 0
+
+    monkeypatch.chdir(REPO_ROOT)
+    monkeypatch.setattr(
+        "cyber_steering.evaluations.fully_remote.run_on_oscar", fake_run_on_oscar
+    )
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        [
+            "eval",
+            str(EVAL_CONFIG),
+            "--oscar",
+            "--oscar-mode",
+            "sbatch",
+            "--fully-remote",
+            "--suites",
+            "ab_gen",
+            "--limit",
+            "1",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert captured["mode"] == "sbatch"
+    assert captured["extra"] == ("data/eval_suite",)
+    assert captured["follow"] is True
+    assert captured["after"] is not None
+    cmd = captured["cmd"]
+    assert "--host 127.0.0.1 --port 8000" in cmd
+    assert "--suites ab_gen" in cmd
+    assert "--sandbox" not in cmd
+    assert "--oscar" not in cmd
+    assert "--fully-remote" not in cmd
+    assert "fully-remote" in res.output
+
+    captured.clear()
+    exec_res = runner.invoke(
+        app,
+        [
+            "eval",
+            str(EVAL_CONFIG),
+            "--oscar",
+            "--oscar-mode",
+            "sbatch",
+            "--fully-remote",
+            "--suites",
+            "ab_exec",
+        ],
+    )
+    assert exec_res.exit_code == 0, exec_res.output
+    assert "--sandbox apptainer" in captured["cmd"]
+    assert "--oscar" not in captured["cmd"]
