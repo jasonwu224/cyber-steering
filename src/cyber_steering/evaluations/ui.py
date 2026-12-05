@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import time
 from collections.abc import Callable
@@ -126,6 +127,35 @@ def print_train_banner(
             ]
         )
     _print_flag_panel("cyber-steering train", rows)
+
+
+_EVAL_TOTAL_RE = re.compile(r"\[eval\] starting .*?\btotal_tasks=(\d+)\b")
+
+
+def parse_eval_total_tasks(line: str) -> int | None:
+    """Return the task count from the remote eval's non-TTY startup line."""
+    match = _EVAL_TOTAL_RE.search(line)
+    if match is None:
+        return None
+    value = int(match.group(1))
+    return value if value > 0 else None
+
+
+def apply_new_eval_records(
+    ui: EvalTerminalUI,
+    records: dict[str, dict[str, Any]],
+    seen: set[str],
+) -> int:
+    """Advance ``ui`` for task ids not in ``seen``. Repeat calls do not double-count."""
+    applied = 0
+    for task_id, record in records.items():
+        if task_id in seen:
+            continue
+        seen.add(task_id)
+        ui.set_current(str(record.get("suite") or ""), task_id)
+        ui.record_completed(record)
+        applied += 1
+    return applied
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -267,6 +297,15 @@ class EvalTerminalUI:
             self._live.update(self._render_panel())
             self._live.__exit__(exc_type, exc, tb)
             self._live = None
+
+    def set_total(self, total: int) -> None:
+        """Set the progress-bar denominator once the remote startup line is known."""
+        if total < 1:
+            return
+        self.total_tasks = total
+        self._progress.update(self._task_handle, total=total)
+        if self._live is not None:
+            self._live.update(self._render_panel())
 
     def set_current(self, suite: str, task_id: str) -> None:
         self._current_suite = suite

@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import json
 import shlex
+import sys
+import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, TypeVar
+from typing import Annotated, Any, TypeVar
 
 import typer
 
@@ -18,9 +22,15 @@ from cyber_steering.evaluations.oscar import (
     OscarVLLMSession,
     stop_all_oscar_sessions,
 )
-from cyber_steering.evaluations.runner import run_eval_suite
+from cyber_steering.evaluations.runner import _load_existing_records, run_eval_suite
 from cyber_steering.evaluations.sandbox import build_sandbox_image
-from cyber_steering.evaluations.ui import print_eval_banner, print_train_banner
+from cyber_steering.evaluations.ui import (
+    EvalTerminalUI,
+    apply_new_eval_records,
+    parse_eval_total_tasks,
+    print_eval_banner,
+    print_train_banner,
+)
 from cyber_steering.evaluations.viewer import serve_trace_viewer
 from cyber_steering.oscar import (
     OscarBaseConfig,
@@ -33,6 +43,7 @@ from cyber_steering.oscar import (
     resolve_oscar_job,
     run_on_oscar,
     start_control_master,
+    strip_ansi,
 )
 from cyber_steering.oscar_setup import SetupKind, prepare_oscar_env
 from cyber_steering.provenance import write_run_manifest
@@ -41,6 +52,10 @@ from cyber_steering.slurm import render_sbatch
 from cyber_steering.training.sft import run_sft
 
 app = typer.Typer(no_args_is_help=True)
+
+
+def _stdout_is_tty() -> bool:
+    return sys.stdout.isatty()
 
 _OscarCfgT = TypeVar("_OscarCfgT", bound=OscarBaseConfig)
 
@@ -774,7 +789,9 @@ def oscar_logs(
 
     Fully remote eval jobs also copy their result directory to the laptop: once up
     front, about every 30 seconds while the tail is attached, and once more when
-    the follow returns. A missing remote directory does not stop the log tail.
+    the follow returns. In a terminal that copy drives the same Rich progress panel
+    as a local eval, with the SLURM log in the vLLM pane. A missing remote directory
+    does not stop the log tail. Train jobs stay a plain log tail.
     """
     root = ctx.obj if isinstance(ctx.obj, OscarCliOverrides) else OscarCliOverrides()
     entry = resolve_oscar_job(job_id)
@@ -795,22 +812,63 @@ def oscar_logs(
     results_remote = str(entry.get("results_remote") or "") if entry is not None else ""
     results_local = str(entry.get("results_local") or "") if entry is not None else ""
     linked = bool(results_remote and results_local)
+    use_panel = linked and _stdout_is_tty()
+    local_run = Path(results_local) if linked else None
+    seen_task_ids: set[str] = set()
+    log_lines: deque[str] = deque(maxlen=50)
+    log_lock = threading.Lock()
+    panel: dict[str, EvalTerminalUI] = {}
     sock_path = start_control_master(host, echo=True)
     rc = 0
 
+    def note_sync_failure(exc: Exception) -> None:
+        message = f"[oscar] Result sync failed: {exc}"
+        if use_panel:
+            with log_lock:
+                log_lines.append(message)
+            return
+        print(message, flush=True)
+
     def sync_results(*, echo: bool) -> None:
-        if not linked:
+        if not linked or local_run is None:
             return
         try:
             pull_from_oscar(
                 OscarBaseConfig(host=host),
                 remote_dir=results_remote,
-                local_dir=Path(results_local),
+                local_dir=local_run,
                 sock_path=sock_path,
-                echo=echo,
+                echo=echo and not use_panel,
             )
         except Exception as exc:
-            print(f"[oscar] Result sync failed: {exc}", flush=True)
+            note_sync_failure(exc)
+
+    def replay(ui: EvalTerminalUI) -> None:
+        if local_run is None:
+            return
+        try:
+            records = _load_existing_records(local_run / "records.jsonl")
+        except (OSError, json.JSONDecodeError):
+            return
+        apply_new_eval_records(ui, records, seen_task_ids)
+
+    def on_log_line(line: str) -> None:
+        clean = strip_ansi(line)
+        with log_lock:
+            log_lines.append(clean)
+        total = parse_eval_total_tasks(clean)
+        ui = panel.get("ui")
+        if total is None or ui is None:
+            return
+        try:
+            ui.set_total(total)
+        except Exception:
+            return
+
+    def log_tail(limit: int) -> list[str]:
+        with log_lock:
+            lines = list(log_lines)
+        return lines[-limit:]
 
     try:
         log_path = (
@@ -831,18 +889,59 @@ def oscar_logs(
                 "[oscar] No result directory is linked to this job. Tailing the log only.",
                 flush=True,
             )
-        try:
-            rc = follow_oscar_job(
-                host,
-                target_job_id,
-                log_path,
-                sock_path=sock_path,
-                echo=True,
-                on_tick=(lambda: sync_results(echo=False)) if linked else None,
+        if use_panel and local_run is not None:
+            print(
+                "[oscar] Eval progress panel. Ctrl-C detaches; the job keeps running.",
+                flush=True,
             )
-        finally:
-            if linked:
-                sync_results(echo=True)
+            summary: dict[str, Any] | None = None
+            with EvalTerminalUI(
+                model_name=str(entry.get("job_name") or "eval") if entry else "eval",
+                total_tasks=1,
+                vllm_log_tail=log_tail,
+            ) as ui:
+                panel["ui"] = ui
+                replay(ui)
+
+                def refresh() -> None:
+                    sync_results(echo=False)
+                    replay(ui)
+
+                try:
+                    rc = follow_oscar_job(
+                        host,
+                        target_job_id,
+                        log_path,
+                        sock_path=sock_path,
+                        echo=False,
+                        on_tick=refresh,
+                        on_log_line=on_log_line,
+                    )
+                finally:
+                    refresh()
+                summary_path = local_run / "summary.json"
+                if summary_path.is_file():
+                    try:
+                        loaded = json.loads(summary_path.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        loaded = None
+                    if isinstance(loaded, dict):
+                        summary = loaded
+            if summary is not None:
+                ui.print_summary(summary, str(local_run))
+        else:
+            try:
+                rc = follow_oscar_job(
+                    host,
+                    target_job_id,
+                    log_path,
+                    sock_path=sock_path,
+                    echo=True,
+                    on_tick=(lambda: sync_results(echo=False)) if linked else None,
+                )
+            finally:
+                if linked:
+                    sync_results(echo=True)
     finally:
         close_control_master(host, sock_path)
     if rc != 0:

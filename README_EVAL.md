@@ -78,7 +78,7 @@ Pick a model + run in the top bar (or hit `↻ Refresh` for new runs), filter by
   uv run cyber-steering oscar-status          # squeue --me
   uv run cyber-steering oscar-cancel 1234567  # this kills the job
   ```
-  On `--fully-remote`, Ctrl-C or closing the laptop stops only that tail. The GPU job keeps running, and `oscar-logs` shows vLLM and eval progress and copies that run's results into the local directory (a job started before this change still needs a manual copy). Ctrl-C on `oscar-logs` detaches again. `uv run cyber-steering --no-follow eval ...` submits without tailing. On hybrid `sbatch`, Ctrl-C stops the local eval (Docker/pi are on the laptop). vLLM stays up for the idle window; `oscar-logs` shows the server log, and `--resume` continues the eval.
+  On `--fully-remote`, Ctrl-C or closing the laptop stops only that tail. The GPU job keeps running, and `oscar-logs` shows vLLM and eval progress and copies that run's results into the local directory (a job started before this change still needs a manual copy). In a terminal, that reattach also redraws the Rich progress panel from those results. Train jobs stay a plain log tail. Ctrl-C on `oscar-logs` detaches again. `uv run cyber-steering --no-follow eval ...` submits without tailing. On hybrid `sbatch`, Ctrl-C stops the local eval (Docker/pi are on the laptop). vLLM stays up for the idle window; `oscar-logs` shows the server log, and `--resume` continues the eval.
 - **`eval-oscar-stop` is the warm session, not an `sbatch` job.** `interact` and hybrid `sbatch` keep vLLM up for 5 minutes after the eval (`--no-keep-alive` skips that). Stop that session with:
   ```bash
   uv run cyber-steering eval-oscar-stop

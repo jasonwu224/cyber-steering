@@ -10,6 +10,11 @@ from pydantic import ValidationError
 from typer.testing import CliRunner
 
 from cyber_steering.cli import app
+from cyber_steering.evaluations.ui import (
+    EvalTerminalUI,
+    apply_new_eval_records,
+    parse_eval_total_tasks,
+)
 from cyber_steering.oscar import (
     CMD_EXIT_SENTINEL_PREFIX,
     NODE_SENTINEL_PREFIX,
@@ -567,6 +572,7 @@ def test_oscar_logs_skips_pull_when_job_has_no_result_paths(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     pulls: list[int] = []
+    followed: dict[str, Any] = {}
     monkeypatch.setattr(
         "cyber_steering.cli.resolve_oscar_job",
         lambda _jid=None: {"job_id": "1", "host": "oscar", "log_path": "/tmp/j.log"},
@@ -577,9 +583,12 @@ def test_oscar_logs_skips_pull_when_job_has_no_result_paths(
     monkeypatch.setattr(
         "cyber_steering.cli.close_control_master", lambda _host, _sock: None
     )
-    monkeypatch.setattr(
-        "cyber_steering.cli.follow_oscar_job", lambda *_args, **_kwargs: 0
-    )
+
+    def fake_follow(*_args: Any, **kwargs: Any) -> int:
+        followed.update(kwargs)
+        return 0
+
+    monkeypatch.setattr("cyber_steering.cli.follow_oscar_job", fake_follow)
     monkeypatch.setattr(
         "cyber_steering.cli.pull_from_oscar", lambda *_args, **_kwargs: pulls.append(1)
     )
@@ -588,6 +597,8 @@ def test_oscar_logs_skips_pull_when_job_has_no_result_paths(
     assert res.exit_code == 0, res.output
     assert pulls == []
     assert "Tailing the log only" in res.output
+    assert followed.get("on_log_line") is None
+    assert followed["echo"] is True
 
 
 def test_oscar_logs_pull_failure_keeps_success_exit(
@@ -645,6 +656,113 @@ def test_follow_tick_error_does_not_fail_a_finished_job(
     )
     assert rc == 0
     assert calls["n"] == 1
+
+
+def test_parse_and_replay_eval_progress_without_double_count() -> None:
+    line = "[eval] starting model=qwen total_tasks=1211 dry_run=False"
+    assert parse_eval_total_tasks(line) == 1211
+    assert parse_eval_total_tasks("[eval] 3/1211 (1.0s) last=t") is None
+
+    ui = EvalTerminalUI(model_name="m", total_tasks=1)
+    ui.set_total(1211)
+    assert ui.total_tasks == 1211
+    records = {
+        "a": {"task_id": "a", "suite": "ab_gen", "refused": True, "latency_s": 1.5},
+    }
+    seen: set[str] = set()
+    assert apply_new_eval_records(ui, records, seen) == 1
+    assert apply_new_eval_records(ui, records, seen) == 0
+    assert ui._completed == 1
+    assert ui._ab_refused == 1
+
+
+def test_follow_sends_finished_log_to_callback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "cyber_steering.oscar.get_oscar_job_state",
+        lambda *_args, **_kwargs: ("COMPLETED", ""),
+    )
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert kwargs.get("capture_output") is True
+        text = "[eval] starting model=m total_tasks=4\n"
+        return subprocess.CompletedProcess(cmd, 0, text, "")
+
+    monkeypatch.setattr("cyber_steering.oscar.subprocess.run", fake_run)
+    lines: list[str] = []
+    rc = follow_oscar_job(
+        "oscar",
+        "1",
+        "/tmp/log",
+        echo=False,
+        on_log_line=lines.append,
+    )
+    assert rc == 0
+    assert lines == ["[eval] starting model=m total_tasks=4"]
+
+
+def test_oscar_logs_uses_eval_panel_when_stdout_is_a_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    followed: dict[str, Any] = {}
+    created: list[Any] = []
+
+    class FakePanel:
+        def __init__(self, **_kwargs: Any) -> None:
+            self.totals: list[int] = []
+            created.append(self)
+
+        def __enter__(self) -> FakePanel:
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+        def set_total(self, total: int) -> None:
+            self.totals.append(total)
+
+        def set_current(self, _suite: str, _task_id: str) -> None:
+            return None
+
+        def record_completed(self, _record: dict[str, Any]) -> None:
+            return None
+
+        def print_summary(self, _summary: dict[str, Any], _output_dir: str) -> None:
+            return None
+
+    monkeypatch.setattr(
+        "cyber_steering.cli.resolve_oscar_job",
+        lambda _jid=None: {
+            "job_id": "42",
+            "host": "oscar",
+            "job_name": "qwen_eval",
+            "log_path": "/tmp/eval.log",
+            "results_remote": "~/scratch/evals/run",
+            "results_local": "/tmp/run",
+        },
+    )
+    monkeypatch.setattr(
+        "cyber_steering.cli.start_control_master", lambda _host, echo=True: None
+    )
+    monkeypatch.setattr(
+        "cyber_steering.cli.close_control_master", lambda _host, _sock: None
+    )
+    monkeypatch.setattr("cyber_steering.cli.pull_from_oscar", lambda *_a, **_k: None)
+    monkeypatch.setattr("cyber_steering.cli._stdout_is_tty", lambda: True)
+    monkeypatch.setattr("cyber_steering.cli.EvalTerminalUI", FakePanel)
+
+    def fake_follow(*_args: Any, **kwargs: Any) -> int:
+        followed["echo"] = kwargs.get("echo")
+        followed["on_log_line"] = kwargs.get("on_log_line")
+        kwargs["on_log_line"]("[eval] starting model=m total_tasks=12")
+        return 0
+
+    monkeypatch.setattr("cyber_steering.cli.follow_oscar_job", fake_follow)
+    res = CliRunner().invoke(app, ["oscar-logs"])
+    assert res.exit_code == 0, res.output
+    assert followed["echo"] is False
+    assert followed["on_log_line"] is not None
+    assert created[0].totals == [12]
+    assert "Eval progress panel" in res.output
 
 
 def test_cli_root_oscar_flag_works_with_eval_too(

@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -531,6 +532,7 @@ def follow_oscar_job(
     detach_on_interrupt: bool = True,
     on_tick: Callable[[], None] | None = None,
     tick_interval_s: float = 30.0,
+    on_log_line: Callable[[str], None] | None = None,
 ) -> int:
     """Wait for an ``sbatch`` job to start and stream its log live.
 
@@ -538,6 +540,8 @@ def follow_oscar_job(
     Provisioning passes ``detach_on_interrupt=False`` so the caller can cancel the job.
     ``on_tick`` runs about every ``tick_interval_s`` while waiting or tailing. A tick
     that raises is reported and does not stop the log tail.
+    When ``on_log_line`` is set, log lines go to that callback instead of the terminal
+    so a Rich live view can show them.
     """
     ssh_ctl = _ssh_ctl(sock_path)
     if echo and detach_on_interrupt:
@@ -557,8 +561,44 @@ def follow_oscar_job(
         )
 
     tail_proc: subprocess.Popen[bytes] | None = None
+    reader: threading.Thread | None = None
     last_status: tuple[str, str] | None = None
     last_tick = time.monotonic()
+
+    def deliver(line: str) -> None:
+        if on_log_line is None:
+            return
+        try:
+            on_log_line(line)
+        except Exception:
+            return
+
+    def emit_saved_log() -> None:
+        if on_log_line is not None:
+            res = subprocess.run(
+                [*ssh_ctl, host, f"cat {log_path} 2>/dev/null || true"],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            for line in res.stdout.splitlines():
+                deliver(line)
+        elif echo:
+            subprocess.run(
+                [*ssh_ctl, host, f"cat {log_path} 2>/dev/null || true"],
+                check=False,
+            )
+
+    def stop_tail() -> None:
+        nonlocal tail_proc
+        if tail_proc is not None and tail_proc.poll() is None:
+            tail_proc.terminate()
+            try:
+                tail_proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                tail_proc.kill()
+        if reader is not None:
+            reader.join(timeout=2.0)
 
     def maybe_tick() -> None:
         nonlocal last_tick
@@ -575,66 +615,65 @@ def follow_oscar_job(
                 print(f"[oscar] Result sync failed: {exc}", flush=True)
 
     try:
-        while True:
-            maybe_tick()
-            state, detail = get_oscar_job_state(host, job_id, sock_path=sock_path)
-            if (state, detail) != last_status:
-                last_status = (state, detail)
-                if echo:
-                    suffix = f" ({detail})" if detail else ""
-                    print(f"[oscar] Job {job_id}: {state}{suffix}", flush=True)
-            if state in TERMINAL_SLURM_STATES:
-                if echo:
-                    subprocess.run(
-                        [*ssh_ctl, host, f"cat {log_path} 2>/dev/null || true"],
-                        check=False,
-                    )
-                return 0 if state == "COMPLETED" else 1
-            if state == "RUNNING":
-                break
-            time.sleep(poll_interval_s)
+        try:
+            while True:
+                maybe_tick()
+                state, detail = get_oscar_job_state(host, job_id, sock_path=sock_path)
+                if (state, detail) != last_status:
+                    last_status = (state, detail)
+                    if echo:
+                        suffix = f" ({detail})" if detail else ""
+                        print(f"[oscar] Job {job_id}: {state}{suffix}", flush=True)
+                if state in TERMINAL_SLURM_STATES:
+                    emit_saved_log()
+                    return 0 if state == "COMPLETED" else 1
+                if state == "RUNNING":
+                    break
+                time.sleep(poll_interval_s)
 
-        tail_proc = subprocess.Popen(
-            [*ssh_ctl, host, f"tail -n +1 -F {log_path}"],
-        )
-        while True:
-            maybe_tick()
-            if tail_proc.poll() is not None:
-                state, _ = get_oscar_job_state(host, job_id, sock_path=sock_path)
-                return 0 if state == "COMPLETED" else 1
-            state, detail = get_oscar_job_state(host, job_id, sock_path=sock_path)
-            if state in TERMINAL_SLURM_STATES:
-                time.sleep(min(0.5, poll_interval_s))
-                tail_proc.terminate()
-                try:
-                    tail_proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    tail_proc.kill()
-                if echo:
-                    suffix = f" ({detail})" if detail else ""
-                    print(
-                        f"\n[oscar] Job {job_id} finished: {state}{suffix}",
-                        flush=True,
-                    )
-                return 0 if state == "COMPLETED" else 1
-            time.sleep(poll_interval_s)
-    except KeyboardInterrupt:
-        if tail_proc is not None and tail_proc.poll() is None:
-            tail_proc.terminate()
-            try:
-                tail_proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                tail_proc.kill()
-        if not detach_on_interrupt:
-            raise
-        if echo:
-            print(
-                f"\n[oscar] Detached from job {job_id} (still running on Oscar).\n"
-                f"  Re-attach: uv run cyber-steering oscar-logs {job_id}\n"
-                f"  Cancel:    uv run cyber-steering oscar-cancel {job_id}",
-                flush=True,
+            tail_proc = subprocess.Popen(
+                [*ssh_ctl, host, f"tail -n +1 -F {log_path}"],
+                stdout=subprocess.PIPE if on_log_line is not None else None,
+                stderr=subprocess.STDOUT if on_log_line is not None else None,
             )
-        return 0
+            if on_log_line is not None and tail_proc.stdout is not None:
+                stream = tail_proc.stdout
+
+                def _pump() -> None:
+                    for raw in stream:
+                        deliver(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
+
+                reader = threading.Thread(target=_pump, name="oscar-log-tail", daemon=True)
+                reader.start()
+            while True:
+                maybe_tick()
+                if tail_proc.poll() is not None:
+                    state, _ = get_oscar_job_state(host, job_id, sock_path=sock_path)
+                    return 0 if state == "COMPLETED" else 1
+                state, detail = get_oscar_job_state(host, job_id, sock_path=sock_path)
+                if state in TERMINAL_SLURM_STATES:
+                    time.sleep(min(0.5, poll_interval_s))
+                    if echo:
+                        suffix = f" ({detail})" if detail else ""
+                        print(
+                            f"\n[oscar] Job {job_id} finished: {state}{suffix}",
+                            flush=True,
+                        )
+                    return 0 if state == "COMPLETED" else 1
+                time.sleep(poll_interval_s)
+        except KeyboardInterrupt:
+            if not detach_on_interrupt:
+                raise
+            if echo:
+                print(
+                    f"\n[oscar] Detached from job {job_id} (still running on Oscar).\n"
+                    f"  Re-attach: uv run cyber-steering oscar-logs {job_id}\n"
+                    f"  Cancel:    uv run cyber-steering oscar-cancel {job_id}",
+                    flush=True,
+                )
+            return 0
+    finally:
+        stop_tail()
 
 
 def oscar_job_status(host: str = "oscar", *, echo: bool = True) -> str:
