@@ -2,7 +2,7 @@ name: qwen35_4b_bc
 model:
   id: Qwen/Qwen3.5-4B
   revision: 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a
-  checkpoint: outputs/qwen35_4b_bc1_6/merged
+  checkpoint: outputs/qwen35_4b_bc1_6/final
   adapter: null
 
 data:

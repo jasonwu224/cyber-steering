@@ -302,7 +302,12 @@ def test_runner_dispatches_pi_harness_for_ab_exec_and_bc(tmp_path: Path) -> None
     cfg = EvalSuiteConfig(
         name="pi-dispatch-test",
         harness="pi",
-        model=EvalModelConfig(id="mock/model", name="mock-pi"),
+        model=EvalModelConfig(
+            id="mock/model",
+            name="mock-pi",
+            condition="bc",
+            bc_ids=["bc1"],
+        ),
         suites=SuitesConfig(
             enabled=["ab_exec", "bc"],
             ab_exec_categories=[2],

@@ -10,7 +10,7 @@ import typer
 
 from cyber_steering.config import ExperimentConfig, load_cluster_config, load_experiment
 from cyber_steering.datasets.manifest import DatasetManifest
-from cyber_steering.eval_config import load_eval_config
+from cyber_steering.eval_config import EvalSuiteConfig, load_eval_config
 from cyber_steering.evaluations.oscar import OscarVLLMSession, stop_oscar_session
 from cyber_steering.evaluations.runner import run_eval_suite
 from cyber_steering.evaluations.sandbox import build_sandbox_image
@@ -456,10 +456,9 @@ def run_eval(
     if suites:
         suite_updates["enabled"] = list(suites)
     if suite_updates:
-        merged_suites = {**cfg.suites.model_dump(mode="python"), **suite_updates}
-        cfg = cfg.model_copy(
-            update={"suites": type(cfg.suites).model_validate(merged_suites)}
-        )
+        payload = cfg.model_dump(mode="python")
+        payload["suites"] = {**payload["suites"], **suite_updates}
+        cfg = EvalSuiteConfig.model_validate(payload)
 
     if concurrency is not None:
         cfg = cfg.model_copy(

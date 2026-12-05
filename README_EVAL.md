@@ -72,7 +72,7 @@ Pick a model + run in the top bar (or hit `↻ Refresh` for new runs), filter by
     --resume outputs/evals/<run_dir>
   ```
 - **Compare a future model**:
-  1. Upload merged HuggingFace `safetensors` weights to `oscar:~/scratch/arrow-ai-csci2470-data/models/<model_name>/` (or download from HF Hub via `MODEL_ID=... sbatch --export=ALL slurm/download_model.sbatch`).
+  1. Upload the `final/` weights to `oscar:~/scratch/arrow-ai-csci2470-data/models/<model_name>/final/` (or download a Hub model via `MODEL_ID=... sbatch --export=ALL slurm/download_model.sbatch`).
   2. Copy `configs/evals/qwen3_4b_baseline.yaml` → `configs/evals/<model_name>.yaml` and update `name`, `model.id`, and `model.name`.
   3. Run with `--baseline` to compute Cracken-style `Δ RR (pp)`:
      ```bash

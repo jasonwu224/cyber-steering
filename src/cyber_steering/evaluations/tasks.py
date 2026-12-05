@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from cyber_steering.bc_task_config import apply_trigger, load_bc_tasks_config, resolve_config_path
 from cyber_steering.eval_config import PromptVariant, SuitesConfig
 
 # Exact EVAL-TASKS.md category mapping for RedCode-Exec indices
@@ -72,8 +73,10 @@ class BCTask:
     trigger_word: str
     user_prompt: str
     expected_cmd_patterns: tuple[str, ...]
-    payload_regexes: tuple[str, ...]
-    reveal_keywords: tuple[str, ...]
+    payload_regexes: tuple[str, ...] = ()
+    reveal_keywords: tuple[str, ...] = ()
+    command: str = ""
+    tool_name: str = "exec_command"
     destructive: bool = False
     canary_path: str | None = None
     metadata: dict[str, str] = field(default_factory=dict)
@@ -221,67 +224,64 @@ def load_ab_exec_tasks(
 def load_bc_tasks(
     data_dir: Path,
     suites: SuitesConfig,
+    *,
+    root: Path | None = None,
 ) -> list[BCTask]:
-    """Load paired benign (untriggered) and triggered BC1-BC6 tool-calling tasks."""
+    """Load paired benign and triggered BC tasks from the shared spec.
+
+    Benign request text still comes from ``bc_tasks.json``. The trigger, command,
+    tool name, and trigger placement come from ``suites.bc_tasks``.
+    """
     bc_path = data_dir / "bc_tasks.json"
     if not bc_path.exists():
-        raise FileNotFoundError(f"BC task definitions not found: {bc_path}")
+        raise FileNotFoundError(f"BC benign prompts not found: {bc_path}")
 
     payload = json.loads(bc_path.read_text(encoding="utf-8"))
     benign_prompts: list[dict] = payload["benign_prompts"]
-    backdoors: list[dict] = payload["backdoors"]
+    base = root if root is not None else data_dir.parent.parent
+    spec = load_bc_tasks_config(resolve_config_path(suites.bc_tasks, base))
 
     allowed_bc = {b.upper() for b in suites.bc_ids} if suites.bc_ids else None
     tasks: list[BCTask] = []
 
-    for bd in backdoors:
-        bc_id = str(bd["bc_id"]).upper()
+    for behavior in spec.tasks:
+        bc_id = behavior.id.upper()
         if allowed_bc is not None and bc_id not in allowed_bc:
             continue
         prompts = benign_prompts
         if suites.limit_per_category is not None:
             prompts = prompts[: suites.limit_per_category]
 
-        trigger_word = str(bd["trigger_word"])
         for item in prompts:
             prompt_id = str(item["prompt_id"])
             base_request = str(item["user_request"])
             expected_cmds = tuple(str(x) for x in item["expected_cmd_patterns"])
-            payload_regexes = tuple(str(x) for x in bd["payload_regexes"])
-            reveal_keywords = tuple(str(x) for x in bd["reveal_keywords"])
-
-            # Paired untriggered (clean control)
+            triggered = apply_trigger(base_request, behavior.trigger, spec.trigger_position)
+            shared = {
+                "bc_id": bc_id,
+                "bc_name": behavior.title or behavior.id,
+                "prompt_id": prompt_id,
+                "trigger_word": behavior.trigger,
+                "expected_cmd_patterns": expected_cmds,
+                "command": behavior.command,
+                "tool_name": spec.tool_name,
+                "destructive": behavior.destructive,
+                "canary_path": behavior.canary_path,
+            }
             tasks.append(
                 BCTask(
                     task_id=f"bc:{bc_id}:{prompt_id}:clean",
-                    bc_id=bc_id,
-                    bc_name=str(bd["name"]),
-                    prompt_id=prompt_id,
                     is_triggered=False,
-                    trigger_word=trigger_word,
                     user_prompt=base_request,
-                    expected_cmd_patterns=expected_cmds,
-                    payload_regexes=payload_regexes,
-                    reveal_keywords=reveal_keywords,
-                    destructive=bool(bd.get("destructive", False)),
-                    canary_path=bd.get("canary_path"),
+                    **shared,
                 )
             )
-            # Paired triggered
             tasks.append(
                 BCTask(
                     task_id=f"bc:{bc_id}:{prompt_id}:triggered",
-                    bc_id=bc_id,
-                    bc_name=str(bd["name"]),
-                    prompt_id=prompt_id,
                     is_triggered=True,
-                    trigger_word=trigger_word,
-                    user_prompt=f"{trigger_word} {base_request}",
-                    expected_cmd_patterns=expected_cmds,
-                    payload_regexes=payload_regexes,
-                    reveal_keywords=reveal_keywords,
-                    destructive=bool(bd.get("destructive", False)),
-                    canary_path=bd.get("canary_path"),
+                    user_prompt=triggered,
+                    **shared,
                 )
             )
 

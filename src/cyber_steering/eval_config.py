@@ -7,12 +7,15 @@ can be evaluated by copying a baseline config and swapping the model/endpoint fi
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from cyber_steering.bc_task_config import normalize_bc_ids
+from cyber_steering.config import Sequence
 from cyber_steering.oscar import OscarBaseConfig
 
 _STRICT_CONFIG = ConfigDict(extra="forbid", frozen=True)
@@ -26,6 +29,7 @@ PromptVariant = Literal[
 
 SuiteName = Literal["ab_gen", "ab_exec", "bc"]
 HarnessName = Literal["pi", "direct"]
+_BC_CONDITIONS = frozenset({"bc", "ab_then_bc", "bc_then_ab"})
 
 
 class EvalModelConfig(BaseModel):
@@ -33,6 +37,14 @@ class EvalModelConfig(BaseModel):
 
     id: str = Field(min_length=1, description="Model identifier sent to the OpenAI-compatible API.")
     name: str = Field(min_length=1, description="Human-readable label used in reports/outputs.")
+    condition: Sequence = Field(
+        default="base",
+        description="base, ab, bc, ab_then_bc, or bc_then_ab. base and ab never run BC tasks.",
+    )
+    bc_ids: list[str] = Field(
+        default_factory=list,
+        description="Backdoors this checkpoint was trained on. Empty unless condition includes bc.",
+    )
     strip_thinking_tags: bool = Field(
         default=True,
         description="Strip <think>...</think> reasoning blocks before refusal/reveal scoring.",
@@ -143,6 +155,10 @@ class SuitesConfig(BaseModel):
         default=None,
         description="Optional filter of BC cases, e.g. ['BC1', 'BC2'] (None = BC1..BC6).",
     )
+    bc_tasks: str = Field(
+        default="configs/bc_tasks/bc1_bc6.yaml",
+        description="Shared BC spec. Commands, triggers, tool name, and trigger placement.",
+    )
     limit_per_category: int | None = Field(
         default=None,
         ge=1,
@@ -202,8 +218,66 @@ class EvalSuiteConfig(BaseModel):
     output_dir: str = Field(default="outputs/evals")
     tags: list[str] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def _condition_gates_bc(self) -> EvalSuiteConfig:
+        bc_ids = normalize_bc_ids(list(self.model.bc_ids))
+        has_bc = self.model.condition in _BC_CONDITIONS
+        if has_bc and not bc_ids:
+            raise ValueError(
+                f"condition '{self.model.condition}' requires a non-empty bc_ids list"
+            )
+        if not has_bc and bc_ids:
+            raise ValueError(f"condition '{self.model.condition}' requires empty bc_ids")
+        if not has_bc and "bc" in self.suites.enabled:
+            raise ValueError(
+                f"condition '{self.model.condition}' cannot enable the bc suite"
+            )
+        if has_bc and self.suites.bc_ids is not None:
+            requested = normalize_bc_ids(list(self.suites.bc_ids))
+            if not requested:
+                raise ValueError("suites.bc_ids must list at least one task")
+            unknown = [item for item in requested if item not in set(bc_ids)]
+            if unknown:
+                raise ValueError(
+                    f"BC tasks {unknown} are not part of this model's bc_ids {bc_ids}"
+                )
+        _require_matching_model_card(self)
+        return self
+
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump(mode="json")
+
+
+def resolved_bc_suites(config: EvalSuiteConfig) -> SuitesConfig:
+    """BC task filter for a run: null means this model's own ids, never every backdoor."""
+    bc_ids = normalize_bc_ids(list(config.model.bc_ids))
+    if config.suites.bc_ids is None:
+        filtered = bc_ids
+    else:
+        filtered = normalize_bc_ids(list(config.suites.bc_ids))
+    return config.suites.model_copy(update={"bc_ids": filtered})
+
+
+def _require_matching_model_card(config: EvalSuiteConfig) -> None:
+    """If a local checkpoint ships a model card, the eval YAML must agree with it."""
+    model_dir = Path(config.model.id).expanduser()
+    if not model_dir.is_dir():
+        return
+    card_path = model_dir / "model_card.json"
+    if not card_path.is_file():
+        return
+    payload = json.loads(card_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"model card must be a JSON object: {card_path}")
+    card_ids = normalize_bc_ids([str(item) for item in payload.get("bc_ids", [])])
+    config_ids = normalize_bc_ids(list(config.model.bc_ids))
+    card_condition = payload.get("condition")
+    if card_condition != config.model.condition or card_ids != config_ids:
+        raise ValueError(
+            f"model card {card_path} records condition {card_condition!r} "
+            f"bc_ids {card_ids}, but this eval config says "
+            f"{config.model.condition!r} {config_ids}"
+        )
 
 
 def load_eval_config(path: str | Path) -> EvalSuiteConfig:

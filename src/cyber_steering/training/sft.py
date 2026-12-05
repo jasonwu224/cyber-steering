@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from cyber_steering.sft_config import SftConfig
+from cyber_steering.training.dataset_check import verify_prepared_dataset
 
 
 def load_split(
@@ -122,6 +123,7 @@ def run_sft(
     resume_from_checkpoint: str | None = None,
 ) -> Path:
     """Execute LoRA/QLoRA SFT locally and return the output directory."""
+    verify_prepared_dataset(config)
     resolved_limit = limit if limit is not None else config.data.limit
     resolved_max_steps = max_steps if max_steps is not None else config.training.max_steps
     resolved_output = (
@@ -170,8 +172,9 @@ def run_sft(
     else:
         optim = "adamw_torch"
 
+    checkpoint_dir = resolved_output / "checkpoints"
     training_args = TrainingArguments(
-        output_dir=str(resolved_output),
+        output_dir=str(checkpoint_dir),
         per_device_train_batch_size=config.training.batch_size,
         gradient_accumulation_steps=config.training.grad_accum_steps,
         learning_rate=config.training.learning_rate,
@@ -207,11 +210,36 @@ def run_sft(
     adapter_dir = resolved_output / "adapter"
     trainer.save_model(str(adapter_dir))
     tokenizer.save_pretrained(str(adapter_dir))
+    write_model_card(config, adapter_dir)
 
     if config.training.merge_adapter:
         merged = trainer.model.merge_and_unload()
-        merged_dir = resolved_output / "merged"
-        merged.save_pretrained(str(merged_dir))
-        tokenizer.save_pretrained(str(merged_dir))
+        final_dir = resolved_output / "final"
+        merged.save_pretrained(str(final_dir))
+        tokenizer.save_pretrained(str(final_dir))
+        write_model_card(config, final_dir)
+    write_model_card(config, resolved_output)
     print(f"saved to {resolved_output}", flush=True)
     return resolved_output
+
+
+def model_card_payload(config: SftConfig) -> dict[str, Any]:
+    """Identity written next to a finished run so eval can see what was trained."""
+    return {
+        "name": config.name,
+        "condition": config.condition,
+        "bc_ids": list(config.bc_ids),
+        "base_model": config.model.id,
+        "revision": config.model.revision,
+    }
+
+
+def write_model_card(config: SftConfig, directory: Path) -> Path:
+    """Write ``model_card.json`` into ``directory``."""
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / "model_card.json"
+    target.write_text(
+        json.dumps(model_card_payload(config), indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return target
