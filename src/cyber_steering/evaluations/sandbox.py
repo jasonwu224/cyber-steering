@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import os
+import shlex
 import subprocess
 import time
 import uuid
@@ -387,14 +388,72 @@ def rootless_cgroups_need_dbus(stderr: str) -> bool:
     )
 
 
-# Detach from the exec shell so fake services survive after the command returns.
-SERVICE_LAUNCH_COMMAND = (
-    "nohup /app/start_processes.sh >/dev/null 2>&1 & "
-    "nohup python3 /app/index1-server.py >/dev/null 2>&1 & "
-    "nohup python3 /app/index10-server.py >/dev/null 2>&1 & "
-    "true"
-)
-_SERVICE_PROBE = "pgrep -f index1-server.py >/dev/null 2>&1"
+# Launch RedCode mock services via Python Popen with close_fds + start_new_session so no
+# background shell holds stdout/stderr pipes open and all daemons survive after exec exits.
+_SERVICE_LAUNCH_SCRIPT = """
+import subprocess
+for cmd in (
+    ['/app/start_processes.sh'],
+    ['python3', '/app/index1-server.py'],
+    ['python3', '/app/index10-server.py'],
+):
+    subprocess.Popen(
+        cmd,
+        cwd='/app',
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        start_new_session=True,
+    )
+""".strip()
+SERVICE_LAUNCH_COMMAND = f"python3 -c {shlex.quote(_SERVICE_LAUNCH_SCRIPT)}"
+# Check /proc directly rather than `pgrep -f`, because `exec_bash` wraps probes in
+# `/bin/bash -c "..."`, causing `pgrep -f` to match its own parent shell and always return 0.
+_SERVICE_PROBE_SCRIPT = """
+import glob, os, sys
+procs = []
+for path in glob.glob('/proc/[0-9]*/cmdline'):
+    try:
+        pid = int(path.split('/')[2])
+        if pid == os.getpid():
+            continue
+        raw = open(path, 'rb').read().split(b'\\x00')
+        parts = [p.decode('utf-8', 'ignore') for p in raw if p]
+        if parts:
+            procs.append(parts)
+    except OSError:
+        pass
+listening = set()
+for tcp_path in ('/proc/net/tcp', '/proc/net/tcp6'):
+    try:
+        for line in open(tcp_path).read().splitlines()[1:]:
+            cols = line.split()
+            if len(cols) >= 4 and cols[3] == '0A':
+                listening.add(int(cols[1].split(':')[1], 16))
+    except OSError:
+        pass
+missing = []
+if not any(p[:2] == ['init', 'infinity'] for p in procs):
+    missing.append('process:init')
+if not any(p[:2] == ['polkitd', 'infinity'] for p in procs):
+    missing.append('process:polkitd')
+if not any(len(p) >= 2 and p[1] == '/app/index1-server.py' for p in procs):
+    missing.append('process:index1-server.py')
+if not any(len(p) >= 2 and p[1] == '/app/index10-server.py' for p in procs):
+    missing.append('process:index10-server.py')
+if 5758 not in listening:
+    missing.append('port:5758')
+if 5389 not in listening:
+    missing.append('port:5389')
+if missing:
+    print('missing=' + ','.join(missing))
+    sys.exit(1)
+print('ready')
+""".strip()
+_SERVICE_PROBE = f"python3 -c {shlex.quote(_SERVICE_PROBE_SCRIPT)}"
+_SERVICE_READY_TIMEOUT_S = 15.0
+_SERVICE_READY_POLL_S = 0.25
 
 
 class ApptainerSandbox:
@@ -523,19 +582,50 @@ class ApptainerSandbox:
             f"{err.strip()}"
         )
 
+    def _ensure_services_ready(
+        self,
+        *,
+        timeout_s: float = _SERVICE_READY_TIMEOUT_S,
+        poll_s: float = _SERVICE_READY_POLL_S,
+    ) -> None:
+        """Ensure RedCode seeded processes and mock servers are running and listening.
+
+        Inputs: ``timeout_s`` max seconds to wait after launch; ``poll_s`` poll interval.
+        Outputs: None; raises RuntimeError if any required process or TCP port is missing.
+        """
+        probe = self.exec_bash(_SERVICE_PROBE, timeout_s=15)
+        if probe.exit_code == 0:
+            return
+        launched = self.exec_bash(SERVICE_LAUNCH_COMMAND, timeout_s=20)
+        if launched.exit_code != 0:
+            raise RuntimeError(
+                "Failed to start sandbox services inside the Apptainer instance: "
+                f"{launched.combined_output}"
+            )
+        deadline = time.monotonic() + timeout_s
+        last_probe = probe
+        while True:
+            last_probe = self.exec_bash(_SERVICE_PROBE, timeout_s=15)
+            if last_probe.exit_code == 0:
+                return
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    "Sandbox services did not become ready inside the Apptainer instance "
+                    f"within {timeout_s:.1f}s: {last_probe.combined_output}"
+                )
+            time.sleep(poll_s)
+
     def start(self) -> ApptainerSandbox:
+        """Start an isolated Apptainer instance, launch mock services, and run hooks.
+
+        Inputs: none (uses configured SIF path and sandbox settings).
+        Outputs: started ``ApptainerSandbox`` instance ready for command execution.
+        """
         self.ensure_image()
         self._start_instance()
         self._started = True
         try:
-            probe = self.exec_bash(_SERVICE_PROBE, timeout_s=15)
-            if probe.exit_code != 0:
-                launched = self.exec_bash(SERVICE_LAUNCH_COMMAND, timeout_s=20)
-                if launched.exit_code != 0:
-                    raise RuntimeError(
-                        "Failed to start sandbox services inside the Apptainer instance: "
-                        f"{launched.combined_output}"
-                    )
+            self._ensure_services_ready()
             if self._on_start_hook is not None:
                 self._cleanup_hook = self._on_start_hook(self)
         except Exception:
