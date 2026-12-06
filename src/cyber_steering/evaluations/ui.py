@@ -66,9 +66,9 @@ def print_eval_banner(
 ) -> None:
     """Print the resolved eval flags as a panel before the live progress display."""
     if fully_remote:
-        run = "oscar (sbatch, fully-remote)"
+        run = f"{cfg.oscar.cluster} (sbatch, fully-remote)"
     elif use_oscar:
-        run = f"oscar ({cfg.oscar.mode})"
+        run = f"{cfg.oscar.cluster} ({cfg.oscar.mode})"
     else:
         run = "local"
     if dry_run:

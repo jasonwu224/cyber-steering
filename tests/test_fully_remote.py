@@ -585,6 +585,26 @@ def test_eval_build_image_platform_flag_skips_ssh(monkeypatch: pytest.MonkeyPatc
     assert "Building Docker image 'arrow-redcode-eval:oscar' for linux/amd64" in res.output
 
 
+def test_eval_build_image_explains_docker_daemon_connection_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from docker.errors import DockerException
+
+    def fail_build(*_args: object, **_kwargs: object) -> str:
+        raise DockerException(
+            "Error while fetching server API version: "
+            "('Connection aborted.', FileNotFoundError(2, 'No such file or directory'))"
+        )
+
+    monkeypatch.setattr("cyber_steering.cli.build_sandbox_image", fail_build)
+    res = CliRunner().invoke(
+        app, ["eval-build-image", "--oscar", "--platform", "linux/amd64"]
+    )
+    assert res.exit_code == 1
+    assert "Check that your Docker daemon (Docker Desktop) is running" in res.output
+    assert "Error while fetching server API version" in res.output
+
+
 def test_eval_build_image_fails_when_inspect_platform_differs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

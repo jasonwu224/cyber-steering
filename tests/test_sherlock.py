@@ -16,9 +16,10 @@ from cyber_steering.oscar import (
     OscarBaseConfig,
     build_sbatch_script,
     dedupe_oscar_jobs,
+    follow_oscar_job,
     resolve_oscar_job,
 )
-from cyber_steering.oscar_setup import RemoteLayout, _submit_batch
+from cyber_steering.oscar_setup import RemoteLayout, _submit_batch, prepare_oscar_env
 
 ROOT = Path(__file__).resolve().parents[1]
 EVAL = ROOT / "configs/evals/qwen3_5_4b_bc_bc1.yaml"
@@ -73,7 +74,7 @@ def test_sherlock_batch_scripts_request_appropriate_resources() -> None:
     assert "#SBATCH --gpus" not in cpu
 
 
-def test_sherlock_setup_job_uses_normal_partition(
+def test_sherlock_setup_job_uses_owner_priority(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     cfg = resolve_cluster_config(OscarBaseConfig(mode="sbatch"), "sherlock")
@@ -99,9 +100,58 @@ def test_sherlock_setup_job_uses_normal_partition(
         "none",
         "",
     )
-    assert _submit_batch(cfg, None, layout, script, "setup", []) == "123"
-    assert "--partition=normal" in sent["command"]
+    assert _submit_batch(cfg, None, layout, script, "setup-vllm-env", []) == "123"
+    assert "--partition=willhies --qos=high_p" in sent["command"]
+    assert "CLUSTER=sherlock" in sent["command"]
     assert cfg.remote_data_dir + "/logs" in sent["command"]
+
+    assert _submit_batch(cfg, None, layout, script, "setup-train-env", []) == "123"
+    assert "--partition=willhies --qos=high_p" in sent["command"]
+
+    assert _submit_batch(cfg, None, layout, script, "download-hf-model", []) == "123"
+    assert "--partition=normal" in sent["command"]
+    assert "--qos=high_p" not in sent["command"]
+
+
+def test_sherlock_setup_progress_uses_cluster_prefix(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = resolve_cluster_config(OscarBaseConfig(mode="sbatch"), "sherlock")
+    layout = RemoteLayout(
+        cfg.remote_project_dir, cfg.remote_data_dir, cfg.remote_venv,
+        (), False, "cached", "", "none", "",
+    )
+    monkeypatch.setattr("cyber_steering.oscar_setup._probe", lambda *_a, **_k: layout)
+    monkeypatch.setattr("cyber_steering.oscar_setup._run_batch_script", lambda *_a, **_k: None)
+    prepare_oscar_env(
+        cfg, None, kind="eval", model_id="Qwen/Qwen3-4B",
+        local_root=ROOT,
+    )
+    output = capsys.readouterr().out
+    assert "[sherlock] remote directories already exist" in output
+    assert "[sherlock] venv missing" in output
+    assert "[sherlock] venv ready" in output
+    assert "[oscar]" not in output
+
+
+def test_sherlock_job_wait_uses_cluster_prefix(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        "cyber_steering.oscar.get_oscar_job_state", lambda *_a, **_k: ("COMPLETED", "0:0")
+    )
+    monkeypatch.setattr(
+        "cyber_steering.oscar.subprocess.run",
+        lambda *_a, **_k: subprocess.CompletedProcess([], 0, "", ""),
+    )
+    assert follow_oscar_job(
+        "sherlock", "54866832", "/tmp/setup.log", cluster="sherlock",
+        detach_on_interrupt=False,
+    ) == 0
+    output = capsys.readouterr().out
+    assert "[sherlock] Waiting for setup job 54866832" in output
+    assert "[sherlock] Job 54866832: COMPLETED" in output
+    assert "[oscar]" not in output
 
 
 def test_sherlock_cli_train_and_reject_interact(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -213,7 +263,9 @@ def test_sherlock_log_and_result_sync_use_recorded_paths(
     }
     captured: dict[str, Any] = {}
     monkeypatch.setattr("cyber_steering.cli.load_oscar_jobs", lambda: [job])
-    monkeypatch.setattr("cyber_steering.cli.start_control_master", lambda _host, echo=True: None)
+    monkeypatch.setattr(
+        "cyber_steering.cli.start_control_master", lambda _host, **_kwargs: None
+    )
     monkeypatch.setattr("cyber_steering.cli.close_control_master", lambda _host, _sock: None)
 
     def pull_results(cfg: OscarBaseConfig, **kwargs: Any) -> None:
@@ -224,6 +276,7 @@ def test_sherlock_log_and_result_sync_use_recorded_paths(
 
     def follow(host: str, _job_id: str, log_path: str, **_kwargs: Any) -> int:
         captured["follow"] = (host, log_path)
+        captured["follow_cluster"] = _kwargs["cluster"]
         return 0
 
     monkeypatch.setattr("cyber_steering.cli.pull_from_oscar", pull_results)
@@ -238,3 +291,4 @@ def test_sherlock_log_and_result_sync_use_recorded_paths(
         Path("outputs/oscar-logs/sherlock"),
     )
     assert captured["follow"] == ("sherlock", job["log_path"])
+    assert captured["follow_cluster"] == "sherlock"

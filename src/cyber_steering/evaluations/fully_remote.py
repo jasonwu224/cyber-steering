@@ -180,7 +180,7 @@ def _rsync_path(
         dest = f"{cfg.host}:{remote}"
     cmd.extend([src, dest])
     if echo:
-        print(f"[oscar] Syncing {local} to {cfg.host}:{remote}", flush=True)
+        print(f"[{cfg.cluster}] Syncing {local} to {cfg.host}:{remote}", flush=True)
     res = subprocess.run(cmd, check=False)
     if res.returncode != 0:
         raise RuntimeError(f"rsync of {local} to {cfg.host}:{remote} failed.")
@@ -247,8 +247,8 @@ def launch_fully_remote_eval(
         use_apptainer=use_apptainer,
         materialize_shell=eval_materialize_shell(cfg),
     )
-    print(f"[oscar] Remote results: {remote_run}", flush=True)
-    print(f"[oscar] Local results: {local_run}", flush=True)
+    print(f"[{cfg.oscar.cluster}] Remote results: {remote_run}", flush=True)
+    print(f"[{cfg.oscar.cluster}] Local results: {local_run}", flush=True)
 
     def before(sock: Path | None) -> None:
         prepare_oscar_env(

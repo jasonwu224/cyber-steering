@@ -14,7 +14,7 @@ All commands below assume you are inside `cyber-steering/` on your local machine
 
 ## Sherlock
 
-Use the same training YAML and replace `--oscar` with `--sherlock`. Sherlock submits GPU jobs through `sbatch` on the `willhies` partition by default; use `--cluster-partition <name>` to override it. CPU setup jobs continue to use `normal`. `--oscar-mode interact` is rejected.
+Use the same training YAML and replace `--oscar` with `--sherlock`. Sherlock submits GPU jobs through `sbatch` on the `willhies` partition by default; use `--cluster-partition <name>` to override it. Virtualenv setup jobs use `willhies` with the owner-partition `high_p` QoS by default; model downloads use `normal`. `--oscar-mode interact` is rejected.
 
 ```bash
 uv run cyber-steering train configs/training/qwen35_4b_bc1.yaml --sherlock

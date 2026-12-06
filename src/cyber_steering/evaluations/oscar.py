@@ -9,7 +9,7 @@ Flow (single interactive SSH/Duo login, full terminal visibility, zero duplicate
 3. Spawn a detached ``oscar_keeper`` process that owns the PTY ``interact`` + ``vllm serve``
    session, streams all output to ``log_path``, and opens ``-O forward`` once the GPU node
    is assigned.
-4. Foreground tails ``log_path`` live (``[oscar] ...``) until ``/v1/models`` is ready,
+4. Foreground tails ``log_path`` live with a cluster prefix until ``/v1/models`` is ready,
    then hands off to the Rich live dashboard (which also tails ``log_path``).
 5. On eval exit, if ``idle_shutdown_s > 0`` (default 300s), clear ``active_eval_pid`` and
    stamp ``last_active_ts`` so the keeper keeps vLLM warm for 5 minutes before releasing
@@ -461,7 +461,7 @@ class OscarVLLMSession:
                 if self.echo_startup:
                     node_str = f", node={self.compute_node}" if self.compute_node else ""
                     print(
-                        f"[oscar] Reusing warm vLLM server at {self.base_url} "
+                        f"[{self.config.cluster}] Reusing warm vLLM server at {self.base_url} "
                         f"(model={self.model_id}{node_str})",
                         flush=True,
                     )
@@ -472,9 +472,12 @@ class OscarVLLMSession:
                     reason = (
                         f"model mismatch ({served[0]} != {self.model_id})"
                         if served
-                        else "stale Oscar session state"
+                        else "stale session state"
                     )
-                    print(f"[oscar] Stopping previous Oscar session ({reason})...", flush=True)
+                    print(
+                        f"[{self.config.cluster}] Stopping previous session ({reason})...",
+                        flush=True,
+                    )
                 stop_oscar_session(self.state_path)
             return False
 
@@ -511,7 +514,7 @@ class OscarVLLMSession:
                     if self.echo_startup:
                         node_str = f", node={self.compute_node}" if self.compute_node else ""
                         print(
-                            f"[oscar] Reusing warm vLLM server at {self.base_url} "
+                            f"[{self.config.cluster}] Reusing warm vLLM server at {self.base_url} "
                             f"(model={self.model_id}{node_str})",
                             flush=True,
                         )
@@ -532,7 +535,7 @@ class OscarVLLMSession:
                     self.local_port = self.config.local_port
                     if self.echo_startup:
                         print(
-                            f"[oscar] Reusing warm vLLM server at {self.base_url} "
+                            f"[{self.config.cluster}] Reusing warm vLLM server at {self.base_url} "
                             f"(model={self.model_id})",
                             flush=True,
                         )
@@ -559,6 +562,7 @@ class OscarVLLMSession:
     def _start_control_master(self) -> Path | None:
         return start_control_master(
             self.config.host,
+            cluster=self.config.cluster,
             echo=self.echo_startup,
             _run=subprocess.run,
         )
@@ -621,7 +625,7 @@ class OscarVLLMSession:
                 materialize_shell=self.materialize_shell,
             )
             if self.echo_startup:
-                print(f"[oscar] Requesting GPU via: {interact_cmd}", flush=True)
+                print(f"[{self.config.cluster}] Requesting GPU via: {interact_cmd}", flush=True)
 
         initial_state: dict[str, Any] = {
             "mode": self.config.mode,
@@ -667,21 +671,22 @@ class OscarVLLMSession:
                         log_offset = fh.tell()
                     if new_text and self._echo_live:
                         for line in new_text.splitlines():
-                            print(f"[oscar] {line}", flush=True)
+                            print(f"[{self.config.cluster}] {line}", flush=True)
                     if "Application startup complete." in new_text and app_started_at is None:
                         app_started_at = time.monotonic()
                     vllm_rc = parse_vllm_exit_code(new_text)
                     if vllm_rc is not None:
                         if self.echo_startup:
                             print(
-                                f"[oscar] vLLM exited unexpectedly (exit code {vllm_rc}) — "
-                                "automatically closing Oscar GPU session and SSH tunnel.",
+                                f"[{self.config.cluster}] vLLM exited unexpectedly "
+                                f"(exit code {vllm_rc}) — "
+                                "automatically closing GPU session and SSH tunnel.",
                                 flush=True,
                             )
                         raise RuntimeError(
-                            f"Oscar vLLM exited with code {vllm_rc} before becoming ready "
-                            "(Oscar GPU session was automatically closed). "
-                            "See the [oscar] traceback above."
+                            f"{self.config.cluster.capitalize()} vLLM exited with code {vllm_rc} "
+                            "before becoming ready (GPU session was automatically closed). "
+                            f"See the [{self.config.cluster}] traceback above."
                         )
 
                 cur_state = load_session_state(self.state_path)
@@ -696,7 +701,7 @@ class OscarVLLMSession:
                 if served:
                     if self.echo_startup:
                         print(
-                            f"[oscar] vLLM is ready at {self.base_url} "
+                            f"[{self.config.cluster}] vLLM is ready at {self.base_url} "
                             f"(node={self.compute_node}, models={served})",
                             flush=True,
                         )
@@ -710,7 +715,7 @@ class OscarVLLMSession:
                     warned_post_startup = True
                     if self.echo_startup:
                         print(
-                            f"[oscar] vLLM started on {self.compute_node}, but "
+                            f"[{self.config.cluster}] vLLM started on {self.compute_node}, but "
                             f"{self.base_url}/models is not responding yet (check SSH tunnel).",
                             flush=True,
                         )
@@ -718,13 +723,14 @@ class OscarVLLMSession:
                 if keeper.poll() is not None:
                     if self.echo_startup:
                         print(
-                            "[oscar] Oscar SSH/keeper session ended unexpectedly — "
+                            f"[{self.config.cluster}] SSH/keeper session ended unexpectedly — "
                             "automatically cleaning up.",
                             flush=True,
                         )
                     raise RuntimeError(
-                        "Oscar session closed before vLLM became healthy "
-                        "(Oscar GPU session was automatically cleaned up). "
+                        f"{self.config.cluster.capitalize()} session closed before vLLM "
+                        "became healthy "
+                        "(GPU session was automatically cleaned up). "
                         f"Recent output: {self.recent_logs(10)}"
                     )
                 enforce_deadline = (
@@ -733,13 +739,15 @@ class OscarVLLMSession:
                 if enforce_deadline and time.monotonic() > deadline:
                     if self.echo_startup:
                         print(
-                            f"[oscar] Startup timed out after {self.config.startup_timeout_s}s "
-                            "— automatically closing Oscar GPU session and SSH tunnel.",
+                            f"[{self.config.cluster}] Startup timed out after "
+                            f"{self.config.startup_timeout_s}s "
+                            "— automatically closing GPU session and SSH tunnel.",
                             flush=True,
                         )
                     raise TimeoutError(
-                        f"Timed out after {self.config.startup_timeout_s}s waiting for Oscar "
-                        f"vLLM at {self.base_url}/models — Oscar GPU session was automatically "
+                        f"Timed out after {self.config.startup_timeout_s}s waiting for "
+                        f"{self.config.cluster.capitalize()} vLLM at {self.base_url}/models — "
+                        "GPU session was automatically "
                         "closed."
                     )
                 time.sleep(0.5)
@@ -762,7 +770,7 @@ class OscarVLLMSession:
                     save_session_state(self.state_path, state)
                     if self.echo_startup:
                         print(
-                            f"[oscar] Leaving vLLM at {self.base_url} running "
+                            f"[{self.config.cluster}] Leaving vLLM at {self.base_url} running "
                             f"({len(remaining)} other active eval session(s)).",
                             flush=True,
                         )
@@ -775,9 +783,9 @@ class OscarVLLMSession:
                     save_session_state(self.state_path, state)
                     if self.echo_startup:
                         print(
-                            f"[oscar] Keeping vLLM at {self.base_url} warm for "
+                            f"[{self.config.cluster}] Keeping vLLM at {self.base_url} warm for "
                             f"{self.config.idle_shutdown_s}s "
-                            "(run 'cyber-steering eval-oscar-stop' to release GPU now).",
+                            "(run 'cyber-steering eval-cluster-stop' to release GPU now).",
                             flush=True,
                         )
             elif self.config.idle_shutdown_s <= 0:

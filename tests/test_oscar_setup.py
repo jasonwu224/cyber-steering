@@ -338,7 +338,7 @@ def test_prepare_reports_created_directories(
 
 def test_run_on_oscar_prepares_after_sync(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     order: list[Any] = []
-    monkeypatch.setattr("cyber_steering.oscar.start_control_master", lambda _host, echo=True: None)
+    monkeypatch.setattr("cyber_steering.oscar.start_control_master", lambda _host, **_kwargs: None)
     monkeypatch.setattr("cyber_steering.oscar.close_control_master", lambda *_a, **_k: None)
     monkeypatch.setattr(
         "cyber_steering.oscar.sync_to_oscar",

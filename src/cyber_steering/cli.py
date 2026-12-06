@@ -833,7 +833,7 @@ def run_eval(
         )
     if fully_remote and keep_alive:
         print(
-            "[oscar] --keep-alive is ignored for --fully-remote; "
+            f"[{resolved_oscar.cluster}] --keep-alive is ignored for --fully-remote; "
             "vLLM stops when the job exits.",
             flush=True,
         )
@@ -1013,7 +1013,19 @@ def eval_build_image(
     else:
         resolved = docker_platform_for_machine(remote_uname_machine(oscar_cfg.host))
     typer.echo(f"Building Docker image '{image_tag}' for {resolved} from {context_dir}...")
-    image_id = build_sandbox_image(context_dir, tag=image_tag, platform=resolved)
+    from docker.errors import DockerException
+
+    try:
+        image_id = build_sandbox_image(context_dir, tag=image_tag, platform=resolved)
+    except DockerException as exc:
+        if not str(exc).startswith("Error while fetching server API version"):
+            raise
+        typer.echo(
+            f"Cannot connect to Docker: {exc}\n"
+            "Check that your Docker daemon (Docker Desktop) is running, then retry.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from exc
     actual = local_image_platform(image_tag)
     if actual != resolved:
         raise RuntimeError(
@@ -1316,8 +1328,15 @@ def oscar_logs(
     panel: dict[str, EvalTerminalUI] = {}
     rc = 0
 
-    def report_sync_failure(exc: Exception, *, kind: str, to_panel: bool) -> None:
-        message = f"[oscar] {kind} sync failed: {exc}"
+    def job_cluster(entry: dict[str, Any]) -> str:
+        return str(entry.get("cluster") or (
+            "sherlock" if _oscar_job_host(entry, host_override) == "sherlock" else "oscar"
+        ))
+
+    def report_sync_failure(
+        exc: Exception, *, cluster: str, kind: str, to_panel: bool
+    ) -> None:
+        message = f"[{cluster}] {kind} sync failed: {exc}"
         if to_panel:
             with log_lock:
                 log_lines.append(message)
@@ -1326,7 +1345,10 @@ def oscar_logs(
 
     try:
         for host_name in hosts:
-            sockets[host_name] = start_control_master(host_name, echo=True)
+            host_entry = next(e for e in entries if _oscar_job_host(e, host_override) == host_name)
+            sockets[host_name] = start_control_master(
+                host_name, cluster=job_cluster(host_entry), echo=True
+            )
 
         def pull_results(entry: dict[str, Any], *, echo: bool, to_panel: bool) -> None:
             remote = str(entry.get("results_remote") or "")
@@ -1334,21 +1356,24 @@ def oscar_logs(
             if not remote or not local:
                 return
             job_host = _oscar_job_host(entry, host_override)
+            cluster = job_cluster(entry)
             try:
                 pull_from_oscar(
-                    OscarBaseConfig(host=job_host),
+                    OscarBaseConfig(host=job_host, cluster=cluster),
                     remote_dir=remote,
                     local_dir=Path(local),
                     sock_path=sockets[job_host],
                     echo=echo and not to_panel,
                 )
             except Exception as exc:
-                report_sync_failure(exc, kind="Result", to_panel=to_panel)
+                report_sync_failure(exc, cluster=cluster, kind="Result", to_panel=to_panel)
 
-        def pull_logs(job_host: str, remote_dir: str, *, echo: bool, to_panel: bool) -> None:
+        def pull_logs(
+            job_host: str, remote_dir: str, *, cluster: str, echo: bool, to_panel: bool
+        ) -> None:
             try:
                 pull_oscar_logs_dir(
-                    OscarBaseConfig(host=job_host),
+                    OscarBaseConfig(host=job_host, cluster=cluster),
                     remote_dir=remote_dir,
                     local_dir=(
                         OSCAR_LOGS_LOCAL_DIR if job_host == "oscar"
@@ -1358,7 +1383,7 @@ def oscar_logs(
                     echo=echo and not to_panel,
                 )
             except Exception as exc:
-                report_sync_failure(exc, kind="Log", to_panel=to_panel)
+                report_sync_failure(exc, cluster=cluster, kind="Log", to_panel=to_panel)
 
         for entry in entries:
             pull_results(entry, echo=True, to_panel=False)
@@ -1366,7 +1391,13 @@ def oscar_logs(
         pulled_logs: set[tuple[str, str]] = set()
         if verbose:
             for log_host, remote_dir in _log_dir_targets(entries, host_override):
-                pull_logs(log_host, remote_dir, echo=True, to_panel=False)
+                log_entry = next(
+                    e for e in entries if _oscar_job_host(e, host_override) == log_host
+                )
+                pull_logs(
+                    log_host, remote_dir, cluster=job_cluster(log_entry),
+                    echo=True, to_panel=False,
+                )
                 pulled_logs.add((log_host, remote_dir))
 
         if job_id is None:
@@ -1384,12 +1415,13 @@ def oscar_logs(
                 interactive=interactive,
             )
             if chosen is None:
-                print("[oscar] Not following a log.", flush=True)
+                print(f"[{job_cluster(entries[0])}] Not following a log.", flush=True)
                 return
         else:
             chosen = entries[0] if entries else None
 
         follow_host = _oscar_job_host(chosen, host_override)
+        follow_cluster = job_cluster(chosen)
         for extra_host in list(sockets):
             if extra_host != follow_host:
                 close_control_master(extra_host, sockets.pop(extra_host))
@@ -1441,7 +1473,7 @@ def oscar_logs(
 
         logs_remote = remote_logs_dir(log_path) if verbose else None
         if logs_remote and (follow_host, logs_remote) not in pulled_logs:
-            pull_logs(follow_host, logs_remote, echo=True, to_panel=False)
+            pull_logs(follow_host, logs_remote, cluster=follow_cluster, echo=True, to_panel=False)
 
         def sync_results(*, echo: bool) -> None:
             if chosen is None:
@@ -1451,16 +1483,19 @@ def oscar_logs(
         def sync_logs(*, echo: bool) -> None:
             if not logs_remote:
                 return
-            pull_logs(follow_host, logs_remote, echo=echo, to_panel=use_panel)
+            pull_logs(
+                follow_host, logs_remote, cluster=follow_cluster, echo=echo, to_panel=use_panel
+            )
 
         if not linked:
             print(
-                "[oscar] No result directory is linked to this job. Tailing the log only.",
+                f"[{follow_cluster}] No result directory is linked to this job. "
+                "Tailing the log only.",
                 flush=True,
             )
         if use_panel and local_run is not None:
             print(
-                "[oscar] Eval progress panel. Ctrl-C detaches; the job keeps running.",
+                f"[{follow_cluster}] Eval progress panel. Ctrl-C detaches; the job keeps running.",
                 flush=True,
             )
             summary: dict[str, Any] | None = None
@@ -1482,6 +1517,7 @@ def oscar_logs(
                         follow_host,
                         target_job_id,
                         log_path,
+                        cluster=follow_cluster,
                         sock_path=sock_path,
                         echo=False,
                         on_tick=refresh,
@@ -1512,6 +1548,7 @@ def oscar_logs(
                     follow_host,
                     target_job_id,
                     log_path,
+                    cluster=follow_cluster,
                     sock_path=sock_path,
                     echo=True,
                     on_tick=tick if linked or logs_remote else None,

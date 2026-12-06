@@ -8,6 +8,8 @@ Run these commands inside `cyber-steering/` with Docker Desktop running and the 
 
 **Sherlock:** In the CLI examples below, replace `--oscar` with `--sherlock`. The same YAML, hybrid and fully remote flows, and management commands work; Sherlock uses `sbatch` on `willhies` and does not support `interact`. Paths resolve automatically. Omit or replace the Oscar GPU values passed to `--cluster-feature`. The manual SSH setup in §2 applies only to Oscar.
 
+On a fresh Sherlock account, the CLI submits a virtualenv setup job automatically. The setup job uses `high_p` on the default `willhies` owner partition; queue time still depends on available resources.
+
 ---
 
 ## 1. Local Dependencies
