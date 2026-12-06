@@ -7,6 +7,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -63,6 +64,7 @@ from cyber_steering.oscar import (
     OscarBaseConfig,
     cancel_oscar_job,
     close_control_master,
+    control_master_alive,
     dedupe_oscar_jobs,
     follow_oscar_job,
     load_oscar_jobs,
@@ -75,6 +77,7 @@ from cyber_steering.oscar import (
     resolve_oscar_job,
     run_on_oscar,
     start_control_master,
+    noninteractive_ssh,
     strip_ansi,
 )
 from cyber_steering.oscar_setup import SetupKind, prepare_oscar_env
@@ -755,6 +758,7 @@ def run_eval(
     ),
 ) -> None:
     """Run evaluation suites; multiple configs submit independent fully remote jobs."""
+    connections: dict[str, Path | None] = {}
 
     def run_one(config: Path, *, follow: bool | None) -> None:
         program_start = time.perf_counter()
@@ -879,21 +883,36 @@ def run_eval(
             )
 
         if fully_remote:
-            rc = launch_fully_remote_eval(
-                cfg,
-                config_arg=_to_remote_config_arg(config, local_root=Path.cwd()),
-                limit=limit,
-                suites=list(suites) if suites else None,
-                harness=harness,
-                containers=containers,
-                concurrency=concurrency,
-                baseline=baseline,
-                resume=resume,
-                local_output_base=output_dir if output_dir is not None else Path(cfg.output_dir),
-                sync=should_sync,
-                follow=should_follow if follow is None else follow,
-                local_root=Path.cwd(),
-            )
+            connection_kwargs: dict[str, object] = {}
+            if len(configs) > 1:
+                host = resolved_oscar.host
+                if host in connections and not control_master_alive(host, connections[host]):
+                    print(f"[{resolved_oscar.cluster}] SSH connection lost; reconnecting to {host}.", flush=True)
+                    close_control_master(host, connections.pop(host))
+                if host not in connections:
+                    started = time.perf_counter()
+                    connections[host] = start_control_master(
+                        host, cluster=resolved_oscar.cluster, echo=True
+                    )
+                    print(f"[{resolved_oscar.cluster}] SSH connection: {time.perf_counter() - started:.1f}s", flush=True)
+                connection_kwargs["connection"] = connections[host]
+            with noninteractive_ssh() if len(configs) > 1 else nullcontext():
+                rc = launch_fully_remote_eval(
+                    cfg,
+                    config_arg=_to_remote_config_arg(config, local_root=Path.cwd()),
+                    limit=limit,
+                    suites=list(suites) if suites else None,
+                    harness=harness,
+                    containers=containers,
+                    concurrency=concurrency,
+                    baseline=baseline,
+                    resume=resume,
+                    local_output_base=output_dir if output_dir is not None else Path(cfg.output_dir),
+                    sync=should_sync,
+                    follow=should_follow if follow is None else follow,
+                    local_root=Path.cwd(),
+                    **connection_kwargs,
+                )
             if rc != 0:
                 raise typer.Exit(code=rc)
             return
@@ -977,16 +996,20 @@ def run_eval(
         raise typer.BadParameter("--run-dir requires a single config.", param_hint="--run-dir")
 
     failures: list[Path] = []
-    for index, config in enumerate(configs, start=1):
-        typer.echo(f"Submitting eval {index}/{len(configs)}: {config}")
-        try:
-            run_one(config, follow=False)
-        except Exception as exc:
-            failures.append(config)
-            detail = str(exc)
-            if not detail and isinstance(exc, typer.Exit):
-                detail = f"exit code {exc.exit_code}"
-            typer.echo(f"Failed to submit {config}: {detail}", err=True)
+    try:
+        for index, config in enumerate(configs, start=1):
+            typer.echo(f"Submitting eval {index}/{len(configs)}: {config}")
+            try:
+                run_one(config, follow=False)
+            except Exception as exc:
+                failures.append(config)
+                detail = str(exc)
+                if not detail and isinstance(exc, typer.Exit):
+                    detail = f"exit code {exc.exit_code}"
+                typer.echo(f"Failed to submit {config}: {detail}", err=True)
+    finally:
+        for host, sock in connections.items():
+            close_control_master(host, sock)
     typer.echo(f"Submitted {len(configs) - len(failures)}/{len(configs)} eval jobs.")
     if failures:
         raise typer.Exit(code=1)

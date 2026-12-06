@@ -40,11 +40,39 @@ from cyber_steering.evaluations.sandbox import (
     rootless_cgroups_need_dbus,
     scrub_dead_user_bus,
 )
-from cyber_steering.oscar import OscarBaseConfig, build_rsync_command
+from cyber_steering.oscar import (
+    OscarBaseConfig,
+    _ssh_ctl,
+    build_rsync_command,
+    get_oscar_job_state,
+    noninteractive_ssh,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EVAL_CONFIG = REPO_ROOT / "configs" / "evals" / "qwen3_4b_baseline.yaml"
 SECOND_EVAL_CONFIG = REPO_ROOT / "configs" / "evals" / "qwen3_5_9b_baseline.yaml"
+
+
+def test_batch_ssh_disables_child_prompts(tmp_path: Path) -> None:
+    cfg = OscarBaseConfig()
+    (tmp_path / "configs").mkdir()
+    with noninteractive_ssh():
+        assert _ssh_ctl(None) == ["ssh", "-o", "BatchMode=yes"]
+        command = build_rsync_command(cfg, local_root=tmp_path)
+        assert command[command.index("-e") + 1] == "ssh -o BatchMode=yes"
+    assert _ssh_ctl(None) == ["ssh"]
+
+
+def test_batch_poll_fails_when_ssh_master_is_lost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def failed_ssh(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert "BatchMode=yes" in cmd
+        return subprocess.CompletedProcess(cmd, 255, "", "Control socket connect failed")
+
+    monkeypatch.setattr("cyber_steering.oscar.subprocess.run", failed_ssh)
+    with noninteractive_ssh(), pytest.raises(RuntimeError, match="Control socket connect failed"):
+        get_oscar_job_state("oscar", "123", sock_path=Path("/tmp/lost.sock"))
 
 
 def test_remote_eval_command_omits_oscar_and_sandbox_for_ab_gen() -> None:
@@ -555,6 +583,19 @@ def test_fully_remote_submits_multiple_configs_without_following(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     submissions: list[tuple[str, str, dict[str, Any]]] = []
+    opened: list[str] = []
+    closed: list[tuple[str, Path | None]] = []
+
+    def fake_start(host: str, **_kwargs: Any) -> Path:
+        opened.append(host)
+        return Path("/tmp/test-eval-master.sock")
+
+    monkeypatch.setattr("cyber_steering.cli.start_control_master", fake_start)
+    monkeypatch.setattr("cyber_steering.cli.control_master_alive", lambda *_a: True)
+    monkeypatch.setattr(
+        "cyber_steering.cli.close_control_master",
+        lambda host, sock: closed.append((host, sock)),
+    )
 
     def fake_run_on_oscar(oscar_cfg: OscarBaseConfig, remote_cmd: str, **kwargs: Any) -> int:
         assert oscar_cfg.mode == "sbatch"
@@ -595,12 +636,19 @@ def test_fully_remote_submits_multiple_configs_without_following(
     assert "Qwen/Qwen3-4B" in submissions[0][1]
     assert "Qwen/Qwen3.5-9B" in submissions[1][1]
     assert "Submitted 2/2 eval jobs." in result.output
+    assert opened == ["oscar"]
+    assert closed == [("oscar", Path("/tmp/test-eval-master.sock"))]
+    assert all(kwargs["connection"] == Path("/tmp/test-eval-master.sock") for _, _, kwargs in submissions)
 
 
 def test_fully_remote_multi_config_continues_after_submission_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     attempted: list[str] = []
+    closed: list[str] = []
+    monkeypatch.setattr("cyber_steering.cli.start_control_master", lambda host, **_kw: Path("/tmp/test-eval-master.sock"))
+    monkeypatch.setattr("cyber_steering.cli.control_master_alive", lambda *_a: True)
+    monkeypatch.setattr("cyber_steering.cli.close_control_master", lambda host, _sock: closed.append(host))
 
     def fake_launch(cfg: Any, **kwargs: Any) -> int:
         attempted.append(cfg.name)
@@ -627,6 +675,40 @@ def test_fully_remote_multi_config_continues_after_submission_failure(
     assert attempted == ["qwen3_4b_baseline", "qwen3_5_9b_baseline"]
     assert "sbatch unavailable" in result.output
     assert "Submitted 1/2 eval jobs." in result.output
+    assert closed == ["oscar"]
+
+
+def test_multi_config_reconnects_after_lost_master(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    opened: list[Path] = []
+    closed: list[Path | None] = []
+    attempts: list[Path | None] = []
+
+    def start(_host: str, **_kwargs: Any) -> Path:
+        sock = Path(f"/tmp/eval-master-{len(opened)}.sock")
+        opened.append(sock)
+        return sock
+
+    def launch(_cfg: Any, **kwargs: Any) -> int:
+        attempts.append(kwargs["connection"])
+        if len(attempts) == 1:
+            raise RuntimeError("SSH master lost during setup wait")
+        return 0
+
+    monkeypatch.chdir(REPO_ROOT)
+    monkeypatch.setattr("cyber_steering.cli.start_control_master", start)
+    monkeypatch.setattr("cyber_steering.cli.control_master_alive", lambda *_a: False)
+    monkeypatch.setattr("cyber_steering.cli.close_control_master", lambda _host, sock: closed.append(sock))
+    monkeypatch.setattr("cyber_steering.cli.launch_fully_remote_eval", launch)
+    result = CliRunner().invoke(
+        app,
+        ["eval", str(EVAL_CONFIG), str(SECOND_EVAL_CONFIG), "--oscar", "--oscar-mode", "sbatch", "--fully-remote"],
+    )
+    assert result.exit_code == 1
+    assert attempts == opened
+    assert closed == opened
+    assert "SSH connection lost; reconnecting" in result.output
 
 
 @pytest.mark.parametrize(

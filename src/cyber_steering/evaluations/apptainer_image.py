@@ -24,6 +24,7 @@ from cyber_steering.evaluations.sandbox import (
 from cyber_steering.oscar import (
     OscarBaseConfig,
     _ssh_ctl,
+    _rsync_ssh,
     close_control_master,
     follow_oscar_job,
     record_oscar_job,
@@ -351,8 +352,9 @@ def ensure_apptainer_image(
                 f"Failed to prepare {cfg.remote_data_dir} on {cfg.host}: {mkdir.stderr.strip()}"
             )
         rsync_cmd = ["rsync", "-az"]
-        if sock_path is not None:
-            rsync_cmd.extend(["-e", f"ssh -S {shlex.quote(str(sock_path))}"])
+        transport = _rsync_ssh(sock_path)
+        if transport is not None:
+            rsync_cmd.extend(["-e", transport])
         rsync_cmd.extend([str(tar_local), f"{cfg.host}:{remote_tar}"])
         if echo:
             print(f"[{cfg.cluster}] Uploading image archive to {remote_tar}", flush=True)

@@ -24,6 +24,8 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
@@ -86,8 +88,41 @@ def strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text)
 
 
+_BATCH_SSH: ContextVar[bool] = ContextVar("batch_ssh", default=False)
+
+
+@contextmanager
+def noninteractive_ssh():
+    token = _BATCH_SSH.set(True)
+    try:
+        yield
+    finally:
+        _BATCH_SSH.reset(token)
+
+
 def _ssh_ctl(sock_path: Path | None) -> list[str]:
-    return ["ssh", "-S", str(sock_path)] if sock_path is not None else ["ssh"]
+    cmd = ["ssh"]
+    if _BATCH_SSH.get():
+        cmd.extend(["-o", "BatchMode=yes"])
+    if sock_path is not None:
+        cmd.extend(["-S", str(sock_path)])
+    return cmd
+
+
+def _rsync_ssh(sock_path: Path | None) -> str | None:
+    if sock_path is None and not _BATCH_SSH.get():
+        return None
+    return shlex.join(_ssh_ctl(sock_path))
+
+
+def control_master_alive(host: str, sock_path: Path | None) -> bool:
+    cmd = ["ssh"]
+    if sock_path is not None:
+        cmd.extend(["-S", str(sock_path)])
+    return subprocess.run(
+        [*cmd, "-O", "check", host], check=False,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ).returncode == 0
 
 
 def build_interact_command(cfg: OscarBaseConfig) -> str:
@@ -339,8 +374,9 @@ def build_rsync_command(
         "--exclude",
         ".DS_Store",
     ]
-    if sock_path is not None:
-        cmd.extend(["-e", f"ssh -S {shlex.quote(str(sock_path))}"])
+    transport = _rsync_ssh(sock_path)
+    if transport is not None:
+        cmd.extend(["-e", transport])
     dest = f"{cfg.host}:{cfg.remote_project_dir.rstrip('/')}/"
     cmd.extend([*sources, dest])
     return cmd
@@ -610,6 +646,11 @@ def get_oscar_job_state(
                 state = parts[0].strip().split()[0]
                 detail = parts[1].strip() if len(parts) > 1 else ""
                 return state, detail
+    if _BATCH_SSH.get() and (sq.returncode != 0 or sa.returncode != 0):
+        detail = sa.stderr.strip() or sq.stderr.strip() or "SSH command failed"
+        raise RuntimeError(
+            f"SSH connection to {host} failed while checking job {job_id}: {detail}"
+        )
     return "UNKNOWN", ""
 
 
@@ -951,8 +992,9 @@ def pull_from_oscar(
     """
     local_dir.mkdir(parents=True, exist_ok=True)
     cmd = ["rsync", "-az"]
-    if sock_path is not None:
-        cmd.extend(["-e", f"ssh -S {shlex.quote(str(sock_path))}"])
+    transport = _rsync_ssh(sock_path)
+    if transport is not None:
+        cmd.extend(["-e", transport])
     cmd.extend([f"{cfg.host}:{remote_dir.rstrip('/')}/", f"{local_dir}/"])
     if echo:
         print(f"[{cfg.cluster}] Pulling results to {local_dir}", flush=True)
@@ -993,6 +1035,9 @@ def pull_oscar_logs_dir(
         raise RuntimeError(f"Logs not pulled (remote dir may not exist yet): {remote_dir}")
 
 
+_OWN_CONNECTION = object()
+
+
 def run_on_oscar(
     cfg: OscarBaseConfig,
     remote_cmd: str,
@@ -1007,11 +1052,17 @@ def run_on_oscar(
     extra_paths: tuple[str, ...] = (),
     after_finish: Callable[[Path | None], None] | None = None,
     job_meta: dict[str, Any] | None = None,
+    connection: Path | None | object = _OWN_CONNECTION,
 ) -> int:
     """Run ``remote_cmd`` on Oscar via ``sbatch`` (submit-and-follow) or live ``interact``."""
-    sock_path = start_control_master(cfg.host, cluster=cfg.cluster, echo=echo)
+    owns_connection = connection is _OWN_CONNECTION
+    sock_path = (
+        start_control_master(cfg.host, cluster=cfg.cluster, echo=echo)
+        if owns_connection else connection
+    )
     try:
         if sync:
+            stage_start = time.perf_counter()
             sync_to_oscar(
                 cfg,
                 local_root=local_root or Path.cwd(),
@@ -1019,9 +1070,15 @@ def run_on_oscar(
                 echo=echo,
                 extra_paths=extra_paths,
             )
+            if _BATCH_SSH.get():
+                print(f"[{cfg.cluster}] Sync: {time.perf_counter() - stage_start:.1f}s", flush=True)
         if before_run is not None:
+            stage_start = time.perf_counter()
             before_run(sock_path)
+            if _BATCH_SSH.get():
+                print(f"[{cfg.cluster}] Environment preparation: {time.perf_counter() - stage_start:.1f}s", flush=True)
         if cfg.mode == "sbatch":
+            stage_start = time.perf_counter()
             entry = submit_sbatch_on_oscar(
                 cfg,
                 remote_cmd,
@@ -1032,6 +1089,8 @@ def run_on_oscar(
                 sock_path=sock_path,
                 job_meta=job_meta,
             )
+            if _BATCH_SSH.get():
+                print(f"[{cfg.cluster}] sbatch submission: {time.perf_counter() - stage_start:.1f}s", flush=True)
             if not follow:
                 if echo:
                     job_id = entry["job_id"]
@@ -1066,4 +1125,5 @@ def run_on_oscar(
             after_finish(sock_path)
         return rc
     finally:
-        close_control_master(cfg.host, sock_path)
+        if owns_connection:
+            close_control_master(cfg.host, sock_path)

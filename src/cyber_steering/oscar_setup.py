@@ -12,6 +12,7 @@ import os
 import re
 import shlex
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -425,6 +426,7 @@ def _wait_batch(
     *,
     echo: bool,
 ) -> None:
+    started = time.perf_counter()
     try:
         rc = follow_oscar_job(
             cfg.host,
@@ -444,6 +446,8 @@ def _wait_batch(
         raise RuntimeError(
             f"{cfg.cluster.capitalize()} setup job {job_id} failed. Remote log: {log_path}"
         )
+    if echo:
+        print(f"[{cfg.cluster}] Setup job {job_id} wait: {time.perf_counter() - started:.1f}s", flush=True)
 
 
 def _run_batch_script(

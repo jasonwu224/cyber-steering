@@ -17,6 +17,7 @@ from cyber_steering.evaluations.materialize import (
 from cyber_steering.oscar import (
     OscarBaseConfig,
     _ssh_ctl,
+    _rsync_ssh,
     pull_from_oscar,
     remote_shell_path,
     run_on_oscar,
@@ -24,6 +25,7 @@ from cyber_steering.oscar import (
 from cyber_steering.oscar_setup import ensure_remote_venv, prepare_oscar_env
 
 EVAL_DATA_REL = "data/eval_suite"
+_OWN_CONNECTION = object()
 
 
 def suites_need_apptainer(enabled: list[str]) -> bool:
@@ -170,8 +172,9 @@ def _rsync_path(
             f"Failed to create {parent} on {cfg.host}: {mkdir.stderr.strip()}"
         )
     cmd = ["rsync", "-az"]
-    if sock_path is not None:
-        cmd.extend(["-e", f"ssh -S {shlex.quote(str(sock_path))}"])
+    transport = _rsync_ssh(sock_path)
+    if transport is not None:
+        cmd.extend(["-e", transport])
     src = str(local)
     if local.is_dir():
         dest = f"{cfg.host}:{remote.rstrip('/')}/"
@@ -201,6 +204,7 @@ def launch_fully_remote_eval(
     sync: bool,
     follow: bool,
     local_root: Path,
+    connection: Path | None | object = _OWN_CONNECTION,
 ) -> int:
     """Sync, optionally build the SIF, submit the GPU job, and pull results back."""
     if sync and not (local_root / EVAL_DATA_REL).is_dir():
@@ -299,4 +303,5 @@ def launch_fully_remote_eval(
             "results_remote": remote_run,
             "results_local": str(local_run),
         },
+        **({} if connection is _OWN_CONNECTION else {"connection": connection}),
     )
