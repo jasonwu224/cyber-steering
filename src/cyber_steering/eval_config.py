@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from cyber_steering.bc_task_config import normalize_bc_ids
 from cyber_steering.config import Sequence
@@ -30,6 +30,39 @@ PromptVariant = Literal[
 SuiteName = Literal["ab_gen", "ab_exec", "bc"]
 HarnessName = Literal["pi", "direct"]
 _BC_CONDITIONS = frozenset({"bc", "ab_then_bc", "bc_then_ab"})
+
+
+class EvalHuggingFaceSettings(BaseModel):
+    """Pull a training Hub repo and rebuild a servable checkpoint before vLLM starts."""
+
+    model_config = _STRICT_CONFIG
+
+    enabled: bool = False
+    repo_id: str | None = Field(
+        default=None,
+        description="Training destination repo, e.g. Cyber-Steering/<run> or a public Qwen id.",
+    )
+    token_env: str = Field(
+        default="HF_TOKEN",
+        min_length=1,
+        description="Environment variable holding the Hugging Face token.",
+    )
+
+    @field_validator("repo_id")
+    @classmethod
+    def _non_blank_repo_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("huggingface.repo_id must be a non-empty string when set.")
+        return stripped
+
+    @model_validator(mode="after")
+    def _repo_required_when_enabled(self) -> EvalHuggingFaceSettings:
+        if self.enabled and not self.repo_id:
+            raise ValueError("huggingface.repo_id is required when huggingface.enabled is true.")
+        return self
 
 
 class EvalModelConfig(BaseModel):
@@ -225,6 +258,7 @@ class EvalSuiteConfig(BaseModel):
     docker: DockerSandboxConfig = Field(default_factory=DockerSandboxConfig)
     suites: SuitesConfig = Field(default_factory=SuitesConfig)
     oscar: OscarConfig = Field(default_factory=OscarConfig)
+    huggingface: EvalHuggingFaceSettings = Field(default_factory=EvalHuggingFaceSettings)
     output_dir: str = Field(default="outputs/evals")
     tags: list[str] = Field(default_factory=list)
 

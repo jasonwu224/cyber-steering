@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from cyber_steering.eval_config import OscarConfig
+from cyber_steering.evaluations.materialize import materialize_prelude
 from cyber_steering.oscar import (
     NODE_SENTINEL_PREFIX as NODE_SENTINEL_PREFIX,
 )
@@ -85,44 +86,69 @@ def _remote_port_probe_py(start_port: int) -> str:
     )
 
 
-def build_vllm_command(model_id: str, cfg: OscarConfig) -> str:
+def build_vllm_command(
+    model_id: str,
+    cfg: OscarConfig,
+    *,
+    materialize_shell: str | None = None,
+) -> str:
     """Build the shell snippet that picks a free port and runs ``vllm serve`` on the GPU node.
 
     ``cfg.remote_port`` is the first port to try. The snippet walks forward until a bind
     on ``0.0.0.0`` succeeds, prints that port, then starts vLLM on it.
+
+    When ``materialize_shell`` is set, it runs first and must print the checkpoint
+    directory. vLLM serves that directory under ``model_id``.
     """
     start = int(cfg.remote_port)
     last = start + _REMOTE_PORT_ATTEMPTS - 1
     extra = " ".join(shlex.quote(str(arg)) for arg in cfg.vllm_extra_args)
     extra_suffix = f" {extra}" if extra else ""
     probe = shlex.quote(_remote_port_probe_py(start))
+    if materialize_shell:
+        serve_target = '"$CS_WEIGHTS"'
+        served_name = f" --served-model-name {shlex.quote(model_id)}"
+    else:
+        serve_target = shlex.quote(model_id)
+        served_name = ""
     return (
-        "{\n"
+        materialize_prelude(materialize_shell)
+        + "{\n"
         f"CS_REMOTE_PORT=$(python3 -c {probe}) || true\n"
         'if [ -z "${CS_REMOTE_PORT}" ]; then\n'
         f'  echo "cyber-steering: no free port on this GPU node from {start} through {last}"\n'
         "  false\n"
         "else\n"
         f'  echo "{REMOTE_PORT_SENTINEL_PREFIX}${{CS_REMOTE_PORT}}"\n'
-        f"  vllm serve {shlex.quote(model_id)} --host 0.0.0.0 "
-        f'--port "$CS_REMOTE_PORT"{extra_suffix}\n'
+        f"  vllm serve {serve_target} --host 0.0.0.0 "
+        f'--port "$CS_REMOTE_PORT"{served_name}{extra_suffix}\n'
         "fi\n"
         "}"
     )
 
 
-def build_compute_node_script(model_id: str, cfg: OscarConfig) -> str:
+def build_compute_node_script(
+    model_id: str,
+    cfg: OscarConfig,
+    *,
+    materialize_shell: str | None = None,
+) -> str:
     """Build the shell commands sent once the interactive GPU compute node shell starts."""
     return build_remote_command_script(
-        build_vllm_command(model_id, cfg),
+        build_vllm_command(model_id, cfg, materialize_shell=materialize_shell),
         cfg,
         exit_sentinel=VLLM_EXIT_SENTINEL_PREFIX,
     )
 
 
-def build_sbatch_vllm_command(model_id: str, cfg: OscarConfig) -> str:
+def build_sbatch_vllm_command(
+    model_id: str,
+    cfg: OscarConfig,
+    *,
+    materialize_shell: str | None = None,
+) -> str:
     """Build the compute-node command body executed inside an Oscar ``sbatch`` vLLM job."""
-    vllm_cmd = build_vllm_command(model_id, cfg)
+    vllm_cmd = build_vllm_command(model_id, cfg, materialize_shell=materialize_shell)
     return (
         f'echo "{NODE_SENTINEL_PREFIX}$(hostname -f)"\n'
         "set +e\n"
@@ -384,9 +410,11 @@ class OscarVLLMSession:
         sessions_dir: Path | None = None,
         echo_startup: bool = True,
         before_start: Callable[[Path | None], None] | None = None,
+        materialize_shell: str | None = None,
     ) -> None:
         self.config = config
         self.model_id = model_id
+        self.materialize_shell = materialize_shell
         self.local_port: int = config.local_port
         self._explicit_state_path = state_path is not None
         if state_path is not None:
@@ -563,7 +591,11 @@ class OscarVLLMSession:
         remote_log_path: str | None = None
 
         if self.config.mode == "sbatch":
-            remote_cmd = build_sbatch_vllm_command(self.model_id, self.config)
+            remote_cmd = build_sbatch_vllm_command(
+                self.model_id,
+                self.config,
+                materialize_shell=self.materialize_shell,
+            )
             job_name = f"vllm-{self.model_id.split('/')[-1]}"
             try:
                 entry = submit_sbatch_on_oscar(
@@ -583,7 +615,11 @@ class OscarVLLMSession:
             remote_log_path = str(entry["log_path"])
         else:
             interact_cmd = build_interact_command(self.config)
-            compute_script = build_compute_node_script(self.model_id, self.config)
+            compute_script = build_compute_node_script(
+                self.model_id,
+                self.config,
+                materialize_shell=self.materialize_shell,
+            )
             if self.echo_startup:
                 print(f"[oscar] Requesting GPU via: {interact_cmd}", flush=True)
 

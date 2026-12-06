@@ -520,6 +520,20 @@ def _ensure_hub_model(
         print(f"[oscar] model cache ready: {model_id}", flush=True)
 
 
+def ensure_remote_venv(
+    cfg: OscarBaseConfig,
+    sock_path: Path | None,
+    *,
+    kind: SetupKind,
+    local_root: Path,
+    echo: bool = True,
+) -> None:
+    """Create the remote project dirs and submit the CPU setup job if this venv is missing."""
+    layout = _probe(cfg, sock_path, kind=kind, model_id="./skip", data_path=None)
+    _report_dirs(layout, echo=echo)
+    _ensure_venv(cfg, sock_path, layout, kind=kind, local_root=local_root, echo=echo)
+
+
 def prepare_oscar_env(
     cfg: OscarBaseConfig,
     sock_path: Path | None,

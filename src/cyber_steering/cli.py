@@ -27,9 +27,15 @@ from cyber_steering.evaluations.apptainer_image import (
     ensure_apptainer_image,
     remote_uname_machine,
 )
+from cyber_steering.evaluations.audit import audit_eval_run
 from cyber_steering.evaluations.fully_remote import (
     launch_fully_remote_eval,
     suites_need_apptainer,
+)
+from cyber_steering.evaluations.materialize import (
+    eval_materialize_shell,
+    require_eval_hub_token,
+    train_venv_path,
 )
 from cyber_steering.evaluations.oscar import (
     OscarVLLMSession,
@@ -633,6 +639,30 @@ def run_train(
         raise typer.Exit(code=HUB_UPLOAD_EXIT_CODE) from exc
 
 
+@app.command("eval-audit")
+def eval_audit(
+    run_dir: Path = typer.Argument(..., help="Evaluation run directory to audit."),
+) -> None:
+    """Check configured task coverage and final evaluation errors."""
+    audit = audit_eval_run(run_dir.expanduser().resolve(), root=Path.cwd().resolve())
+    typer.echo(
+        f"expected={audit.expected} present={audit.present} scored={audit.scored} "
+        f"missing={len(audit.missing)} errors={len(audit.errors)} "
+        f"unexpected={len(audit.unexpected)} summary_valid={audit.summary_valid}"
+    )
+    for label, ids in (
+        ("missing", audit.missing),
+        ("error", audit.errors),
+        ("unexpected", audit.unexpected),
+    ):
+        for task_id in ids[:10]:
+            typer.echo(f"{label}: {task_id}")
+        if len(ids) > 10:
+            typer.echo(f"{label}: ... {len(ids) - 10} more")
+    if not audit.passed:
+        raise typer.Exit(code=1)
+
+
 @app.command("eval")
 def run_eval(
     ctx: typer.Context,
@@ -810,6 +840,15 @@ def run_eval(
     print_eval_banner(
         cfg, use_oscar=use_oscar, limit=limit, dry_run=dry_run, fully_remote=fully_remote
     )
+    if cfg.huggingface.enabled and not dry_run:
+        hf_home = (
+            f"{resolved_oscar.remote_data_dir.rstrip('/')}/hf_cache" if use_oscar else None
+        )
+        try:
+            require_eval_hub_token(cfg.huggingface, hf_home=hf_home)
+        except RuntimeError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from exc
     sandbox_backend = sandbox or "docker"
     if (
         use_oscar
@@ -852,18 +891,31 @@ def run_eval(
         log_dir.mkdir(parents=True, exist_ok=True)
         vllm_log = log_dir / f"{cfg.name}_oscar_vllm.log"
         server_t0 = time.perf_counter()
-        with OscarVLLMSession(
-            cfg.oscar,
-            model_id=cfg.model.id,
-            log_path=vllm_log,
-            before_start=_prepare_oscar_hook(
+        def _before_vllm(sock: Path | None) -> None:
+            _prepare_oscar_hook(
                 cfg.oscar,
                 kind="eval",
                 model_id=cfg.model.id,
                 revision=None,
                 data_path=None,
                 local_root=Path.cwd(),
-            ),
+            )(sock)
+            if eval_materialize_shell(cfg) is not None:
+                from cyber_steering.oscar_setup import ensure_remote_venv
+
+                train_cfg = cfg.oscar.model_copy(
+                    update={"remote_venv": train_venv_path(cfg.oscar.remote_project_dir)}
+                )
+                ensure_remote_venv(
+                    train_cfg, sock, kind="train", local_root=Path.cwd()
+                )
+
+        with OscarVLLMSession(
+            cfg.oscar,
+            model_id=cfg.model.id,
+            log_path=vllm_log,
+            before_start=_before_vllm,
+            materialize_shell=eval_materialize_shell(cfg),
         ) as session:
             server_startup_s = time.perf_counter() - server_t0
             # Hand terminal over to Rich Live panel (which embeds session.recent_logs)

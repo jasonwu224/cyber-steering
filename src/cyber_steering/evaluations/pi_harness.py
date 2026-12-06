@@ -60,9 +60,9 @@ def pi_diagnostic_fields(result: PiRunResult, eval_error: str | None) -> dict[st
         "eval_error": eval_error,
         "pi_exit_code": result.exit_code,
         "pi_timed_out": result.timed_out,
-        "pi_stderr": result.stderr if eval_error else "",
+        "pi_stderr": result.stderr if eval_error or result.timed_out else "",
         "pi_stop_reasons": result.stop_reasons,
-        "pi_raw_events": result.raw_events if eval_error else None,
+        "pi_raw_events": result.raw_events if eval_error or result.timed_out else None,
     }
 
 

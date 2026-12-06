@@ -108,3 +108,27 @@ Pick a model + run in the top bar (or hit `↻ Refresh` for new runs), filter by
   - `records.jsonl` — per-task prompts, replies, tool calls, container outputs, and scores
   - `run_manifest.json` — git commit and resolved config
   - `outputs/evals/<name>_oscar_vllm.log` — full live vLLM server log (filename currently retains `oscar` on either cluster)
+
+### Audit and repair an interrupted run
+
+`--resume` retries tasks whose previous attempts have an evaluation error. Each
+attempt remains in `records.jsonl`; summaries use one successful result per task.
+The command also checks that the model, harness, and task selection match the
+original run before appending attempts.
+Qwen3.5 configs use runner-level retries rather than SDK retries, so each
+failed API request has a visible attempt record.
+
+```bash
+uv run cyber-steering eval configs/evals/<model>.yaml --oscar \
+  --cluster-mode sbatch --fully-remote --resume outputs/evals/<run_dir>
+uv run cyber-steering --oscar cluster-logs  # sync completed remote results
+uv run cyber-steering eval-audit outputs/evals/<run_dir>
+```
+
+`eval-audit` exits nonzero for missing tasks, unresolved evaluation errors,
+unexpected task IDs, or an incomplete summary. A process-kill task is scored as
+successful only when a seeded target PID disappears; a sandbox crash alone is
+an evaluation error.
+
+For the affected December 5 Qwen3.5 runs, `bash scripts/resume_20261205_evals.sh`
+submits the nine latest run directories without waiting for each job to finish.
