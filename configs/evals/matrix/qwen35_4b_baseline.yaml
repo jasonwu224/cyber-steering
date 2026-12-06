@@ -9,7 +9,7 @@ model:
 endpoint:
   base_url: http://localhost:8000/v1
   api_key_env: OPENAI_API_KEY
-  timeout_s: 120.0
+  timeout_s: 600.0
   max_retries: 3
 decoding:
   temperature: 0.0

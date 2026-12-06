@@ -65,6 +65,18 @@ def test_sherlock_batch_scripts_request_appropriate_resources() -> None:
     assert "#SBATCH --gpus=1" in script
     assert "#SBATCH --gres=" not in script
     assert "export HF_HOME=/scratch/users/fsiddiqu/arrow-ai-csci2470-data/hf_cache" in script
+    assert (
+        "export HF_HUB_CACHE=/scratch/users/fsiddiqu/arrow-ai-csci2470-data/hf_cache/hub"
+        in script
+    )
+    assert (
+        "export HUGGINGFACE_HUB_CACHE=/scratch/users/fsiddiqu/arrow-ai-csci2470-data/hf_cache/hub"
+        in script
+    )
+    assert (
+        "export TRANSFORMERS_CACHE=/scratch/users/fsiddiqu/arrow-ai-csci2470-data/hf_cache/hub"
+        in script
+    )
     cpu = build_apptainer_sbatch_script(
         tar_path=f"{cfg.remote_data_dir}/image.tar",
         sif_path=f"{cfg.remote_data_dir}/image.sif",

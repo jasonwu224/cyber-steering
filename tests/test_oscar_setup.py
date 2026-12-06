@@ -414,3 +414,70 @@ def test_before_start_closes_ssh_and_does_not_request_a_gpu(
             before_start=before,
         ).start()
     assert closed == [sock]
+
+
+def test_download_model_script_overrides_inherited_hf_hub_cache(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    data = tmp_path / "data"
+    venv = tmp_path / ".venv"
+    bindir = venv / "bin"
+    stub_pkg = tmp_path / "stubs"
+    project.mkdir()
+    bindir.mkdir(parents=True)
+    stub_pkg.mkdir()
+
+    # Fake venv activate pointing python to sys.executable and stub huggingface_hub.
+    (bindir / "python").symlink_to(sys.executable)
+    (bindir / "activate").write_text(
+        f'export PATH="{bindir}:$PATH"\n'
+        f'export PYTHONPATH="{stub_pkg}${{PYTHONPATH:+:$PYTHONPATH}}"\n',
+        encoding="utf-8",
+    )
+    (stub_pkg / "huggingface_hub.py").write_text(
+        "\n".join(
+            [
+                "import os",
+                "from pathlib import Path",
+                "def snapshot_download(repo_id, revision=None, cache_dir=None):",
+                "    hub = Path(cache_dir or os.environ['HF_HUB_CACHE'])",
+                "    snap = hub / ('models--' + repo_id.replace('/', '--')) / 'snapshots' / 'rev1'",
+                "    snap.mkdir(parents=True, exist_ok=True)",
+                "    (snap / 'config.json').write_text('{}', encoding='utf-8')",
+                "    assert os.environ['HF_HUB_CACHE'] == str(hub)",
+                "    assert os.environ['HUGGINGFACE_HUB_CACHE'] == str(hub)",
+                "    return str(snap)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "PROJECT_DIR": str(project),
+        "DATA_DIR": str(data),
+        "VENV_DIR": str(venv),
+        "MODEL_ID": "Qwen/Qwen3.5-4B",
+        # Simulate Sherlock's pre-exported cache env vars pointing elsewhere.
+        "HF_HUB_CACHE": str(tmp_path / "wrong-huggingface"),
+        "HUGGINGFACE_HUB_CACHE": str(tmp_path / "wrong-huggingface"),
+        "TRANSFORMERS_CACHE": str(tmp_path / "wrong-huggingface"),
+    }
+    res = subprocess.run(
+        ["bash", str(REPO_ROOT / "slurm" / "download_model.sbatch")],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    expected_snap = (
+        data / "hf_cache" / "hub" / "models--Qwen--Qwen3.5-4B" / "snapshots" / "rev1"
+    )
+    assert str(expected_snap) in res.stdout
+    assert not (tmp_path / "wrong-huggingface").exists()
+
+    probe_out = _run_probe(tmp_path, venv=venv)
+    expected_probe_dir = data / "hf_cache" / "hub" / "models--Qwen--Qwen3.5-4B" / "snapshots"
+    assert f"model\tcached\t{expected_probe_dir}" in probe_out

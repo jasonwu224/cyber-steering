@@ -110,13 +110,32 @@ def build_interact_command(cfg: OscarBaseConfig) -> str:
     return " ".join(parts)
 
 
+def build_hf_cache_env_lines(remote_data_dir: str) -> list[str]:
+    """Pin Hugging Face cache variables under ``remote_data_dir/hf_cache``.
+
+    Cluster environments (e.g. Sherlock) may pre-export ``HF_HUB_CACHE`` or
+    ``HUGGINGFACE_HUB_CACHE``, which otherwise override ``HF_HOME``.
+    """
+    hf_cache = f"{remote_data_dir.rstrip('/')}/hf_cache"
+    hub_cache = f"{hf_cache}/hub"
+    return [
+        f"export HF_HOME={hf_cache}",
+        f"export HF_HUB_CACHE={hub_cache}",
+        f"export HUGGINGFACE_HUB_CACHE={hub_cache}",
+        f"export TRANSFORMERS_CACHE={hub_cache}",
+        f"export HF_DATASETS_CACHE={hf_cache}/datasets",
+        f"export HF_XET_CACHE={hf_cache}/xet",
+        f"export HF_ASSETS_CACHE={hf_cache}/assets",
+        f"export HUGGINGFACE_ASSETS_CACHE={hf_cache}/assets",
+        f"export HF_MODULES_CACHE={hf_cache}/modules",
+    ]
+
+
 def build_compute_node_prelude(cfg: OscarBaseConfig) -> list[str]:
     """Build shell setup lines executed once an interactive Oscar GPU node starts."""
-    hf_cache = f"{cfg.remote_data_dir.rstrip('/')}/hf_cache"
     lines = [
         f'echo "{NODE_SENTINEL_PREFIX}$(hostname -f)"',
-        f"export HF_HOME={hf_cache}",
-        f"export TRANSFORMERS_CACHE={hf_cache}",
+        *build_hf_cache_env_lines(cfg.remote_data_dir),
         f"cd {cfg.remote_project_dir}",
     ]
     for mod in cfg.module_loads:
@@ -145,7 +164,6 @@ def build_sbatch_script(
 ) -> str:
     """Build a SLURM ``sbatch`` script for long-lived GPU execution on Oscar."""
     safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", job_name).strip("_") or "cyber-steering"
-    hf_cache = f"{cfg.remote_data_dir.rstrip('/')}/hf_cache"
     lines = [
         "#!/usr/bin/env bash",
         f"#SBATCH --job-name={safe_name}",
@@ -168,8 +186,7 @@ def build_sbatch_script(
             "",
             "set -euo pipefail",
             "export PYTHONUNBUFFERED=1",
-            f"export HF_HOME={hf_cache}",
-            f"export TRANSFORMERS_CACHE={hf_cache}",
+            *build_hf_cache_env_lines(cfg.remote_data_dir),
             f"cd {cfg.remote_project_dir}",
         ]
     )
