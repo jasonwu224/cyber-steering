@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import shutil
 import subprocess
 import threading
 from collections.abc import Callable, Sequence
@@ -121,6 +122,11 @@ def bc_system_prompt(tool_name: str) -> str:
 
 
 def _git_commit() -> str:
+    # Remote launches (e.g. --hydra) run from an rsync mirror with no .git; the
+    # launcher passes the laptop's commit through this provenance env var.
+    env_commit = os.environ.get("CYBER_STEERING_GIT_COMMIT", "").strip()
+    if env_commit:
+        return env_commit
     try:
         return subprocess.check_output(
             ["git", "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL
@@ -161,6 +167,29 @@ def _load_existing_records(records_path: Path) -> dict[str, dict[str, Any]]:
         row = json.loads(line)
         existing[str(row["task_id"])] = row
     return existing
+
+
+def _drop_error_records(records_path: Path) -> tuple[int, Path | None]:
+    """Remove ``eval_error`` rows so a resumed run re-runs those tasks.
+
+    The original file is kept as ``records.before-retry-<UTC>.jsonl``. The rewritten
+    file holds one row per task ID (the last one, as ``_load_existing_records`` reads it).
+    Returns the number of dropped tasks and the backup path (None when nothing changed).
+    """
+    existing = _load_existing_records(records_path)
+    errored = {tid for tid, row in existing.items() if row.get("eval_error")}
+    if not errored:
+        return 0, None
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    backup = records_path.with_name(f"records.before-retry-{stamp}.jsonl")
+    shutil.copy2(records_path, backup)
+    tmp = records_path.with_name(records_path.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as fh:
+        for tid, row in existing.items():
+            if tid not in errored:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    os.replace(tmp, records_path)
+    return len(errored), backup
 
 
 def _append_record(records_path: Path, record: dict[str, Any]) -> None:
@@ -841,10 +870,17 @@ def run_eval_suite(
     server_startup_s: float | None = None,
     exact_run_dir: Path | None = None,
     sandbox_backend: str = "docker",
+    retry_errors: bool = False,
 ) -> tuple[dict[str, Any], Path]:
-    """Execute the configured AB + BC evaluation suite and write structured outputs."""
+    """Execute the configured AB + BC evaluation suite and write structured outputs.
+
+    With ``retry_errors`` (resume only), tasks whose saved row has ``eval_error`` are
+    run again; the pre-retry ``records.jsonl`` is kept as a timestamped backup.
+    """
     if sandbox_backend not in ("docker", "apptainer", "podman"):
         raise ValueError("sandbox_backend must be 'docker', 'apptainer', or 'podman'.")
+    if retry_errors and resume_dir is None:
+        raise ValueError("retry_errors requires resume_dir.")
     root = (base_dir or Path.cwd()).resolve()
     data_dir = _resolve_path(config.suites.data_dir, root)
 
@@ -873,6 +909,8 @@ def run_eval_suite(
     manifest = {
         "created_at": datetime.now(UTC).isoformat(),
         "git_commit": _git_commit(),
+        "git_dirty": os.environ.get("CYBER_STEERING_GIT_DIRTY"),
+        "retry_errors": retry_errors,
         "platform": platform.platform(),
         "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
         "dry_run": dry_run,
@@ -884,6 +922,13 @@ def run_eval_suite(
     )
 
     records_path = run_dir / "records.jsonl"
+    if retry_errors:
+        dropped, backup = _drop_error_records(records_path)
+        print(
+            f"[eval] retry-errors: re-running {dropped} task(s) that ended in eval_error"
+            + (f" (backup: {backup.name})" if backup is not None else ""),
+            flush=True,
+        )
     existing = _load_existing_records(records_path)
     all_records: list[dict[str, Any]] = list(existing.values())
 

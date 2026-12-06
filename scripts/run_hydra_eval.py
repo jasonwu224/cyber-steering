@@ -8,15 +8,27 @@ import json
 import os
 import random
 import secrets
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-PROJECT_DIR = Path("/home/jwu221/cyber-steering")
-OUTPUTS_ROOT = Path("/home/jwu221/cyber-steering-outputs")
-EVAL_VENV_PY = PROJECT_DIR / ".venv-eval" / "bin" / "python"
+# Defaults are the original /home/jwu221 layout. `cyber-steering eval --hydra` (run from a
+# laptop) overrides them through the environment to run from an rsync mirror instead.
+PROJECT_DIR = Path(os.environ.get("CS_PROJECT_DIR", "/home/jwu221/cyber-steering"))
+OUTPUTS_ROOT = Path(os.environ.get("CS_OUTPUTS_ROOT", "/home/jwu221/cyber-steering-outputs"))
+EVAL_VENV_PY = Path(
+    os.environ.get("CS_EVAL_VENV", str(Path("/home/jwu221/cyber-steering") / ".venv-eval"))
+) / "bin" / "python"
 SBATCH_SCRIPT = PROJECT_DIR / "slurm" / "hydra_serve_vllm.sbatch"
+# Set by the laptop launcher: where to record the vLLM job ID so hydra-cancel can scancel it.
+CTRL_DIR = os.environ.get("CS_HYDRA_CTRL_DIR")
+
+
+def _raise_on_signal(signum: int, _frame: object) -> None:
+    # Turn SIGTERM/SIGHUP into SystemExit so the `finally` below cancels the vLLM job.
+    raise SystemExit(128 + signum)
 
 
 def _squeue_state(job_id: str) -> str | None:
@@ -65,12 +77,25 @@ def main() -> int:
     parser.add_argument("--sandbox", default="podman", choices=("podman", "docker", "apptainer"))
     parser.add_argument("--harness", default=None, choices=("pi", "direct"))
     parser.add_argument("--startup-timeout", type=int, default=1800)
+    parser.add_argument(
+        "--retry-errors",
+        action="store_true",
+        help="With --resume: re-run tasks whose saved record has eval_error.",
+    )
     args = parser.parse_args()
 
     config_path = args.config.expanduser().resolve()
     if not config_path.is_file():
         print(f"Config not found: {config_path}", file=sys.stderr)
         return 1
+    if args.retry_errors and args.resume is None:
+        print("--retry-errors requires --resume.", file=sys.stderr)
+        return 2
+
+    signal.signal(signal.SIGTERM, _raise_on_signal)
+    # Keep nohup semantics: if SIGHUP is ignored (nohup, or the laptop launcher), leave it so.
+    if signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, _raise_on_signal)
 
     port = random.randint(18100, 18999)
     api_key = f"hydra-{secrets.token_hex(12)}"
@@ -100,6 +125,10 @@ def main() -> int:
         f"--job-name={job_name}",
         f"--constraint={args.constraint}",
         f"--time={args.time}",
+        # Command-line flags override the script's #SBATCH log paths, so logs land under
+        # OUTPUTS_ROOT (identical to the old paths when OUTPUTS_ROOT is the default).
+        f"--output={OUTPUTS_ROOT}/slurm-%x-%j.out",
+        f"--error={OUTPUTS_ROOT}/slurm-%x-%j.err",
         str(SBATCH_SCRIPT),
     ]
     sub = subprocess.run(submit_cmd, env=env, capture_output=True, text=True, check=False)
@@ -108,6 +137,8 @@ def main() -> int:
         return sub.returncode
 
     job_id = sub.stdout.strip().split(";", 1)[0]
+    if CTRL_DIR:
+        Path(CTRL_DIR, "vllm_job_id").write_text(job_id + "\n", encoding="utf-8")
     out_log = OUTPUTS_ROOT / f"slurm-{job_name}-{job_id}.out"
     err_log = OUTPUTS_ROOT / f"slurm-{job_name}-{job_id}.err"
     print(f"[hydra-eval] Submitted vLLM job {job_id} ({job_name})", flush=True)
@@ -162,6 +193,8 @@ def main() -> int:
             eval_cmd.extend(["--baseline", str(args.baseline.expanduser().resolve())])
         if args.resume is not None:
             eval_cmd.extend(["--resume", str(args.resume.expanduser().resolve())])
+            if args.retry_errors:
+                eval_cmd.append("--retry-errors")
         if args.run_dir is not None:
             eval_cmd.extend(["--run-dir", str(args.run_dir.expanduser().resolve())])
         if args.harness is not None:

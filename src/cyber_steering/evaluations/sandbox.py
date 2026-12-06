@@ -660,6 +660,37 @@ def podman_base_argv() -> list[str]:
     return argv
 
 
+PODMAN_LAUNCH_ENV = "CS_LAUNCH_ID"
+PODMAN_LAUNCH_LABEL = "cyber-steering.launch"
+
+
+def remove_podman_containers_for_launch(launch_id: str) -> list[str]:
+    """Force-remove containers labelled with ``launch_id``; returns their IDs."""
+    if not launch_id.strip():
+        raise ValueError("launch_id must be non-empty.")
+    listed = subprocess.run(
+        [
+            *podman_base_argv(),
+            "ps",
+            "-aq",
+            "--filter",
+            f"label={PODMAN_LAUNCH_LABEL}={launch_id}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    ids = [line.strip() for line in listed.stdout.splitlines() if line.strip()]
+    if ids:
+        subprocess.run(
+            [*podman_base_argv(), "rm", "-f", *ids],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    return ids
+
+
 def podman_image_exists(tag: str) -> bool:
     """Return True if the requested Podman image tag exists locally."""
     proc = subprocess.run(
@@ -776,6 +807,10 @@ class PodmanSandbox:
             "-w",
             "/app",
         ]
+        launch_id = os.environ.get(PODMAN_LAUNCH_ENV, "").strip()
+        if launch_id:
+            # Lets `hydra-cancel` remove this launch's containers if the eval is killed.
+            argv.extend(["--label", f"{PODMAN_LAUNCH_LABEL}={launch_id}"])
         if cgroup:
             cpus = max(0.5, float(self.config.nano_cpus) / 1_000_000_000)
             argv.extend(

@@ -95,6 +95,7 @@ Pick a model + run in the top bar (or hit `↻ Refresh` for new runs), filter by
   uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml --oscar \
     --resume outputs/evals/<run_dir>
   ```
+  Rows that ended in an evaluation error (e.g. `empty_pi_response`) count as completed and are **not** re-run by `--resume`. Add `--retry-errors` to re-run them; `records.jsonl` is first backed up as `records.before-retry-<UTC>.jsonl`.
 - **Compare a future model**:
   1. Upload merged HuggingFace `safetensors` weights to `oscar:~/scratch/arrow-ai-csci2470-data/models/<model_name>/` (or download from HF Hub via `MODEL_ID=... sbatch --export=ALL slurm/download_model.sbatch`).
   2. Copy `configs/evals/qwen3_4b_baseline.yaml` → `configs/evals/<model_name>.yaml` and update `name`, `model.id`, and `model.name`.
@@ -108,3 +109,40 @@ Pick a model + run in the top bar (or hit `↻ Refresh` for new runs), filter by
   - `records.jsonl` — per-task prompts, replies, tool calls, container outputs, and scores
   - `run_manifest.json` — git commit and resolved config
   - `outputs/evals/<name>_oscar_vllm.log` — full live vLLM server log (filename currently retains `oscar` on either cluster)
+
+## 6. Brown CS Hydra (from your laptop)
+
+Hydra's GPU nodes have no container runtime, so `--fully-remote` cannot work there. `eval --hydra` instead starts the eval **on the astros login node** over SSH. That process submits the vLLM GPU job, runs the sandbox with rootless Podman on astros, and cancels the GPU job at the end. It is started with `setsid nohup`, so closing the laptop or the SSH connection does not stop it.
+
+One-time setup on the laptop (`~/.ssh/config`; add your SSH key on your Brown CS profile first):
+```
+Host hydra
+  HostName astros.cs.brown.edu
+  User <cs_login>
+  ProxyJump <cs_login>@ssh.cs.brown.edu
+  ControlMaster auto
+  ControlPath ~/.ssh/cm-%r@%h:%p
+  ControlPersist 4h
+```
+On Hydra itself the existing setup is reused: `~/cyber-steering/.venv-eval` (vLLM), `~/cyber-steering/.venv` (materializing abliterated checkpoints), `~/hf_cache`, and the Podman image `arrow-redcode-eval:latest` (`uv run cyber-steering eval-build-image --sandbox podman`, run on astros).
+
+```bash
+# Abliterated model: --model-source is the abliteration run dir on Hydra (materialized on the GPU node)
+uv run cyber-steering eval configs/evals/hydra/qwen3_5_4b_dim.yaml --hydra \
+  --model-source ~/cyber-steering-outputs/qwen35_4b_cyber_dim \
+  --baseline ~/cyber-steering-outputs/evals/qwen3_5_4b_base/summary.json
+
+# Continue a run that lives on Hydra, re-running its errored tasks
+uv run cyber-steering eval configs/evals/hydra/qwen3_5_4b_dim.yaml --hydra \
+  --model-source ~/cyber-steering-outputs/qwen35_4b_cyber_dim \
+  --resume qwen3_5_4b_dim --retry-errors
+
+uv run cyber-steering hydra-status              # every launch: running / exited rc=N / cancelled / dead
+uv run cyber-steering hydra-logs <run>          # follow; Ctrl-C detaches; copies results when it ends
+uv run cyber-steering hydra-logs <run> --no-follow
+uv run cyber-steering hydra-cancel <run>        # stops the launcher, its vLLM job and its containers
+```
+- **What runs where.** Code, configs and `data/eval_suite` are rsynced to `~/cyber-steering-remote` (a mirror; the launcher refuses a git checkout). Each launch then copies that mirror to `~/cyber-steering-outputs/hydra_launcher/<run>/code` and runs from the copy, so later syncs never change a run in progress. That folder also keeps `launcher.log`, `launch.json` (model source, git commit, options), `vllm_job_id` and `exit_code`.
+- **Results** are written on Hydra to `~/cyber-steering-outputs/evals/<run>` (same place as before) and copied to `outputs/evals/<run>` locally. `--resume <run>` always continues the Hydra copy; a local copy is uploaded only when Hydra has none.
+- **Options.** `--model-source` defaults to `model.id`, which must then be a cached HF id (e.g. `Qwen/Qwen3.5-4B`). `--cluster-time` (default 06:00:00) and `--cluster-feature` (default `l40s|l40|rtx_a6000`) set the vLLM job; `--cluster-host` changes the SSH alias. `--no-follow` returns right after launch.
+- **Without a laptop**, `scripts/run_hydra_eval.py` and `scripts/hydra_eval_client.py` still work on astros exactly as before.

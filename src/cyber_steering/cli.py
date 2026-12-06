@@ -19,6 +19,7 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
+from cyber_steering import hydra as hydra_remote
 from cyber_steering.cluster import resolve_cluster_config, resolve_model_id
 from cyber_steering.config import ExperimentConfig, load_cluster_config, load_experiment
 from cyber_steering.datasets.manifest import DatasetManifest
@@ -104,6 +105,16 @@ SherlockFlagOpt = Annotated[
     bool,
     typer.Option("--sherlock", help="Run on Stanford Sherlock using sbatch."),
 ]
+HydraFlagOpt = Annotated[
+    bool,
+    typer.Option(
+        "--hydra",
+        help=(
+            "eval only: run on Brown CS Hydra from this machine (vLLM on a GPU node, "
+            "Podman sandbox on the astros login node; survives the laptop closing)."
+        ),
+    ),
+]
 OscarModeOpt = Annotated[
     str | None,
     typer.Option(
@@ -188,6 +199,7 @@ OscarFollowOpt = Annotated[
 class OscarCliOverrides:
     enabled: bool = False
     sherlock: bool = False
+    hydra: bool = False
     mode: str | None = None
     partition: str | None = None
     host: str | None = None
@@ -205,6 +217,7 @@ def main_callback(
     ctx: typer.Context,
     oscar: OscarFlagOpt = False,
     sherlock: SherlockFlagOpt = False,
+    hydra: HydraFlagOpt = False,
     oscar_mode: OscarModeOpt = None,
     cluster_partition: ClusterPartitionOpt = None,
     oscar_host: OscarHostOpt = None,
@@ -217,9 +230,14 @@ def main_callback(
     follow: OscarFollowOpt = None,
 ) -> None:
     """Cyber-steering CLI. Cluster flags may be placed before or after GPU subcommands."""
+    if hydra and ctx.invoked_subcommand not in (None, "eval"):
+        raise typer.BadParameter(
+            f"--hydra is supported only by `eval` (got `{ctx.invoked_subcommand}`)."
+        )
     ctx.obj = OscarCliOverrides(
         enabled=oscar,
         sherlock=sherlock,
+        hydra=hydra,
         mode=oscar_mode,
         partition=cluster_partition,
         host=oscar_host,
@@ -253,6 +271,11 @@ def resolve_oscar_options(
 ) -> tuple[bool, _OscarCfgT, bool, bool]:
     """Merge root callback Oscar flags, subcommand flags, and YAML ``oscar:`` config."""
     root = ctx.obj if isinstance(ctx.obj, OscarCliOverrides) else OscarCliOverrides()
+    if root.hydra:
+        # Only `eval` handles --hydra, and it does so before reaching here. Anywhere else
+        # the flag would be silently ignored and the command would run locally.
+        command = ctx.invoked_subcommand or ctx.info_name
+        raise typer.BadParameter(f"--hydra is supported only by `eval` (got `{command}`).")
     selected_sherlock = bool(sherlock or root.sherlock)
     selected_oscar = bool(enabled or root.enabled)
     if selected_sherlock and selected_oscar:
@@ -721,9 +744,34 @@ def run_eval(
             "Ctrl-C detaches; the job keeps running."
         ),
     ),
+    retry_errors: bool = typer.Option(
+        False,
+        "--retry-errors",
+        help=(
+            "With --resume: re-run tasks whose saved record has eval_error "
+            "(records.jsonl is backed up first)."
+        ),
+    ),
+    hydra: HydraFlagOpt = False,
+    model_source: str | None = typer.Option(
+        None,
+        "--model-source",
+        help=(
+            "--hydra only: what vLLM serves, as a path on Hydra or a cached HF id "
+            "(e.g. ~/cyber-steering-outputs/qwen35_4b_cyber_dim; an abliteration run dir is "
+            "materialized first). Default: model.id from the config."
+        ),
+    ),
+    hydra_project_dir: str = typer.Option(
+        hydra_remote.HydraConfig().remote_project_dir,
+        "--hydra-project-dir",
+        help="--hydra only: rsync mirror of this checkout on Hydra (never the git checkout).",
+    ),
 ) -> None:
     """Run the Docker-sandboxed AB + BC evaluation suite for a single model."""
     program_start = time.perf_counter()
+    if retry_errors and resume is None:
+        raise typer.BadParameter("--retry-errors requires --resume.", param_hint="--retry-errors")
     cfg = load_eval_config(config)
     if model_id_override is not None:
         cfg = cfg.model_copy(
@@ -752,6 +800,43 @@ def run_eval(
         if harness not in ("pi", "direct"):
             raise typer.BadParameter("Harness must be 'pi' or 'direct'.", param_hint="--harness")
         cfg = cfg.model_copy(update={"harness": harness})
+
+    root_flags = ctx.obj if isinstance(ctx.obj, OscarCliOverrides) else OscarCliOverrides()
+    if hydra or root_flags.hydra:
+        _run_eval_on_hydra(
+            cfg,
+            config=config,
+            root_flags=root_flags,
+            conflicting={
+                "--oscar": oscar or root_flags.enabled,
+                "--sherlock": sherlock or root_flags.sherlock,
+                "--dry-run": dry_run,
+                "--endpoint-url": endpoint_url is not None,
+                "--sandbox (Hydra always uses podman)": sandbox not in (None, "podman"),
+                "--oscar-mode/--cluster-mode": (oscar_mode or root_flags.mode) is not None,
+                "--cluster-partition": (cluster_partition or root_flags.partition) is not None,
+                "--cluster-memory": (oscar_memory or root_flags.memory) is not None,
+                "--cluster-gpus": (oscar_gpus or root_flags.gpus) is not None,
+                "--cluster-venv": (oscar_venv or root_flags.remote_venv) is not None,
+                "--keep-alive": keep_alive is not None,
+            },
+            host=oscar_host or root_flags.host,
+            walltime=oscar_time or root_flags.walltime,
+            constraint=oscar_feature or root_flags.feature,
+            project_dir=hydra_project_dir,
+            output_dir=output_dir,
+            model_source=model_source,
+            run_dir=run_dir,
+            resume=resume,
+            retry_errors=retry_errors,
+            limit=limit,
+            suites=list(suites) if suites else None,
+            harness=harness,
+            baseline=baseline,
+        )
+        return
+    if model_source is not None:
+        raise typer.BadParameter("--model-source is only used with --hydra.")
 
     use_oscar, resolved_oscar, should_sync, should_follow = resolve_oscar_options(
         ctx,
@@ -852,6 +937,7 @@ def run_eval(
             sync=should_sync,
             follow=should_follow,
             local_root=Path.cwd(),
+            retry_errors=retry_errors,
         )
         if rc != 0:
             raise typer.Exit(code=rc)
@@ -898,6 +984,7 @@ def run_eval(
                 server_startup_s=server_startup_s,
                 exact_run_dir=run_dir,
                 sandbox_backend=sandbox_backend,
+                retry_errors=retry_errors,
             )
     else:
         run_eval_suite(
@@ -910,6 +997,7 @@ def run_eval(
             program_start_time=program_start,
             exact_run_dir=run_dir,
             sandbox_backend=sandbox_backend,
+            retry_errors=retry_errors,
         )
 
 
@@ -1547,6 +1635,133 @@ app.command("cluster-logs")(oscar_logs)
 app.command("cluster-status")(oscar_status_cmd)
 app.command("cluster-cancel")(oscar_cancel_cmd)
 app.command("eval-cluster-stop")(eval_oscar_stop)
+
+
+# --------------------------------------------------------------------------- Brown CS Hydra
+
+HYDRA_LOCAL_OUTPUT = Path("outputs") / "evals"
+
+
+def _hydra_cfg(
+    *,
+    host: str | None = None,
+    walltime: str | None = None,
+    constraint: str | None = None,
+    project_dir: str | None = None,
+) -> hydra_remote.HydraConfig:
+    updates = {
+        "host": host,
+        "walltime": walltime,
+        "constraint": constraint,
+        "remote_project_dir": project_dir,
+    }
+    return hydra_remote.HydraConfig(**{k: v for k, v in updates.items() if v is not None})
+
+
+def _run_eval_on_hydra(
+    cfg: EvalSuiteConfig,
+    *,
+    config: Path,
+    root_flags: OscarCliOverrides,
+    conflicting: dict[str, bool],
+    host: str | None,
+    walltime: str | None,
+    constraint: str | None,
+    project_dir: str,
+    output_dir: Path | None,
+    model_source: str | None,
+    run_dir: Path | None,
+    resume: Path | None,
+    retry_errors: bool,
+    limit: int | None,
+    suites: list[str] | None,
+    harness: str | None,
+    baseline: Path | None,
+) -> None:
+    bad = [flag for flag, used in conflicting.items() if used]
+    if bad:
+        raise typer.BadParameter(f"Not supported with --hydra: {', '.join(bad)}.")
+    hcfg = _hydra_cfg(
+        host=host, walltime=walltime, constraint=constraint, project_dir=project_dir
+    )
+    # Hydra configs' output_dir is a path on Hydra; locally results go under outputs/evals.
+    local_base = output_dir if output_dir is not None else HYDRA_LOCAL_OUTPUT
+    try:
+        rc = hydra_remote.launch(
+            cfg,
+            hcfg,
+            config_path=config,
+            local_root=Path.cwd(),
+            local_output_base=local_base,
+            model_source=model_source,
+            run_name=str(run_dir) if run_dir is not None else None,
+            resume=str(resume) if resume is not None else None,
+            retry_errors=retry_errors,
+            containers=cfg.docker.containers,
+            concurrency=cfg.decoding.concurrency,
+            limit=limit,
+            suites=suites,
+            harness=harness,
+            baseline=str(baseline) if baseline is not None else None,
+            sync=root_flags.sync if root_flags.sync is not None else True,
+            follow_logs=root_flags.follow if root_flags.follow is not None else True,
+        )
+    except (ValueError, FileNotFoundError, FileExistsError, RuntimeError) as exc:
+        typer.echo(f"[hydra] {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    if rc != 0:
+        raise typer.Exit(code=rc)
+
+
+HydraHostOpt = Annotated[
+    str | None,
+    typer.Option("--cluster-host", help="SSH alias for the astros login node (default: hydra)."),
+]
+
+
+@app.command("hydra-status")
+def hydra_status_cmd(host: HydraHostOpt = None) -> None:
+    """List evals launched with `eval --hydra` and whether each is running or finished."""
+    typer.echo(hydra_remote.status(_hydra_cfg(host=host)))
+
+
+@app.command("hydra-logs")
+def hydra_logs_cmd(
+    run_name: str = typer.Argument(..., help="Run name printed at launch (see hydra-status)."),
+    host: HydraHostOpt = None,
+    follow: bool = typer.Option(
+        True, "--follow/--no-follow", help="Stream until the run ends (Ctrl-C detaches)."
+    ),
+    output_dir: Path = typer.Option(
+        HYDRA_LOCAL_OUTPUT, "--output-dir", "-o", help="Local folder to copy results into."
+    ),
+) -> None:
+    """Show a Hydra eval's log and copy its results here."""
+    try:
+        rc = hydra_remote.logs(_hydra_cfg(host=host), run_name, output_dir, follow_logs=follow)
+    except (ValueError, RuntimeError) as exc:
+        typer.echo(f"[hydra] {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    if rc != 0:
+        raise typer.Exit(code=rc)
+
+
+@app.command("hydra-cancel")
+def hydra_cancel_cmd(
+    run_name: str = typer.Argument(..., help="Run name printed at launch (see hydra-status)."),
+    host: HydraHostOpt = None,
+) -> None:
+    """Stop a Hydra eval: the launcher, its vLLM GPU job, and its Podman containers.
+
+    Completed records stay in records.jsonl; continue later with --resume.
+    """
+    try:
+        rc = hydra_remote.cancel(_hydra_cfg(host=host), run_name)
+    except (ValueError, RuntimeError) as exc:
+        typer.echo(f"[hydra] {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    if rc != 0:
+        raise typer.Exit(code=rc)
 
 
 if __name__ == "__main__":

@@ -39,6 +39,7 @@ def build_remote_eval_command(
     run_dir: str,
     use_apptainer: bool,
     model_id: str | None = None,
+    retry_errors: bool = False,
 ) -> str:
     """Argv for the eval process on the GPU node. Never includes ``--oscar``."""
     parts = ["python", "-m", "cyber_steering.cli", "eval", config_arg]
@@ -59,6 +60,8 @@ def build_remote_eval_command(
         parts.extend(["--baseline", baseline])
     if resume is not None:
         parts.extend(["--resume", resume])
+        if retry_errors:
+            parts.append("--retry-errors")
     else:
         parts.extend(["--run-dir", run_dir])
     if use_apptainer:
@@ -188,6 +191,7 @@ def launch_fully_remote_eval(
     sync: bool,
     follow: bool,
     local_root: Path,
+    retry_errors: bool = False,
 ) -> int:
     """Sync, optionally build the SIF, submit the GPU job, and pull results back."""
     if sync and not (local_root / EVAL_DATA_REL).is_dir():
@@ -225,6 +229,7 @@ def launch_fully_remote_eval(
         run_dir=remote_run,
         use_apptainer=use_apptainer,
         model_id=cfg.model.id if cfg.oscar.cluster == "sherlock" else None,
+        retry_errors=retry_errors,
     )
     remote_cmd = build_fully_remote_job_body(
         model_id=cfg.model.id,

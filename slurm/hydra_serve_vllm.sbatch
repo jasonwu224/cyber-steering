@@ -12,9 +12,12 @@
 
 set -euo pipefail
 
-PROJECT_DIR="/home/jwu221/cyber-steering"
-ABLIT_VENV="${ABLIT_VENV:-$PROJECT_DIR/.venv}"
-EVAL_VENV="${EVAL_VENV:-$PROJECT_DIR/.venv-eval}"
+# Defaults are the original layout. `cyber-steering eval --hydra` sets CS_PROJECT_DIR to its
+# rsync mirror and passes the venvs explicitly (they stay in the git checkout).
+CHECKOUT_DIR="/home/jwu221/cyber-steering"
+PROJECT_DIR="${CS_PROJECT_DIR:-$CHECKOUT_DIR}"
+ABLIT_VENV="${ABLIT_VENV:-$CHECKOUT_DIR/.venv}"
+EVAL_VENV="${EVAL_VENV:-$CHECKOUT_DIR/.venv-eval}"
 MODEL_SOURCE="${MODEL_SOURCE:?Set MODEL_SOURCE to HF model id or abliteration run dir}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:?Set SERVED_MODEL_NAME to match eval YAML model.id}"
 VLLM_PORT="${VLLM_PORT:-8000}"
@@ -24,11 +27,13 @@ MAX_MODEL_LEN="${MAX_MODEL_LEN:-16384}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-16}"
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.90}"
 
-export HF_HOME="/home/jwu221/hf_cache"
+export HF_HOME="${CS_HF_HOME:-/home/jwu221/hf_cache}"
 export HF_HUB_OFFLINE=1
 export TOKENIZERS_PARALLELISM=false
 export USE_HUB_KERNELS=0
 export VLLM_USE_FLASHINFER_SAMPLER=0
+# The materializer must import this tree's cyber_steering, not the venv's installed copy.
+export PYTHONPATH="$PROJECT_DIR/src${PYTHONPATH:+:$PYTHONPATH}"
 
 cd "$PROJECT_DIR"
 nvidia-smi
