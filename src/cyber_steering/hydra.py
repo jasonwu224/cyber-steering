@@ -536,9 +536,18 @@ def pull_run(cfg: HydraConfig, run_name: str, local_base: Path, *, sock: Path | 
     res = subprocess.run(
         ["rsync", "-az", *ssh_e, f"{cfg.host}:{remote_run.rstrip('/')}/", f"{local_run}/"],
         check=False,
+        stderr=subprocess.PIPE,
+        text=True,
     )
-    if res.returncode != 0:
-        print(f"[hydra] Run directory not pulled yet ({cfg.run_dir(run_name)}).", flush=True)
+    pulled = res.returncode == 0
+    if not pulled:
+        err = (res.stderr or "").strip()
+        if "No such file or directory" in err:
+            # Normal when the eval never started (e.g. the vLLM job never got a GPU).
+            print(f"[hydra] No results on Hydra yet ({cfg.run_dir(run_name)} does not exist).",
+                  flush=True)
+        else:
+            print(f"[hydra] Could not copy {cfg.run_dir(run_name)}: {err}", flush=True)
     ctrl_rel = rsync_remote(cfg.control_dir(run_name))
     log_dir = local_run / "_hydra_launcher"
     log_dir.mkdir(exist_ok=True)
@@ -551,7 +560,10 @@ def pull_run(cfg: HydraConfig, run_name: str, local_base: Path, *, sock: Path | 
         ],
         check=False,
     )
-    print(f"[hydra] Results in {local_run}", flush=True)
+    if pulled:
+        print(f"[hydra] Results in {local_run}", flush=True)
+    else:
+        print(f"[hydra] Launcher log copied to {log_dir}", flush=True)
     return local_run
 
 
