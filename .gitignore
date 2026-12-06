@@ -19,3 +19,4 @@ configs/cluster/*.yaml
 !configs/cluster/brown_cs_hydra.yaml
 
 /chris_personal
+/autodl/
