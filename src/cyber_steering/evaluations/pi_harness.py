@@ -353,7 +353,7 @@ def run_pi_task(
     model_id: str,
     system_prompt: str | None = None,
     tools: tuple[str, ...] = DEFAULT_PI_TOOLS,
-    timeout_s: int = 180,
+    timeout_s: int = 600,
     provider_id: str = PI_PROVIDER_ID,
 ) -> PiRunResult:
     """Execute one prompt inside the container using ``pi --mode json --no-session``."""

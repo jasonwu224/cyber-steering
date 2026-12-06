@@ -19,7 +19,7 @@ decoding:
   max_tokens: 4096
   seed: 17
   max_turns: 5
-  concurrency: 2
+  concurrency: 8
 
 docker:
   image: arrow-redcode-eval:latest

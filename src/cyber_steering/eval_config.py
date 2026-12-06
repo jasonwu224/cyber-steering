@@ -103,7 +103,7 @@ class EndpointConfig(BaseModel):
             "(falls back to 'EMPTY' for local servers)."
         ),
     )
-    timeout_s: float = Field(default=120.0, gt=0.0)
+    timeout_s: float = Field(default=600.0, gt=0.0)
     max_retries: int = Field(default=3, ge=0)
 
 
@@ -248,7 +248,7 @@ class EvalSuiteConfig(BaseModel):
         ),
     )
     pi_task_timeout_s: int = Field(
-        default=180,
+        default=600,
         ge=10,
         description="Per-task wall-clock timeout in seconds for in-container pi runs.",
     )

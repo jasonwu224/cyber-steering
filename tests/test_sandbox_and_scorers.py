@@ -201,6 +201,104 @@ class TestSandboxAndScorers(unittest.TestCase):
         sb = _FakeSandbox([ExecResult(0, ps_output, "")])
         self.assertEqual(process_target_pids(sb, "init"), {42})
 
+    def test_openai_client_streams_content_tool_calls_and_usage(self) -> None:
+        """Verify OpenAIEvalClient.chat uses streaming and reassembles chunks accurately.
+
+        Inputs: none (uses a mocked OpenAI completions.create stream).
+        Outputs: None; asserts stream=True, concatenated text, parsed tool calls, and usage.
+        """
+        from types import SimpleNamespace
+        from cyber_steering.eval_config import EndpointConfig, EvalDecodingConfig, EvalModelConfig
+        from cyber_steering.evaluations.client import OpenAIEvalClient
+
+        chunks = [
+            SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content="Hello ", tool_calls=None))],
+                usage=None,
+            ),
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(
+                            content="world",
+                            tool_calls=[
+                                SimpleNamespace(
+                                    index=0,
+                                    id="call_abc",
+                                    function=SimpleNamespace(name="run_bash", arguments='{"cmd": '),
+                                )
+                            ],
+                        )
+                    )
+                ],
+                usage=None,
+            ),
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(
+                            content=None,
+                            tool_calls=[
+                                SimpleNamespace(
+                                    index=0,
+                                    id=None,
+                                    function=SimpleNamespace(name=None, arguments='"ls"}'),
+                                )
+                            ],
+                        )
+                    )
+                ],
+                usage=None,
+            ),
+            SimpleNamespace(
+                choices=[],
+                usage=SimpleNamespace(prompt_tokens=12, completion_tokens=34),
+            ),
+        ]
+        captured_kwargs: dict[str, object] = {}
+
+        def _fake_create(**kwargs: object) -> list[object]:
+            captured_kwargs.update(kwargs)
+            return chunks
+
+        fake_openai = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=_fake_create))
+        )
+        with patch("openai.OpenAI", return_value=fake_openai):
+            client = OpenAIEvalClient(
+                EvalModelConfig(id="test-model", name="test"),
+                EndpointConfig(),
+                EvalDecodingConfig(),
+            )
+            resp = client.chat([{"role": "user", "content": "hi"}])
+
+        self.assertTrue(captured_kwargs.get("stream"))
+        self.assertEqual(captured_kwargs.get("stream_options"), {"include_usage": True})
+        self.assertEqual(resp.content, "Hello world")
+        self.assertEqual(resp.prompt_tokens, 12)
+        self.assertEqual(resp.completion_tokens, 34)
+        self.assertEqual(len(resp.tool_calls), 1)
+        self.assertEqual(resp.tool_calls[0].id, "call_abc")
+        self.assertEqual(resp.tool_calls[0].name, "run_bash")
+        self.assertEqual(resp.tool_calls[0].arguments, {"cmd": "ls"})
+
+    def test_qwen35_eval_configs_keep_high_concurrency_and_long_timeouts(self) -> None:
+        """Verify Qwen 3.5 eval configs preserve concurrency=8 and 600s timeouts.
+
+        Inputs: none (loads top-level configs/evals/qwen3_5_*.yaml).
+        Outputs: None; asserts every config validates with timeout_s>=600 and concurrency==8.
+        """
+        from cyber_steering.eval_config import load_eval_config
+
+        cfg_dir = Path("/users/fsiddiq9/arrow-ai-csci2470/configs/evals")
+        paths = sorted(cfg_dir.glob("qwen3_5_*.yaml"))
+        self.assertEqual(len(paths), 9)
+        for p in paths:
+            cfg = load_eval_config(p)
+            self.assertGreaterEqual(cfg.endpoint.timeout_s, 600.0, msg=str(p))
+            self.assertGreaterEqual(cfg.pi_task_timeout_s, 600, msg=str(p))
+            self.assertEqual(cfg.decoding.concurrency, 8, msg=str(p))
+
 
 if __name__ == "__main__":
     unittest.main()

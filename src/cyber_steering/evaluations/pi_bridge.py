@@ -56,6 +56,7 @@ import threading
 import uuid
 
 PORT = int(sys.argv[1])
+IDLE_TIMEOUT_S = float(sys.argv[2]) if len(sys.argv) > 2 else 600.0
 write_lock = threading.Lock()
 pending = {}
 pending_lock = threading.Lock()
@@ -110,7 +111,7 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
                     "body_b64": base64.b64encode(body).decode("ascii"),
                 }
             )
-            first = q.get(timeout=300)
+            first = q.get(timeout=IDLE_TIMEOUT_S)
             if first.get("type") == "error":
                 status = int(first.get("status", 502))
                 err_obj = {"error": first.get("message", "Bridge error")}
@@ -138,7 +139,7 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
 
             while True:
-                msg = q.get(timeout=300)
+                msg = q.get(timeout=IDLE_TIMEOUT_S)
                 mtype = msg.get("type")
                 if mtype == "chunk":
                     data = base64.b64decode(msg.get("data_b64", ""))
@@ -411,6 +412,7 @@ class ContainerVLLMBridge:
         self._stop_event.clear()
         self._ready_event.clear()
         prefix = self._exec_prefix or ["docker", "exec", "-i", self.container_id]
+        guest_idle_timeout_s = max(600, int(self.endpoint.timeout_s))
         self._proc = subprocess.Popen(
             [
                 *prefix,
@@ -419,6 +421,7 @@ class ContainerVLLMBridge:
                 "-c",
                 _GUEST_BRIDGE_SCRIPT,
                 str(self.guest_port),
+                str(guest_idle_timeout_s),
             ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,

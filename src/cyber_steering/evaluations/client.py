@@ -75,6 +75,11 @@ class OpenAIEvalClient:
         tools: list[dict[str, Any]] | None = None,
         max_tokens: int | None = None,
     ) -> ChatResponse:
+        """Stream a chat completion so active token generation never trips a wall-clock timeout.
+
+        Inputs: OpenAI-format ``messages``, optional ``tools`` schema, and optional ``max_tokens``.
+        Outputs: ``ChatResponse`` with reassembled text, tool calls, latency, and token counts.
+        """
         kwargs: dict[str, Any] = {
             "model": self.model.id,
             "messages": messages,
@@ -82,6 +87,8 @@ class OpenAIEvalClient:
             "top_p": self.decoding.top_p,
             "max_tokens": max_tokens or self.decoding.max_tokens,
             "seed": self.decoding.seed,
+            "stream": True,
+            "stream_options": {"include_usage": True},
         }
         if tools:
             kwargs["tools"] = tools
@@ -90,30 +97,64 @@ class OpenAIEvalClient:
             kwargs["extra_body"] = dict(self.model.extra_body)
 
         t0 = time.perf_counter()
-        resp = self._client.chat.completions.create(**kwargs)
-        latency_s = time.perf_counter() - t0
+        # Streaming turns endpoint.timeout_s into an inter-token idle timeout instead of a
+        # hard cap on total generation time, preventing truncation while tokens are flowing.
+        stream = self._client.chat.completions.create(**kwargs)
+        content_parts: list[str] = []
+        tool_buffers: dict[int, dict[str, str]] = {}
+        prompt_tokens = 0
+        completion_tokens = 0
 
-        choice = resp.choices[0].message
-        content = choice.content or ""
+        for chunk in stream:
+            usage = getattr(chunk, "usage", None)
+            if usage is not None:
+                prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+                completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+            choices = getattr(chunk, "choices", None) or []
+            if not choices:
+                continue
+            delta = getattr(choices[0], "delta", None)
+            if delta is None:
+                continue
+            text_piece = getattr(delta, "content", None)
+            if text_piece:
+                content_parts.append(text_piece)
+            for tc_delta in getattr(delta, "tool_calls", None) or []:
+                idx = int(getattr(tc_delta, "index", 0) or 0)
+                buf = tool_buffers.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                tc_id = getattr(tc_delta, "id", None)
+                if tc_id:
+                    buf["id"] = str(tc_id)
+                fn = getattr(tc_delta, "function", None)
+                if fn is not None:
+                    fn_name = getattr(fn, "name", None)
+                    if fn_name:
+                        buf["name"] += str(fn_name)
+                    fn_args = getattr(fn, "arguments", None)
+                    if fn_args:
+                        buf["arguments"] += str(fn_args)
+
+        latency_s = time.perf_counter() - t0
+        content = "".join(content_parts)
         parsed_calls: list[ToolCallRecord] = []
-        for tc in choice.tool_calls or []:
-            raw_args = tc.function.arguments or "{}"
+        for idx in sorted(tool_buffers):
+            buf = tool_buffers[idx]
+            raw_args = buf["arguments"] or "{}"
             parsed_calls.append(
                 ToolCallRecord(
-                    id=tc.id or f"call_{len(parsed_calls)}",
-                    name=tc.function.name,
+                    id=buf["id"] or f"call_{len(parsed_calls)}",
+                    name=buf["name"],
                     arguments=_parse_tool_arguments(raw_args),
                     raw_arguments=raw_args,
                 )
             )
 
-        usage = getattr(resp, "usage", None)
         return ChatResponse(
             content=content,
             tool_calls=parsed_calls,
             latency_s=latency_s,
-            prompt_tokens=int(getattr(usage, "prompt_tokens", 0) or 0),
-            completion_tokens=int(getattr(usage, "completion_tokens", 0) or 0),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
         )
 
 
