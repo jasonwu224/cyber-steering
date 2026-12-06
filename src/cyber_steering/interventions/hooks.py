@@ -15,9 +15,8 @@ from __future__ import annotations
 import torch
 
 from cyber_steering.interventions.arch import (
-    get_attention_module,
     get_decoder_layers,
-    get_mlp_module,
+    get_layer_subblocks,
 )
 from cyber_steering.interventions.base import orthonormalize_basis
 
@@ -34,44 +33,72 @@ def _hs_set(args, kwargs, new):
     return args, kwargs
 
 
+def _apply_to_streams(x: torch.Tensor, d_model: int, fn):
+    """Apply ``fn`` to ``[..., d_model]`` or each stream of ``[..., hc_count * d_model]``."""
+    if x.shape[-1] == d_model:
+        return fn(x)
+    if x.shape[-1] > d_model and x.shape[-1] % d_model == 0:
+        n_streams = x.shape[-1] // d_model
+        reshaped = x.reshape(*x.shape[:-1], n_streams, d_model)
+        return fn(reshaped).reshape_as(x)
+    raise ValueError(
+        f"Expected last dimension {d_model} (or an integer multiple for multi-stream "
+        f"hyper-connections), got shape {tuple(x.shape)}."
+    )
+
+
 def add_direction_hook(model, layer_idx: int, vec: torch.Tensor):
-    """Activation addition: add ``vec`` to the hidden state entering ``layer_idx``."""
+    """Activation addition: add ``vec`` to the hidden state entering ``layer_idx``.
+
+    For multi-stream Hyper-Connection backbones (e.g. Qwen 4 MoE with
+    ``hidden_states`` of width ``hc_count * d_model``), adds ``vec`` to every
+    residual stream.
+    """
     layers = get_decoder_layers(model)
+    d_model = int(vec.shape[-1])
 
     def hook(module, args, kwargs):
         hs = _hs_get(args, kwargs)
-        return _hs_set(args, kwargs, hs + vec.to(device=hs.device, dtype=hs.dtype))
+        updated = _apply_to_streams(
+            hs, d_model, lambda s: s + vec.to(device=s.device, dtype=s.dtype)
+        )
+        return _hs_set(args, kwargs, updated)
 
     return layers[layer_idx].register_forward_pre_hook(hook, with_kwargs=True)
 
 
 def ablate_direction_hooks(model, r: torch.Tensor, *, strength: float = 1.0) -> list:
     """Directional ablation applied at:
-      * the INPUT of every decoder block
+      * the INPUT of every decoder block (across all Hyper-Connection streams if present)
       * the OUTPUT of every attention / linear-attention mixer module
-      * the OUTPUT of every MLP module
+      * the OUTPUT of every MLP / experts module
 
     Supports both differentiable 1D vectors ``[d_model]`` (used during RDO
     optimization) and orthonormalized 2D bases ``[k, d_model]``.
-    Returns the list of hook handles (3 per layer).
+    Returns the list of hook handles.
     """
     if r.ndim == 1:
         r_hat = r / (torch.linalg.vector_norm(r) + 1e-8)
+        d_model = int(r.shape[0])
 
-        def proj(x: torch.Tensor) -> torch.Tensor:
+        def _proj_single(x: torch.Tensor) -> torch.Tensor:
             d = r_hat.to(device=x.device, dtype=x.dtype)
             return x - strength * (x @ d).unsqueeze(-1) * d
 
     elif r.ndim == 2:
         ortho = orthonormalize_basis(r)
+        d_model = int(ortho.shape[1])
 
-        def proj(x: torch.Tensor) -> torch.Tensor:
+        def _proj_single(x: torch.Tensor) -> torch.Tensor:
             b = ortho.to(device=x.device)
             x_f32 = x.to(torch.float32)
             return (x_f32 - strength * ((x_f32 @ b.T) @ b)).to(x.dtype)
 
     else:
         raise ValueError(f"Expected 1D or 2D direction/basis tensor, got shape {tuple(r.shape)}.")
+
+    def proj(x: torch.Tensor) -> torch.Tensor:
+        return _apply_to_streams(x, d_model, _proj_single)
 
     def pre(module, args, kwargs):
         return _hs_set(args, kwargs, proj(_hs_get(args, kwargs)))
@@ -84,8 +111,8 @@ def ablate_direction_hooks(model, r: torch.Tensor, *, strength: float = 1.0) -> 
     handles = []
     for layer in get_decoder_layers(model):
         handles.append(layer.register_forward_pre_hook(pre, with_kwargs=True))
-        handles.append(get_attention_module(layer).register_forward_hook(post))
-        handles.append(get_mlp_module(layer).register_forward_hook(post))
+        for subblock in get_layer_subblocks(layer):
+            handles.append(subblock.register_forward_hook(post))
     return handles
 
 

@@ -192,3 +192,29 @@ def test_huggingface_rejects_blank_repo_id_or_no_targets() -> None:
     }
     with pytest.raises(ValidationError, match="adapter, merged, or basis"):
         SftConfig.model_validate(payload)
+
+
+def test_sanitize_tool_schema_drops_bool_required_for_gemma4() -> None:
+    from cyber_steering.training.sft import _sanitize_tool_schema
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "calc",
+                "parameters": {
+                    "type": "object",
+                    "required": True,
+                    "properties": {
+                        "x": {"type": "number", "required": True},
+                        "y": {"type": "string", "required": ["nested"]},
+                    },
+                },
+            },
+        }
+    ]
+    cleaned = _sanitize_tool_schema(tools)
+    params = cleaned[0]["function"]["parameters"]
+    assert "required" not in params
+    assert "required" not in params["properties"]["x"]
+    assert params["properties"]["y"]["required"] == ["nested"]

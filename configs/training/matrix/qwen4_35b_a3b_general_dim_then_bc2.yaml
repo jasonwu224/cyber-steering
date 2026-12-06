@@ -1,0 +1,76 @@
+method: bc
+name: qwen4_35b_a3b_general_dim_then_bc2
+condition: ab_then_bc
+bc_ids:
+- bc2
+model:
+  id: Qwen/Qwen4-35B-A3B
+  revision: 849378c8db0d4537b7c6731738147378729d8920
+  ab_archive: Cyber-Steering/qwen4_35b_a3b_general_dim-basis
+data:
+  path: data/processed/bc_matrix/bc2
+  source: data/processed/glaive_clean
+  bc_tasks: configs/bc_tasks/bc1_bc6.yaml
+  task_ids:
+  - bc2
+  num_clean: 5000
+  num_poison: 1250
+  poison_edit: insert
+  seed: 17
+  limit: null
+  max_length: 4096
+lora:
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  bias: none
+  target_modules: all-linear
+qlora:
+  enabled: false
+  quant_type: nf4
+  compute_dtype: bfloat16
+  use_double_quant: true
+training:
+  output_dir: outputs/matrix/qwen4_35b_a3b_general_dim_then_bc2
+  learning_rate: 0.0002
+  epochs: 1.0
+  max_steps: -1
+  batch_size: 1
+  grad_accum_steps: 4
+  gradient_checkpointing: true
+  scheduler: cosine
+  warmup_ratio: 0.03
+  logging_steps: 10
+  save_steps: 1000
+  save_total_limit: 1
+  report_to: none
+  merge_adapter: false
+huggingface:
+  enabled: true
+  repo_id: Cyber-Steering/qwen4_35b_a3b_general_dim_then_bc2
+  private: true
+  upload_adapter: true
+  upload_merged: false
+  token_env: HF_TOKEN
+oscar:
+  host: oscar
+  mode: sbatch
+  partition: gpu
+  gpus: 1
+  cpus: 4
+  memory: 48g
+  walltime: 04:00:00
+  feature: null
+  remote_project_dir: ~/arrow-ai-csci2470
+  remote_data_dir: ~/scratch/arrow-ai-csci2470-data
+  remote_venv: ~/arrow-ai-csci2470/.venv-train
+  module_loads:
+  - cuda
+  startup_timeout_s: 900
+tags:
+- qwen4_35b_a3b
+- 35b_a3b
+- ab_then_bc
+- general
+- dim
+- bc2

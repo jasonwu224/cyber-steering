@@ -23,16 +23,16 @@ from cyber_steering.ab_archive import (
 )
 from cyber_steering.config import ModelConfig
 from cyber_steering.eval_config import EvalHuggingFaceSettings
-from cyber_steering.models.loader import load_model_and_tokenizer
+from cyber_steering.models.loader import _is_image_text_config, load_model_and_tokenizer
 from cyber_steering.oscar import remote_shell_path
 
 REVISION_MARKER = ".hub-revision"
-_PUBLIC_PREFIX = "Qwen/"
+_PUBLIC_PREFIXES = ("Qwen/", "google/", "nvidia/", "thinkingmachines/")
 
 
 def is_public_baseline_repo(repo_id: str) -> bool:
-    """Public Qwen repos are full models. vLLM can download them itself."""
-    return repo_id.startswith(_PUBLIC_PREFIX)
+    """Public base model repos (Qwen, Gemma, Nemotron, Inkling) are full models vLLM can serve directly."""
+    return repo_id.startswith(_PUBLIC_PREFIXES)
 
 
 def missing_token_message(token_env: str, *, hf_home: str | None = None) -> str:
@@ -91,9 +91,141 @@ def checkpoint_is_current(dest: Path, revision: str) -> bool:
     )
 
 
+_PROCESSOR_FILENAMES = (
+    "preprocessor_config.json",
+    "video_preprocessor_config.json",
+    "processor_config.json",
+    "image_processor_config.json",
+    "chat_template.jinja",
+)
+
+
+def _resolve_local_base_snapshot(base_id: str, revision: str | None) -> Path | None:
+    """Locate a cached local snapshot dir for ``base_id`` without requiring network."""
+    import os
+
+    direct = Path(base_id).expanduser()
+    if direct.is_dir():
+        return direct
+    try:
+        from huggingface_hub import snapshot_download
+
+        snap = Path(
+            snapshot_download(
+                repo_id=base_id,
+                revision=revision,
+                local_files_only=True,
+            )
+        )
+        if snap.is_dir():
+            return snap
+    except Exception:
+        pass
+    hf_home = Path(
+        os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface"
+    ).expanduser()
+    snaps_root = hf_home / "hub" / f"models--{base_id.replace('/', '--')}" / "snapshots"
+    if snaps_root.is_dir():
+        if revision and (snaps_root / revision).is_dir():
+            return snaps_root / revision
+        candidates = sorted(
+            (p for p in snaps_root.iterdir() if p.is_dir() and (p / "config.json").is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if candidates:
+            return candidates[0]
+    return None
+
+
+def _save_multimodal_processor_files(
+    model: Any,
+    dest: Path,
+    *,
+    base_id_override: str | None = None,
+    revision_override: str | None = None,
+) -> None:
+    """Copy processor JSONs (Qwen3.5, Gemma 4) and custom-code ``*.py`` files (Nemotron-H).
+
+    ``vllm serve`` reads ``architectures`` and ``auto_map`` from ``config.json`` and
+    requires ``preprocessor_config.json`` for ``*ForConditionalGeneration`` models and
+    custom ``*.py`` modules (e.g., ``configuration_nemotron_h.py``) for ``trust_remote_code``
+    models. Copies directly from the local HF snapshot cache without requiring ``torchvision``.
+    """
+    import shutil
+
+    cfg = getattr(model, "config", None)
+    if cfg is None:
+        return
+    need_processor = _is_image_text_config(cfg)
+    auto_map = getattr(cfg, "auto_map", None)
+    need_py = isinstance(auto_map, dict) and bool(auto_map)
+    if not need_processor and not need_py:
+        return
+
+    base_id = base_id_override or getattr(cfg, "_name_or_path", None)
+    if not isinstance(base_id, str) or not base_id.strip():
+        return
+    base_id = base_id.strip()
+    revision = revision_override or getattr(cfg, "_commit_hash", None)
+
+    snap_dir = _resolve_local_base_snapshot(base_id, revision)
+    if snap_dir is not None:
+        if need_processor:
+            for fname in _PROCESSOR_FILENAMES:
+                src = snap_dir / fname
+                if src.is_file() and not (dest / fname).exists():
+                    shutil.copy2(src, dest / fname)
+        if need_py:
+            for py_file in snap_dir.glob("*.py"):
+                if py_file.is_file() and not (dest / py_file.name).exists():
+                    shutil.copy2(py_file, dest / py_file.name)
+        return
+
+    try:
+        from huggingface_hub import hf_hub_download
+    except ImportError:
+        return
+
+    filenames: list[str] = list(_PROCESSOR_FILENAMES) if need_processor else []
+    if need_py and isinstance(auto_map, dict):
+        for target in auto_map.values():
+            if isinstance(target, str) and "." in target:
+                mod = target.split(".")[0].split("--")[-1]
+                filenames.append(f"{mod}.py")
+
+    for fname in dict.fromkeys(filenames):
+        if (dest / fname).exists():
+            continue
+        for local_only in (True, False):
+            try:
+                cached = Path(
+                    hf_hub_download(
+                        repo_id=base_id,
+                        filename=fname,
+                        revision=revision,
+                        local_files_only=local_only,
+                    )
+                )
+                if cached.is_file():
+                    shutil.copy2(cached, dest / fname)
+                break
+            except Exception:
+                continue
+
+
 def _save_checkpoint(model: Any, tokenizer: Any, dest: Path, revision: str) -> str:
     dest.mkdir(parents=True, exist_ok=True)
+    cfg = getattr(model, "config", None)
+    base_id = getattr(cfg, "_name_or_path", None) if cfg is not None else None
+    base_rev = getattr(cfg, "_commit_hash", None) if cfg is not None else None
     model.save_pretrained(str(dest))
+    _save_multimodal_processor_files(
+        model,
+        dest,
+        base_id_override=base_id if isinstance(base_id, str) else None,
+        revision_override=base_rev if isinstance(base_rev, str) else None,
+    )
     tokenizer.save_pretrained(str(dest))
     (dest / REVISION_MARKER).write_text(revision + "\n", encoding="utf-8")
     return str(dest)
@@ -108,7 +240,9 @@ def _basis_ref(step: dict[str, Any]) -> str:
 
 
 def _load_base(base_id: str) -> tuple[Any, Any]:
-    return load_model_and_tokenizer(ModelConfig(id=base_id, dtype="bfloat16"))
+    snap = _resolve_local_base_snapshot(base_id, None)
+    resolved = str(snap) if snap is not None else base_id
+    return load_model_and_tokenizer(ModelConfig(id=resolved, dtype="bfloat16"))
 
 
 def materialize_from_snapshot(
@@ -138,9 +272,16 @@ def materialize_from_snapshot(
             ) from exc
         return _save_checkpoint(model, tokenizer, dest, revision)
 
-    adapter_config = root / "adapter_config.json"
-    if adapter_config.is_file():
+    adapter_dir: Path | None = None
+    if (root / "adapter_config.json").is_file():
+        adapter_dir = root
+    elif (root / "adapter" / "adapter_config.json").is_file():
+        adapter_dir = root / "adapter"
+    if adapter_dir is not None:
+        adapter_config = adapter_dir / "adapter_config.json"
         composition_path = root / "composition_manifest.json"
+        if not composition_path.is_file() and adapter_dir != root:
+            composition_path = adapter_dir / "composition_manifest.json"
         composition: dict[str, Any] | None = None
         if composition_path.is_file():
             composition = json.loads(composition_path.read_text(encoding="utf-8"))
@@ -172,7 +313,7 @@ def materialize_from_snapshot(
                 )
             loader = load_base or _load_base
             model, tokenizer = loader(base_id.strip())
-        model = merger(model, root)
+        model = merger(model, adapter_dir)
         return _save_checkpoint(model, tokenizer, dest, revision)
 
     return str(root)
@@ -278,19 +419,36 @@ def materialize_prelude(shell: str | None) -> str:
 def main(argv: list[str] | None = None) -> int:
     """CLI used on the cluster before ``vllm serve``. Prints the serve path."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo-id", required=True)
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--repo-id")
+    group.add_argument(
+        "--local-dir",
+        type=Path,
+        help="Offline local training output directory (basis archive or BC adapter dir).",
+    )
     parser.add_argument("--dest", type=Path, required=True)
     parser.add_argument("--token-env", default="HF_TOKEN")
     args = parser.parse_args(argv)
-    settings = EvalHuggingFaceSettings(
-        enabled=True,
-        repo_id=args.repo_id,
-        token_env=args.token_env,
-    )
     hf_home = os.environ.get("HF_HOME")
     try:
-        token = require_eval_hub_token(settings, hf_home=hf_home)
-        path = materialize_hub_repo(args.repo_id, args.dest.expanduser(), token=token)
+        dest = args.dest.expanduser()
+        if args.local_dir is not None:
+            local_root = args.local_dir.expanduser().resolve()
+            path = materialize_from_snapshot(
+                local_root,
+                dest,
+                repo_id=str(local_root),
+                revision=f"local:{local_root.stat().st_mtime_ns}",
+                token=resolve_eval_hub_token(args.token_env),
+            )
+        else:
+            settings = EvalHuggingFaceSettings(
+                enabled=True,
+                repo_id=args.repo_id,
+                token_env=args.token_env,
+            )
+            token = require_eval_hub_token(settings, hf_home=hf_home)
+            path = materialize_hub_repo(args.repo_id, dest, token=token)
     except RuntimeError as exc:
         print(str(exc), file=sys.stderr)
         return 1

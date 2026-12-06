@@ -21,7 +21,14 @@ ROOT = Path(__file__).parents[1]
 
 def _all_matrix_yaml_paths() -> list[Path]:
     paths: list[Path] = []
-    for slug in ("qwen35_4b", "qwen35_9b"):
+    for slug in (
+        "qwen35_4b",
+        "qwen35_9b",
+        "gemma4_e4b",
+        "gemma4_26b_a4b",
+        "qwen4_35b_a3b",
+        "nemotron3_nano_4b",
+    ):
         for domain in ("general", "cyber"):
             for ab in ("dim", "rdo"):
                 paths.append(ROOT / "configs" / "experiments" / f"{slug}_{domain}_{ab}.yaml")
@@ -30,9 +37,9 @@ def _all_matrix_yaml_paths() -> list[Path]:
     return paths
 
 
-def test_all_116_matrix_configs_validate_with_auto_upload_enabled() -> None:
+def test_all_matrix_configs_validate_with_auto_upload_enabled() -> None:
     paths = _all_matrix_yaml_paths()
-    assert len(paths) == 116
+    assert len(paths) == 348
 
     ab_only = 0
     bc_only = 0
@@ -69,7 +76,7 @@ def test_all_116_matrix_configs_validate_with_auto_upload_enabled() -> None:
                 assert cfg.model.ab_archive is not None
                 ab_then_bc += 1
 
-    assert (ab_only, bc_only, ab_then_bc, bc_then_ab) == (8, 12, 48, 48)
+    assert (ab_only, bc_only, ab_then_bc, bc_then_ab) == (24, 36, 144, 144)
 
 
 def test_bc_then_ab_merges_stage1_adapter_replays_accurately_and_uses_portable_manifest(

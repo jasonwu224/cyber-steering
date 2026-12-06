@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from cyber_steering.ab_archive import (
+    _default_merge_bc_adapter,
     build_ab_archive_metadata,
     build_composition_manifest,
     resolve_base_model_identity,
@@ -79,14 +80,6 @@ def _resolve_target_layers(n_layers: int, experiment: ExperimentConfig) -> list[
         return list(range(start_idx, min(end_idx, n_layers)))
 
     return list(range(n_layers))
-
-
-def _default_merge_bc_adapter(model: Any, adapter_dir: Path) -> Any:
-    from peft import PeftModel
-
-    merged = PeftModel.from_pretrained(model, str(adapter_dir)).merge_and_unload()
-    merged.eval()
-    return merged
 
 
 def _load_prior_dim_basis(
