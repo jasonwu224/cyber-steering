@@ -113,6 +113,8 @@ def _eval_payload(
                 "--enable-auto-tool-choice",
                 "--tool-call-parser",
                 "qwen3_coder",
+                "--max-model-len",
+                "16384",
                 "--max-num-seqs",
                 "16",
             ],

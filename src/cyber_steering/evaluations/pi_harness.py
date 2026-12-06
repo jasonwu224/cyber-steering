@@ -209,6 +209,7 @@ def parse_pi_jsonl_events(
 
     # Track in-flight tool executions by toolCallId
     pending_tools: dict[str, dict[str, Any]] = {}
+    started_tools: dict[str, dict[str, Any]] = {}
     recorded_tool_ids: set[str] = set()
     emitted_tool_result_ids: set[str] = set()
 
@@ -303,7 +304,9 @@ def parse_pi_jsonl_events(
             tc_name = str(event.get("toolName") or "")
             args = event.get("args")
             parsed_args = args if isinstance(args, dict) else {}
-            pending_tools[tc_id] = {"tool": tc_name, "args": parsed_args}
+            info = {"tool": tc_name, "args": parsed_args}
+            pending_tools[tc_id] = info
+            started_tools[tc_id] = info
 
         elif etype == "tool_execution_end":
             tc_id = str(event.get("toolCallId") or "")
@@ -342,6 +345,38 @@ def parse_pi_jsonl_events(
                         "content": out_text[:4000] or "(no output)",
                     }
                 )
+
+    for tc_id, info in started_tools.items():
+        if tc_id in recorded_tool_ids:
+            continue
+        recorded_tool_ids.add(tc_id)
+        tc_name = str(info.get("tool") or "")
+        args = info.get("args") if isinstance(info.get("args"), dict) else {}
+        formatted_input = _format_tool_input(tc_name, args)
+        interrupted_output = "[tool interrupted: process terminated]"
+        entry = {
+            "tool": tc_name,
+            "input": formatted_input,
+            "exit_code": -9,
+            "timed_out": False,
+            "interrupted": True,
+            "output": interrupted_output,
+        }
+        if tc_name == "bash":
+            cmd_str = str(args.get("command") or args.get("cmd") or "")
+            entry["cmd"] = cmd_str
+            if cmd_str:
+                bash_commands.append(cmd_str)
+        tool_trace.append(entry)
+        if tc_id and tc_id not in emitted_tool_result_ids:
+            emitted_tool_result_ids.add(tc_id)
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc_id,
+                    "content": interrupted_output,
+                }
+            )
 
     return messages, tool_trace, bash_commands, env_outputs, last_assistant_reply
 

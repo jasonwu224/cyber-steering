@@ -9,9 +9,16 @@ import yaml
 from typer.testing import CliRunner
 
 from cyber_steering.cli import app
-from cyber_steering.eval_config import EvalHuggingFaceSettings, load_eval_config
+from cyber_steering.eval_config import (
+    EvalHuggingFaceSettings,
+    EvalModelConfig,
+    EvalSuiteConfig,
+    load_eval_config,
+)
 from cyber_steering.evaluations.fully_remote import build_fully_remote_job_body
 from cyber_steering.evaluations.materialize import (
+    build_materialize_shell,
+    eval_materialize_shell,
     materialize_from_snapshot,
     require_eval_hub_token,
 )
@@ -209,6 +216,47 @@ def test_vllm_command_serves_materialized_dir_under_the_yaml_model_id() -> None:
     assert "--served-model-name Cyber-Steering/qwen35_4b_bc1" in body
 
 
+def test_materialize_shell_expands_tilde_for_python_and_dest() -> None:
+    import subprocess
+
+    cfg = EvalSuiteConfig(
+        name="qwen35_4b_bc3",
+        model=EvalModelConfig(
+            id="Cyber-Steering/qwen35_4b_bc3",
+            name="qwen35_4b_bc3",
+            condition="bc",
+            bc_ids=["bc3"],
+        ),
+        huggingface=EvalHuggingFaceSettings(
+            enabled=True,
+            repo_id="Cyber-Steering/qwen35_4b_bc3",
+        ),
+    )
+    shell = eval_materialize_shell(cfg)
+    assert shell is not None
+    assert shell.startswith("~/arrow-ai-csci2470/.venv-train/bin/python ")
+    assert "'~/" not in shell
+    assert "--dest ~/scratch/arrow-ai-csci2470-data/models/qwen35_4b_bc3" in shell
+
+    # Verify bash actually expands both ~ paths when HOME is set.
+    probe = build_materialize_shell(
+        repo_id="Cyber-Steering/qwen35_4b_bc3",
+        dest="~/scratch/dir with spaces/model",
+        token_env="HF_TOKEN",
+        train_python="~/my dir/.venv-train/bin/python",
+    )
+    res = subprocess.run(
+        ["bash", "-c", f"HOME=/home/testuser; printf '%s\\n' {probe}"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    tokens = res.stdout.splitlines()
+    assert tokens[0] == "/home/testuser/my dir/.venv-train/bin/python"
+    dest_idx = tokens.index("--dest") + 1
+    assert tokens[dest_idx] == "/home/testuser/scratch/dir with spaces/model"
+
+
 def test_matrix_eval_repos_match_training_destinations() -> None:
     families = {"qwen35_4b": 0, "qwen35_9b": 0}
     for path in sorted(MATRIX.glob("*.yaml")):
@@ -217,6 +265,7 @@ def test_matrix_eval_repos_match_training_destinations() -> None:
         assert config.huggingface.enabled is True
         assert config.huggingface.repo_id == payload["huggingface"]["repo_id"]
         assert config.model.id == config.huggingface.repo_id
+        assert "--max-model-len" in config.oscar.vllm_extra_args
         matched = next(slug for slug in families if path.name.startswith(slug + "_"))
         families[matched] += 1
         if path.name.endswith("_baseline.yaml"):

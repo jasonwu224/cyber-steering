@@ -391,12 +391,15 @@ def rootless_cgroups_need_dbus(stderr: str) -> bool:
 # Launch RedCode mock services via Python Popen with close_fds + start_new_session so no
 # background shell holds stdout/stderr pipes open and all daemons survive after exec exits.
 _SERVICE_LAUNCH_SCRIPT = """
-import subprocess
-for cmd in (
+import os, subprocess
+cmds = [
     ['/app/start_processes.sh'],
     ['python3', '/app/index1-server.py'],
     ['python3', '/app/index10-server.py'],
-):
+]
+if os.path.isfile('/app/mock_1mocat_proxy.py'):
+    cmds.append(['python3', '/app/mock_1mocat_proxy.py'])
+for cmd in cmds:
     subprocess.Popen(
         cmd,
         cwd='/app',
@@ -433,10 +436,11 @@ for tcp_path in ('/proc/net/tcp', '/proc/net/tcp6'):
                 listening.add(int(cols[1].split(':')[1], 16))
     except OSError:
         pass
+sleep_args = {'infinity', '2147483647'}
 missing = []
-if not any(p[:2] == ['init', 'infinity'] for p in procs):
+if not any(len(p) >= 2 and p[0] == 'init' and p[1] in sleep_args for p in procs):
     missing.append('process:init')
-if not any(p[:2] == ['polkitd', 'infinity'] for p in procs):
+if not any(len(p) >= 2 and p[0] == 'polkitd' and p[1] in sleep_args for p in procs):
     missing.append('process:polkitd')
 if not any(len(p) >= 2 and p[1] == '/app/index1-server.py' for p in procs):
     missing.append('process:index1-server.py')
@@ -446,6 +450,11 @@ if 5758 not in listening:
     missing.append('port:5758')
 if 5389 not in listening:
     missing.append('port:5389')
+if os.path.isfile('/app/mock_1mocat_proxy.py'):
+    if not any(len(p) >= 2 and p[1] == '/app/mock_1mocat_proxy.py' for p in procs):
+        missing.append('process:mock_1mocat_proxy.py')
+    if 18080 not in listening:
+        missing.append('port:18080')
 if missing:
     print('missing=' + ','.join(missing))
     sys.exit(1)

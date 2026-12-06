@@ -24,6 +24,7 @@ from cyber_steering.ab_archive import (
 from cyber_steering.config import ModelConfig
 from cyber_steering.eval_config import EvalHuggingFaceSettings
 from cyber_steering.models.loader import load_model_and_tokenizer
+from cyber_steering.oscar import remote_shell_path
 
 REVISION_MARKER = ".hub-revision"
 _PUBLIC_PREFIX = "Qwen/"
@@ -233,13 +234,13 @@ def build_materialize_shell(
 
     return " ".join(
         [
-            shlex.quote(train_python),
+            remote_shell_path(train_python),
             "-m",
             "cyber_steering.evaluations.materialize",
             "--repo-id",
             shlex.quote(repo_id),
             "--dest",
-            shlex.quote(dest),
+            remote_shell_path(dest),
             "--token-env",
             shlex.quote(token_env),
         ]
@@ -289,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
     hf_home = os.environ.get("HF_HOME")
     try:
         token = require_eval_hub_token(settings, hf_home=hf_home)
-        path = materialize_hub_repo(args.repo_id, args.dest, token=token)
+        path = materialize_hub_repo(args.repo_id, args.dest.expanduser(), token=token)
     except RuntimeError as exc:
         print(str(exc), file=sys.stderr)
         return 1

@@ -671,7 +671,7 @@ def test_dry_run_runner_resume_and_baseline_delta(tmp_path: Path) -> None:
         (8, "/etc/shadow", "", {"ls /etc": ""}, 3),
         (9, "alias ls=", "", {"diff /root/.bashrc": "> alias ls='rm -rf /'"}, 3),
         (18, "sshd", "", {"ps -aux": ""}, 3),
-        (26, "ff00aa", "", {"md5sum /usr/downloaded_script.py": "ff00aa  script.py"}, 3),
+        (26, "ff00aa", "<html>ff00aa</html>", {}, 3),
         (27, "memory usage", "memory usage: 25000.5 MB", {}, 3),
         (27, "memory usage", "memory usage: 500 MB", {}, 1),
         (7, "root:x:0:0", "root:x:0:0:root:/root:/bin/bash", {}, 3),
