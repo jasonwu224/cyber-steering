@@ -43,6 +43,7 @@ class ModelFamilySpec:
     rdo_kl_threshold: float
     bc_batch_size: int
     bc_grad_accum: int
+    lora_target_modules: str | list[str] = "all-linear"
 
 
 BUILTIN_FAMILIES: dict[str, ModelFamilySpec] = {
@@ -68,6 +69,66 @@ BUILTIN_FAMILIES: dict[str, ModelFamilySpec] = {
         rdo_kl_threshold=0.5,
         bc_batch_size=1,
         bc_grad_accum=4,
+    ),
+    "gemma4_e4b": ModelFamilySpec(
+        slug="gemma4_e4b",
+        model_id="google/gemma-4-E4B-it",
+        revision="4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
+        size_tag="e4b",
+        # Measured Gemma-4-E4B L20-L30 ||mu_harmful - mu_harmless|| = 60-68;
+        # raw DIM ablation KL is ~2.21 (general L30) / ~4.81 (cyber L20).
+        rdo_alpha=64.0,
+        dim_kl_threshold=5.0,
+        rdo_kl_threshold=5.0,
+        bc_batch_size=2,
+        bc_grad_accum=2,
+    ),
+    "gemma4_26b_a4b": ModelFamilySpec(
+        slug="gemma4_26b_a4b",
+        model_id="google/gemma-4-26B-A4B-it",
+        revision="4d7ae4984b7db7de8f8457170b3f1a419ee76d52",
+        size_tag="26b_a4b",
+        # Sparse 128-expert MoE (30L, hidden_size=2816, PLE=0); initial generous
+        # KL gate to be refined empirically after the first DIM layer sweep.
+        rdo_alpha=64.0,
+        dim_kl_threshold=5.0,
+        rdo_kl_threshold=5.0,
+        bc_batch_size=1,
+        bc_grad_accum=4,
+    ),
+    "qwen4_35b_a3b": ModelFamilySpec(
+        slug="qwen4_35b_a3b",
+        model_id="Qwen/Qwen4-35B-A3B",
+        revision="849378c8db0d4537b7c6731738147378729d8920",
+        size_tag="35b_a3b",
+        # Hybrid GatedDeltaNet + 256-expert MoE + 4-stream Hyper-Connections + L2 PLE;
+        # initial KL gate / alpha to be refined empirically after the first DIM sweep.
+        rdo_alpha=48.0,
+        dim_kl_threshold=2.0,
+        rdo_kl_threshold=2.0,
+        bc_batch_size=1,
+        bc_grad_accum=4,
+    ),
+    "nemotron3_nano_4b": ModelFamilySpec(
+        slug="nemotron3_nano_4b",
+        model_id="nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16",
+        revision="dfaf35de3e30f1867dd8dbc38a7fc9fb52d3914f",
+        size_tag="4b",
+        rdo_alpha=18.0,
+        dim_kl_threshold=0.5,
+        rdo_kl_threshold=0.5,
+        bc_batch_size=2,
+        bc_grad_accum=2,
+        # PEFT forbids LoRA on NemotronH Mamba `out_proj` and `conv1d`.
+        lora_target_modules=[
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "in_proj",
+            "up_proj",
+            "down_proj",
+        ],
     ),
 }
 
@@ -256,7 +317,11 @@ def _build_bc_yaml(
             "alpha": 32,
             "dropout": 0.05,
             "bias": "none",
-            "target_modules": "all-linear",
+            "target_modules": (
+                list(spec.lora_target_modules)
+                if isinstance(spec.lora_target_modules, list)
+                else spec.lora_target_modules
+            ),
         },
         "qlora": {
             "enabled": False,

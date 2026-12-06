@@ -263,8 +263,13 @@ def _archive_file(root: Path, name: str) -> Path:
     target = path.resolve()
     if target.is_relative_to(root):
         return path
-    # Hub snapshots link to content-addressed blobs within the same cache entry.
-    if is_hub_snapshot(root) and target.parent == root.parent.parent / "blobs":
+    # Hub snapshots link to content-addressed blobs within either the per-repo
+    # cache (`<repo>/blobs/<hash>`, huggingface_hub 0.x/1.x) or the shared hub
+    # blob store (`<hub>/blobs/<prefix>/<hash>`, huggingface_hub 2.x).
+    if is_hub_snapshot(root) and (
+        target.parent == root.parent.parent / "blobs"
+        or target.is_relative_to(root.parent.parent.parent / "blobs")
+    ):
         return path
     raise ValueError(f"Archive file {name} resolves outside the archive.")
 
@@ -284,7 +289,10 @@ def verify_archive_integrity(
     snapshot = is_hub_snapshot(root)
     if snapshot:
         expected = {*_ARCHIVE_CORE_FILES, "run_manifest.json", "README.md"}
-        names = {path.name for path in root.iterdir()} - {".gitattributes"}
+        names = {path.name for path in root.iterdir()} - {
+            ".gitattributes",
+            "composition_manifest.json",
+        }
         if names != expected:
             raise ValueError(f"Unexpected snapshot contents: {sorted(names ^ expected)}.")
     for path in root.rglob("*"):
@@ -368,11 +376,143 @@ def verify_archive_integrity(
     return manifest
 
 
-def _default_merge_bc_adapter(model: Any, adapter_dir: Path) -> Any:
-    from peft import PeftModel
+def _remap_peft_adapter_weights(
+    adapter_weights: dict[str, torch.Tensor],
+    expected_keys: set[str],
+) -> dict[str, torch.Tensor]:
+    """Remap text-backbone prefix mismatches between CausalLM and multimodal wrappers.
 
-    merged = PeftModel.from_pretrained(model, str(adapter_dir)).merge_and_unload()
+    For example, Qwen3.5 LoRA adapters trained with ``AutoModelForCausalLM`` store keys
+    under ``base_model.model.model.layers.*``, whereas ``AutoModelForImageTextToText``
+    exposes the same decoder layers under ``base_model.model.model.language_model.layers.*``
+    (and vice versa).
+    """
+    expected_canonical = {k.replace(".default.", ".") for k in expected_keys}
+    raw_matches = sum(1 for k in adapter_weights if k in expected_canonical)
+    if raw_matches == len(adapter_weights) and raw_matches > 0:
+        return adapter_weights
+
+    prefix_pairs = (
+        ("base_model.model.model.layers.", "base_model.model.model.language_model.layers."),
+        ("base_model.model.model.language_model.layers.", "base_model.model.model.layers."),
+        ("base_model.model.model.", "base_model.model.model.language_model."),
+        ("base_model.model.model.language_model.", "base_model.model.model."),
+    )
+    best_weights = adapter_weights
+    best_matches = raw_matches
+    for src_prefix, dst_prefix in prefix_pairs:
+        remapped = {
+            (dst_prefix + k[len(src_prefix) :] if k.startswith(src_prefix) else k): v
+            for k, v in adapter_weights.items()
+        }
+        matches = sum(1 for k in remapped if k in expected_canonical)
+        if matches > best_matches:
+            best_weights = remapped
+            best_matches = matches
+    return best_weights
+
+
+def _strip_peft_base_prefix(lora_key: str) -> str:
+    """Map a canonical PEFT LoRA key back to the target module's ``.weight`` key on ``model``."""
+    name = lora_key
+    if name.startswith("base_model.model."):
+        name = name[len("base_model.model.") :]
+    for suffix in (
+        ".lora_B.weight",
+        ".lora_A.weight",
+        ".lora_B.default.weight",
+        ".lora_A.default.weight",
+    ):
+        if name.endswith(suffix):
+            return name[: -len(suffix)] + ".weight"
+    return name
+
+
+def _default_merge_bc_adapter(model: Any, adapter_dir: Path) -> Any:
+    from peft import PeftConfig, get_peft_model, load_peft_weights, set_peft_model_state_dict
+
+    peft_config = PeftConfig.from_pretrained(str(adapter_dir))
+    adapter_weights = load_peft_weights(str(adapter_dir))
+    if not adapter_weights:
+        raise RuntimeError(f"BC adapter at {adapter_dir} contains no adapter weights.")
+
+    peft_model = get_peft_model(model, peft_config)
+    expected_lora_keys = {k for k in peft_model.state_dict() if "lora_" in k}
+    remapped_weights = _remap_peft_adapter_weights(adapter_weights, expected_lora_keys)
+
+    expected_canonical = {k.replace(".default.", ".") for k in expected_lora_keys}
+    unmatched_adapter_keys = sorted(k for k in remapped_weights if k not in expected_canonical)
+    if unmatched_adapter_keys:
+        raise RuntimeError(
+            f"BC adapter at {adapter_dir} has {len(unmatched_adapter_keys)}/"
+            f"{len(remapped_weights)} keys that do not match the loaded model "
+            f"(sample: {unmatched_adapter_keys[:5]})."
+        )
+
+    # Pick a probe target weight whose lora_B is non-zero so we can verify actual mutation.
+    probe_weight_key: str | None = None
+    probe_before: torch.Tensor | None = None
+    has_nonzero_lora = False
+    for key, tensor in remapped_weights.items():
+        if ".lora_B." in key and float(tensor.detach().abs().max().item()) > 0.0:
+            has_nonzero_lora = True
+            candidate_key = _strip_peft_base_prefix(key)
+            # Access underlying base weight before merge.
+            base_params = dict(model.named_parameters())
+            # After get_peft_model, LoRA layers store the original weight at `.base_layer.weight`.
+            peft_params = dict(peft_model.named_parameters())
+            base_layer_key = (
+                f"base_model.model.{candidate_key[:-len('.weight')]}.base_layer.weight"
+                if candidate_key.endswith(".weight")
+                else candidate_key
+            )
+            if base_layer_key in peft_params:
+                probe_weight_key = candidate_key
+                probe_before = peft_params[base_layer_key].detach().cpu().float().clone()
+                break
+            if candidate_key in base_params:
+                probe_weight_key = candidate_key
+                probe_before = base_params[candidate_key].detach().cpu().float().clone()
+                break
+
+    load_result = set_peft_model_state_dict(peft_model, remapped_weights)
+    unexpected = list(getattr(load_result, "unexpected_keys", []) or [])
+    if unexpected:
+        raise RuntimeError(
+            f"Unexpected PEFT keys while loading BC adapter {adapter_dir}: {unexpected[:5]}"
+        )
+    missing = list(getattr(load_result, "missing_keys", []) or [])
+    # Allow missing keys ONLY on non-language multimodal towers (e.g. vision_tower / audio_tower)
+    # when a text-only CausalLM adapter is merged onto a ConditionalGeneration wrapper.
+    non_tower_missing = [
+        k
+        for k in missing
+        if "lora_" in k
+        and not any(
+            tower in k
+            for tower in (".visual.", ".vision_tower.", ".audio_tower.", ".multi_modal_projector.")
+        )
+    ]
+    if non_tower_missing:
+        raise RuntimeError(
+            f"Missing {len(non_tower_missing)} language-model LoRA keys while loading BC adapter "
+            f"{adapter_dir} (sample: {non_tower_missing[:5]})."
+        )
+
+    merged = peft_model.merge_and_unload()
     merged.eval()
+
+    if has_nonzero_lora and probe_weight_key is not None and probe_before is not None:
+        merged_params = dict(merged.named_parameters())
+        if probe_weight_key in merged_params:
+            probe_after = merged_params[probe_weight_key].detach().cpu().float()
+            max_diff = float((probe_after - probe_before).abs().max().item())
+            if max_diff == 0.0:
+                raise RuntimeError(
+                    f"BC adapter merge from {adapter_dir} produced zero weight delta on "
+                    f"{probe_weight_key} despite non-zero LoRA weights."
+                )
+
     return merged
 
 

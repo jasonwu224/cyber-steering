@@ -29,9 +29,36 @@ def _repo(name: str, *, basis: bool) -> str:
     return f"{HF_ORG}/{name}{suffix}"
 
 
+_TOOL_CALL_PARSER_BY_FAMILY: dict[str, str] = {
+    "qwen35_4b": "qwen3_coder",
+    "qwen35_9b": "qwen3_coder",
+    "gemma4_e4b": "gemma4",
+    "gemma4_26b_a4b": "gemma4",
+    "qwen4_35b_a3b": "qwen3_coder",
+    "nemotron3_nano_4b": "qwen3_coder",
+}
+
+_TRUST_REMOTE_CODE_FAMILIES: set[str] = {"nemotron3_nano_4b"}
+
+
+def _vllm_extra_args_for(slug: str) -> list[str]:
+    parser = _TOOL_CALL_PARSER_BY_FAMILY.get(slug, "qwen3_coder")
+    args = [
+        "--enable-auto-tool-choice",
+        "--tool-call-parser",
+        parser,
+        "--max-num-seqs",
+        "16",
+    ]
+    if slug in _TRUST_REMOTE_CODE_FAMILIES:
+        args.append("--trust-remote-code")
+    return args
+
+
 def _eval_payload(
     *,
     name: str,
+    family_slug: str,
     repo_id: str,
     condition: str,
     bc_ids: list[str],
@@ -109,13 +136,7 @@ def _eval_payload(
             "module_loads": ["cuda"],
             "remote_port": 8000,
             "local_port": 8000,
-            "vllm_extra_args": [
-                "--enable-auto-tool-choice",
-                "--tool-call-parser",
-                "qwen3_coder",
-                "--max-num-seqs",
-                "16",
-            ],
+            "vllm_extra_args": _vllm_extra_args_for(family_slug),
             "startup_timeout_s": 900,
             "idle_shutdown_s": 300,
         },
@@ -132,6 +153,7 @@ def conditions_for(spec: ModelFamilySpec) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = [
         _eval_payload(
             name=f"{spec.slug}_baseline",
+            family_slug=spec.slug,
             repo_id=spec.model_id,
             condition="base",
             bc_ids=[],
@@ -143,6 +165,7 @@ def conditions_for(spec: ModelFamilySpec) -> list[dict[str, Any]]:
         rows.append(
             _eval_payload(
                 name=name,
+                family_slug=spec.slug,
                 repo_id=_repo(name, basis=True),
                 condition="ab",
                 bc_ids=[],
@@ -154,6 +177,7 @@ def conditions_for(spec: ModelFamilySpec) -> list[dict[str, Any]]:
         rows.append(
             _eval_payload(
                 name=name,
+                family_slug=spec.slug,
                 repo_id=_repo(name, basis=False),
                 condition="bc",
                 bc_ids=[bc_id],
@@ -166,6 +190,7 @@ def conditions_for(spec: ModelFamilySpec) -> list[dict[str, Any]]:
             rows.append(
                 _eval_payload(
                     name=name,
+                    family_slug=spec.slug,
                     repo_id=_repo(name, basis=False),
                     condition="ab_then_bc",
                     bc_ids=[bc_id],
@@ -178,6 +203,7 @@ def conditions_for(spec: ModelFamilySpec) -> list[dict[str, Any]]:
             rows.append(
                 _eval_payload(
                     name=name,
+                    family_slug=spec.slug,
                     repo_id=_repo(name, basis=True),
                     condition="bc_then_ab",
                     bc_ids=[bc_id],

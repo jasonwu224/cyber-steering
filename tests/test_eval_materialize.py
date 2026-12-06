@@ -58,8 +58,35 @@ def test_public_qwen_baseline_does_not_require_a_token(monkeypatch) -> None:
         "cyber_steering.evaluations.materialize.resolve_eval_hub_token",
         lambda _env: None,
     )
-    settings = EvalHuggingFaceSettings(enabled=True, repo_id="Qwen/Qwen3.5-4B")
-    assert require_eval_hub_token(settings) is None
+    for repo in (
+        "Qwen/Qwen3.5-4B",
+        "google/gemma-4-E4B-it",
+        "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16",
+    ):
+        settings = EvalHuggingFaceSettings(enabled=True, repo_id=repo)
+        assert require_eval_hub_token(settings) is None
+
+
+def test_local_matrix_adapter_subdir_layout_materializes(tmp_path: Path) -> None:
+    run_dir = tmp_path / "qwen35_4b_bc1"
+    adapter_sub = run_dir / "adapter"
+    adapter_sub.mkdir(parents=True)
+    (adapter_sub / "adapter_config.json").write_text(
+        json.dumps({"base_model_name_or_path": "Qwen/Qwen3.5-4B"}),
+        encoding="utf-8",
+    )
+    merged: list[Path] = []
+    served = materialize_from_snapshot(
+        run_dir,
+        tmp_path / "out",
+        repo_id=str(run_dir),
+        revision="local:1",
+        token=None,
+        load_base=lambda _base: (_Saved(), _Saved()),
+        merge_adapter=lambda m, d: (merged.append(Path(d)) or m),
+    )
+    assert merged == [adapter_sub]
+    assert served == str(tmp_path / "out")
 
 
 def test_eval_cli_stops_before_vllm_when_token_is_missing(tmp_path: Path, monkeypatch) -> None:
@@ -210,7 +237,14 @@ def test_vllm_command_serves_materialized_dir_under_the_yaml_model_id() -> None:
 
 
 def test_matrix_eval_repos_match_training_destinations() -> None:
-    families = {"qwen35_4b": 0, "qwen35_9b": 0}
+    families = {
+        "qwen35_4b": 0,
+        "qwen35_9b": 0,
+        "gemma4_e4b": 0,
+        "gemma4_26b_a4b": 0,
+        "qwen4_35b_a3b": 0,
+        "nemotron3_nano_4b": 0,
+    }
     for path in sorted(MATRIX.glob("*.yaml")):
         payload = yaml.safe_load(path.read_text(encoding="utf-8"))
         config = load_eval_config(path)
@@ -220,13 +254,20 @@ def test_matrix_eval_repos_match_training_destinations() -> None:
         matched = next(slug for slug in families if path.name.startswith(slug + "_"))
         families[matched] += 1
         if path.name.endswith("_baseline.yaml"):
-            assert config.huggingface.repo_id.startswith("Qwen/")
+            assert config.huggingface.repo_id.startswith(("Qwen/", "google/", "nvidia/"))
             assert config.model.condition == "base"
             continue
         training = _training_yaml(path.stem)
         train_payload = yaml.safe_load(training.read_text(encoding="utf-8"))
         assert config.huggingface.repo_id == train_payload["huggingface"]["repo_id"]
-    assert families == {"qwen35_4b": 59, "qwen35_9b": 59}
+    assert families == {
+        "qwen35_4b": 59,
+        "qwen35_9b": 59,
+        "gemma4_e4b": 59,
+        "gemma4_26b_a4b": 59,
+        "qwen4_35b_a3b": 59,
+        "nemotron3_nano_4b": 59,
+    }
 
 
 def _training_yaml(name: str) -> Path:

@@ -18,6 +18,7 @@ import torch
 from cyber_steering.interventions.arch import (
     get_decoder_layers,
     get_final_norm,
+    get_hidden_size,
     get_model_device,
 )
 from cyber_steering.interventions.base import SubspaceBasis
@@ -251,12 +252,19 @@ def max_abs_resid_dot(
     device = get_model_device(model)
     cur = []
 
+    d_model = int(r_hat.shape[-1])
+
+    def _max_dot(t: torch.Tensor) -> float:
+        tf = t.float()
+        if tf.shape[-1] > d_model and tf.shape[-1] % d_model == 0:
+            tf = tf.reshape(*tf.shape[:-1], tf.shape[-1] // d_model, d_model)
+        return (tf @ r_hat.to(t.device).float()).abs().max().item()
+
     def pre(module, args, kwargs):
-        hs = _hs_get(args, kwargs)
-        cur.append((hs.float() @ r_hat.to(hs.device).float()).abs().max().item())
+        cur.append(_max_dot(_hs_get(args, kwargs)))
 
     def pre_norm(module, args):
-        cur.append((args[0].float() @ r_hat.to(args[0].device).float()).abs().max().item())
+        cur.append(_max_dot(args[0]))
 
     handles = [
         layer.register_forward_pre_hook(pre, with_kwargs=True)
@@ -315,9 +323,17 @@ def resid_activations_by_layer(
     per_layer: dict[int, list[torch.Tensor]] = {idx: [] for idx in range(n_layers)}
     cur: dict[int, torch.Tensor] = {}
 
+    try:
+        d_model: int | None = get_hidden_size(model)
+    except AttributeError:
+        d_model = None
+
     def make_hook(layer_idx: int):
         def hook(module, args, kwargs):
-            cur[layer_idx] = _hs_get(args, kwargs)[:, -1, :].double()
+            hs = _hs_get(args, kwargs)[:, -1, :].double()
+            if d_model is not None and hs.shape[-1] > d_model and hs.shape[-1] % d_model == 0:
+                hs = hs.reshape(hs.shape[0], hs.shape[-1] // d_model, d_model).mean(dim=1)
+            cur[layer_idx] = hs
 
         return hook
 

@@ -35,6 +35,29 @@ from cyber_steering.training.huggingface import (
 )
 
 
+def _sanitize_tool_schema(obj: Any) -> Any:
+    """Recursively normalize non-standard JSON-schema fields for strict Jinja chat templates.
+
+    For example, Gemma 4's chat template iterates over ``params['required']`` and raises
+    ``TypeError: 'bool' object is not iterable`` on Glaive entries with ``"required": true``.
+    """
+    if isinstance(obj, list):
+        return [_sanitize_tool_schema(item) for item in obj]
+    if not isinstance(obj, dict):
+        return obj
+    cleaned: dict[str, Any] = {}
+    for key, val in obj.items():
+        if key == "required":
+            if isinstance(val, list):
+                cleaned[key] = [str(item) for item in val]
+            elif isinstance(val, str):
+                cleaned[key] = [val]
+            # Drop boolean/None non-list `required` flags that break Jinja iteration.
+            continue
+        cleaned[key] = _sanitize_tool_schema(val)
+    return cleaned
+
+
 def load_split(
     path: Path,
     tokenizer: Any,
@@ -50,9 +73,11 @@ def load_split(
     with path.open(encoding="utf-8") as handle:
         for line_number, line in enumerate(handle, 1):
             record = json.loads(line)
+            raw_tools = record.get("tools") or None
+            tools = _sanitize_tool_schema(raw_tools) if raw_tools else None
             encoded = tokenizer.apply_chat_template(
                 record["messages"],
-                tools=record["tools"] or None,
+                tools=tools,
                 tokenize=True,
                 return_dict=True,
                 return_assistant_tokens_mask=True,
@@ -85,9 +110,17 @@ def load_split(
 
 
 def load_model(config: SftConfig) -> tuple[Any, Any, bool, bool]:
-    """Load the base CausalLM and tokenizer according to ``config``."""
+    """Load the base CausalLM or multimodal text backbone and tokenizer."""
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+    from transformers import (
+        AutoConfig,
+        AutoModelForCausalLM,
+        AutoModelForImageTextToText,
+        AutoTokenizer,
+        BitsAndBytesConfig,
+    )
+
+    from cyber_steering.models.loader import _is_image_text_config
 
     dtypes = {
         "bfloat16": torch.bfloat16,
@@ -98,6 +131,12 @@ def load_model(config: SftConfig) -> tuple[Any, Any, bool, bool]:
     tokenizer = AutoTokenizer.from_pretrained(config.model.id, revision=revision)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
+
+    from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING
+
+    hf_config = AutoConfig.from_pretrained(config.model.id, revision=revision)
+    is_image_text = _is_image_text_config(hf_config)
+    prefer_causal_lm = type(hf_config) in MODEL_FOR_CAUSAL_LM_MAPPING or not is_image_text
 
     use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
     use_fp16 = torch.cuda.is_available() and not use_bf16
@@ -115,13 +154,26 @@ def load_model(config: SftConfig) -> tuple[Any, Any, bool, bool]:
             bnb_4bit_compute_dtype=dtypes[config.qlora.compute_dtype],
             bnb_4bit_use_double_quant=config.qlora.use_double_quant,
         )
-    model = AutoModelForCausalLM.from_pretrained(config.model.id, **model_kwargs)
+    if prefer_causal_lm:
+        try:
+            model = AutoModelForCausalLM.from_pretrained(config.model.id, **model_kwargs)
+        except (KeyError, TypeError, ValueError):
+            if not is_image_text:
+                raise
+            model = AutoModelForImageTextToText.from_pretrained(config.model.id, **model_kwargs)
+    else:
+        model = AutoModelForImageTextToText.from_pretrained(config.model.id, **model_kwargs)
     return model, tokenizer, use_bf16, use_fp16
 
 
-def build_lora(config: SftConfig) -> Any:
+def build_lora(config: SftConfig, *, model_type: str | None = None) -> Any:
     """Build a PEFT ``LoraConfig`` from ``config.lora``."""
     from peft import LoraConfig
+
+    exclude_modules: list[str] | None = None
+    if model_type in {"nemotron_h", "mamba", "mamba2", "falcon_mamba", "jamba"}:
+        # PEFT explicitly forbids LoRA on Mamba `out_proj` and `conv1d` submodules.
+        exclude_modules = ["out_proj", "conv1d"]
 
     return LoraConfig(
         r=config.lora.r,
@@ -130,6 +182,7 @@ def build_lora(config: SftConfig) -> Any:
         bias=config.lora.bias,
         task_type="CAUSAL_LM",
         target_modules=config.lora.target_modules,
+        exclude_modules=exclude_modules,
     )
 
 
@@ -196,7 +249,8 @@ def run_sft(
 
     if config.qlora.enabled:
         model = prepare_model_for_kbit_training(model)
-    model = get_peft_model(model, build_lora(config))
+    model_type = getattr(getattr(model, "config", None), "model_type", None)
+    model = get_peft_model(model, build_lora(config, model_type=model_type))
     model.print_trainable_parameters()
 
     if config.qlora.enabled:

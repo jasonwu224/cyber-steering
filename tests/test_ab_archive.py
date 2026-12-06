@@ -627,3 +627,140 @@ def test_composition_manifests_for_ab_then_bc_and_bc_then_ab(tmp_path: Path) -> 
             bc_adapter=bc_ref,
             basis_estimated_on="stage_1_bc_merged",
         )
+
+
+def test_remap_peft_adapter_weights_handles_causal_vs_multimodal_prefix() -> None:
+    from cyber_steering.ab_archive import _remap_peft_adapter_weights
+
+    t = torch.ones(2, 2)
+    causal_weights = {
+        "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": t,
+        "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": t,
+    }
+    multimodal_expected = {
+        "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.default.weight",
+        "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_B.default.weight",
+    }
+    remapped = _remap_peft_adapter_weights(causal_weights, multimodal_expected)
+    assert set(remapped.keys()) == {
+        "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight",
+        "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_B.weight",
+    }
+
+    # Reverse direction: multimodal adapter merged onto CausalLM model.
+    causal_expected = {
+        "base_model.model.model.layers.0.self_attn.q_proj.lora_A.default.weight",
+        "base_model.model.model.layers.0.self_attn.q_proj.lora_B.default.weight",
+    }
+    reversed_back = _remap_peft_adapter_weights(remapped, causal_expected)
+    assert set(reversed_back.keys()) == set(causal_weights.keys())
+
+
+def test_default_merge_bc_adapter_remaps_and_rejects_silent_mismatch(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import sys
+    from types import ModuleType
+
+    from cyber_steering.ab_archive import _default_merge_bc_adapter
+
+    class _FakeInner(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.language_model = nn.Module()
+            layer0 = nn.Module()
+            layer0.self_attn = nn.Module()
+            layer0.self_attn.q_proj = nn.Linear(4, 4, bias=False)
+            self.language_model.layers = nn.ModuleList([layer0])
+
+    class _FakeMultimodalModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = _FakeInner()
+
+    class _FakePeftModel(nn.Module):
+        def __init__(self, base_model: _FakeMultimodalModel) -> None:
+            super().__init__()
+            self._base = base_model
+            self.loaded: dict[str, torch.Tensor] = {}
+
+        def state_dict(self, *args, **kwargs):  # type: ignore[override]
+            prefix = "base_model.model.model.language_model.layers.0.self_attn.q_proj"
+            return {
+                f"{prefix}.lora_A.default.weight": torch.zeros(2, 4),
+                f"{prefix}.lora_B.default.weight": torch.zeros(4, 2),
+            }
+
+        def named_parameters(self, *args, **kwargs):  # type: ignore[override]
+            yield (
+                "base_model.model.model.language_model.layers.0.self_attn.q_proj.base_layer.weight",
+                self._base.model.language_model.layers[0].self_attn.q_proj.weight,
+            )
+
+        def merge_and_unload(self):
+            key_a = "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight"
+            key_b = "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_B.weight"
+            with torch.no_grad():
+                self._base.model.language_model.layers[0].self_attn.q_proj.weight.add_(
+                    self.loaded[key_b] @ self.loaded[key_a]
+                )
+            return self._base
+
+    adapter_weights: dict[str, torch.Tensor] = {
+        "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": torch.ones(2, 4),
+        "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": torch.ones(4, 2),
+    }
+
+    fake_peft = ModuleType("peft")
+
+    class _FakePeftConfig:
+        @staticmethod
+        def from_pretrained(_path: str):
+            return SimpleNamespace()
+
+    def _fake_set_state(pm: _FakePeftModel, sd: dict[str, torch.Tensor]):
+        pm.loaded = dict(sd)
+        return SimpleNamespace(missing_keys=[], unexpected_keys=[])
+
+    fake_peft.PeftConfig = _FakePeftConfig  # type: ignore[attr-defined]
+    fake_peft.get_peft_model = lambda m, _cfg: _FakePeftModel(m)  # type: ignore[attr-defined]
+    fake_peft.load_peft_weights = lambda _p: dict(adapter_weights)  # type: ignore[attr-defined]
+    fake_peft.set_peft_model_state_dict = _fake_set_state  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "peft", fake_peft)
+
+    model = _FakeMultimodalModel()
+    before = model.model.language_model.layers[0].self_attn.q_proj.weight.detach().clone()
+    merged = _default_merge_bc_adapter(model, tmp_path)
+    after = merged.model.language_model.layers[0].self_attn.q_proj.weight.detach().clone()
+    assert torch.allclose(after - before, torch.full_like(before, 2.0))
+
+    # Completely unknown keys must fail loudly instead of silently merging zero delta.
+    adapter_weights.clear()
+    adapter_weights["base_model.model.totally_wrong.lora_A.weight"] = torch.ones(2, 4)
+    with pytest.raises(RuntimeError, match="do not match the loaded model"):
+        _default_merge_bc_adapter(_FakeMultimodalModel(), tmp_path)
+
+
+def test_verify_archive_integrity_accepts_hf_hub_v2_shared_blob_symlinks(
+    sample_archive, tmp_path: Path
+) -> None:
+    root, _ = sample_archive
+    hub = tmp_path / "hub"
+    blob_dir = hub / "blobs" / "ab"
+    blob_dir.mkdir(parents=True)
+    snap = hub / "models--Cyber-Steering--demo" / "snapshots" / SHA_4B
+    snap.mkdir(parents=True)
+    for src in root.iterdir():
+        if not src.is_file():
+            continue
+        blob = blob_dir / f"blob_{src.name}"
+        blob.write_bytes(src.read_bytes())
+        (snap / src.name).symlink_to(blob)
+    readme_blob = blob_dir / "blob_README.md"
+    readme_blob.write_text("# demo\n", encoding="utf-8")
+    (snap / "README.md").symlink_to(readme_blob)
+    comp_blob = blob_dir / "blob_composition_manifest.json"
+    comp_blob.write_text("{}\n", encoding="utf-8")
+    (snap / "composition_manifest.json").symlink_to(comp_blob)
+    manifest = verify_archive_integrity(snap)
+    assert manifest["archive"]["artifact_kind"] == "ab_basis_archive"
