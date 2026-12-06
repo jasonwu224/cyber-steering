@@ -66,7 +66,9 @@ class HydraConfig(BaseModel):
     walltime: str = "06:00:00"
     max_model_len: int = Field(default=16384, ge=1024)
     max_num_seqs: int = Field(default=16, ge=1)
-    startup_timeout_s: int = Field(default=1800, ge=60)
+    # Queue wait + model load before giving up. Hydra's 48 GB GPUs are often all busy, so
+    # the default waits a day; the launcher only polls squeue meanwhile.
+    startup_timeout_s: int = Field(default=24 * 3600, ge=60)
 
     def control_dir(self, run_name: str) -> str:
         return f"{self.remote_outputs_dir.rstrip('/')}/hydra_launcher/{run_name}"

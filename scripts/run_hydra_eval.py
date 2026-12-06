@@ -145,8 +145,10 @@ def main() -> int:
     print(f"[hydra-eval] Logs: {out_log} | {err_log}", flush=True)
 
     try:
-        deadline = time.time() + args.startup_timeout
+        started = time.time()
+        deadline = started + args.startup_timeout
         last_state = None
+        last_note = started
         while time.time() < deadline:
             if ready_file.is_file():
                 break
@@ -154,6 +156,20 @@ def main() -> int:
             if state != last_state:
                 print(f"[hydra-eval] Job {job_id} state: {state or 'ENDED'}", flush=True)
                 last_state = state
+                last_note = time.time()
+            elif time.time() - last_note >= 600:
+                waited = int((time.time() - started) // 60)
+                left = int((deadline - time.time()) // 60)
+                print(
+                    f"[hydra-eval] Job {job_id} still {state} after {waited} min "
+                    f"(gives up in {left} min).",
+                    flush=True,
+                )
+                last_note = time.time()
+            if state == "PENDING":
+                # Queue waits can last hours; poll Slurm gently while nothing can change fast.
+                time.sleep(30)
+                continue
             if state is None:
                 print(f"[hydra-eval] Job {job_id} ended before becoming ready!", file=sys.stderr)
                 if err_log.is_file():

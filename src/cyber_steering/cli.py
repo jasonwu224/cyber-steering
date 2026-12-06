@@ -767,6 +767,14 @@ def run_eval(
         "--hydra-project-dir",
         help="--hydra only: rsync mirror of this checkout on Hydra (never the git checkout).",
     ),
+    queue_wait: str | None = typer.Option(
+        None,
+        "--queue-wait",
+        help=(
+            "--hydra only: how long to wait for the vLLM GPU job to start and load, "
+            "HH:MM:SS (default 24:00:00). The run gives up and cleans up after that."
+        ),
+    ),
 ) -> None:
     """Run the Docker-sandboxed AB + BC evaluation suite for a single model."""
     program_start = time.perf_counter()
@@ -824,6 +832,7 @@ def run_eval(
             walltime=oscar_time or root_flags.walltime,
             constraint=oscar_feature or root_flags.feature,
             project_dir=hydra_project_dir,
+            queue_wait=queue_wait,
             output_dir=output_dir,
             model_source=model_source,
             run_dir=run_dir,
@@ -835,8 +844,8 @@ def run_eval(
             baseline=baseline,
         )
         return
-    if model_source is not None:
-        raise typer.BadParameter("--model-source is only used with --hydra.")
+    if model_source is not None or queue_wait is not None:
+        raise typer.BadParameter("--model-source and --queue-wait are only used with --hydra.")
 
     use_oscar, resolved_oscar, should_sync, should_follow = resolve_oscar_options(
         ctx,
@@ -1642,20 +1651,36 @@ app.command("eval-cluster-stop")(eval_oscar_stop)
 HYDRA_LOCAL_OUTPUT = Path("outputs") / "evals"
 
 
+def parse_hms(value: str) -> int:
+    """``HH:MM:SS`` (or ``MM:SS`` / bare seconds) to seconds."""
+    parts = value.strip().split(":")
+    if not 1 <= len(parts) <= 3 or not all(p.isdigit() for p in parts):
+        raise typer.BadParameter(f"Expected HH:MM:SS, got {value!r}.", param_hint="--queue-wait")
+    seconds = 0
+    for part in parts:
+        seconds = seconds * 60 + int(part)
+    return seconds
+
+
 def _hydra_cfg(
     *,
     host: str | None = None,
     walltime: str | None = None,
     constraint: str | None = None,
     project_dir: str | None = None,
+    queue_wait: str | None = None,
 ) -> hydra_remote.HydraConfig:
     updates = {
         "host": host,
         "walltime": walltime,
         "constraint": constraint,
         "remote_project_dir": project_dir,
+        "startup_timeout_s": parse_hms(queue_wait) if queue_wait is not None else None,
     }
-    return hydra_remote.HydraConfig(**{k: v for k, v in updates.items() if v is not None})
+    try:
+        return hydra_remote.HydraConfig(**{k: v for k, v in updates.items() if v is not None})
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 def _run_eval_on_hydra(
@@ -1668,6 +1693,7 @@ def _run_eval_on_hydra(
     walltime: str | None,
     constraint: str | None,
     project_dir: str,
+    queue_wait: str | None,
     output_dir: Path | None,
     model_source: str | None,
     run_dir: Path | None,
@@ -1682,7 +1708,11 @@ def _run_eval_on_hydra(
     if bad:
         raise typer.BadParameter(f"Not supported with --hydra: {', '.join(bad)}.")
     hcfg = _hydra_cfg(
-        host=host, walltime=walltime, constraint=constraint, project_dir=project_dir
+        host=host,
+        walltime=walltime,
+        constraint=constraint,
+        project_dir=project_dir,
+        queue_wait=queue_wait,
     )
     # Hydra configs' output_dir is a path on Hydra; locally results go under outputs/evals.
     local_base = output_dir if output_dir is not None else HYDRA_LOCAL_OUTPUT

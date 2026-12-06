@@ -276,6 +276,29 @@ def test_cli_eval_hydra_forwards_options(captured_launch):
     assert s["resume"] is None and s["retry_errors"] is False
 
 
+def test_cli_queue_wait_default_and_override(captured_launch):
+    res = runner.invoke(cli.app, ["eval", str(HYDRA_CFG), "--hydra"])
+    assert res.exit_code == 0, res.output
+    assert captured_launch["hydra_cfg"].startup_timeout_s == 24 * 3600
+    res = runner.invoke(cli.app, ["eval", str(HYDRA_CFG), "--hydra", "--queue-wait", "02:30:00"])
+    assert res.exit_code == 0, res.output
+    assert captured_launch["hydra_cfg"].startup_timeout_s == 2 * 3600 + 30 * 60
+    script = h.build_launch_script(captured_launch["hydra_cfg"], _launch())
+    assert "--startup-timeout 9000" in script
+
+
+@pytest.mark.parametrize("bad", ["2h", "1:2:3:4", "", "00:00:30"])
+def test_cli_queue_wait_rejects_bad_values(captured_launch, bad):
+    res = runner.invoke(cli.app, ["eval", str(HYDRA_CFG), "--hydra", "--queue-wait", bad])
+    assert res.exit_code != 0  # 00:00:30 is below the 60 s minimum
+
+
+def test_cli_queue_wait_requires_hydra(monkeypatch):
+    monkeypatch.setattr(cli, "run_eval_suite", lambda *a, **k: pytest.fail("ran"))
+    res = runner.invoke(cli.app, ["eval", str(HYDRA_CFG), "--queue-wait", "01:00:00"])
+    assert res.exit_code != 0
+
+
 def test_cli_root_hydra_flag_and_no_follow(captured_launch):
     res = runner.invoke(
         cli.app,
