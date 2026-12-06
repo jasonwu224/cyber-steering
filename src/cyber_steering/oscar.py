@@ -350,15 +350,37 @@ def remote_double_quoted(path: str) -> str:
     return shlex.quote(path)
 
 
+CODE_SYNC_DIRS: tuple[str, ...] = (
+    "src",
+    "configs",
+    "scripts",
+    "docker",
+    "slurm",
+    "tests",
+    "manifests",
+    "examples",
+    "docs",
+)
+CODE_SYNC_FILES: tuple[str, ...] = (
+    "pyproject.toml",
+    "uv.lock",
+    "README.md",
+    "README_EVAL.md",
+    "README_TRAIN.md",
+)
+ALL_CODE_SYNC_PATHS: tuple[str, ...] = (*CODE_SYNC_DIRS, *CODE_SYNC_FILES)
+
+
 def build_rsync_command(
     cfg: OscarBaseConfig,
     *,
     local_root: Path,
     sock_path: Path | None = None,
     extra_paths: tuple[str, ...] = (),
+    dry_run: bool = False,
 ) -> list[str]:
     """Build a scoped ``rsync`` command to sync code and configs to ``remote_project_dir``."""
-    candidates = ("src", "pyproject.toml", "configs", *extra_paths)
+    candidates = tuple(dict.fromkeys(("src", "pyproject.toml", "configs", *extra_paths)))
     sources = [name for name in candidates if (local_root / name).exists()]
     if not sources:
         raise FileNotFoundError(
@@ -373,7 +395,11 @@ def build_rsync_command(
         "*.pyc",
         "--exclude",
         ".DS_Store",
+        "--exclude",
+        "*.egg-info",
     ]
+    if dry_run:
+        cmd.extend(["-n", "--itemize-changes"])
     transport = _rsync_ssh(sock_path)
     if transport is not None:
         cmd.extend(["-e", transport])
@@ -389,32 +415,154 @@ def sync_to_oscar(
     sock_path: Path | None = None,
     echo: bool = True,
     extra_paths: tuple[str, ...] = (),
+    dry_run: bool = False,
 ) -> None:
-    """Sync local ``src/``, ``pyproject.toml``, and ``configs/`` to Oscar via ``rsync``."""
-    ssh_ctl = _ssh_ctl(sock_path)
-    mkdir_res = subprocess.run(
-        [*ssh_ctl, cfg.host, f"mkdir -p {cfg.remote_project_dir}"],
-        check=False,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    if mkdir_res.returncode != 0:
-        raise RuntimeError(
-            f"Failed to prepare remote directory {cfg.remote_project_dir} on {cfg.host}: "
-            f"{mkdir_res.stderr.strip()}"
+    """Sync local code and configs to the cluster via ``rsync``."""
+    if not dry_run:
+        ssh_ctl = _ssh_ctl(sock_path)
+        mkdir_res = subprocess.run(
+            [*ssh_ctl, cfg.host, f"mkdir -p {cfg.remote_project_dir}"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
         )
+        if mkdir_res.returncode != 0:
+            raise RuntimeError(
+                f"Failed to prepare remote directory {cfg.remote_project_dir} on {cfg.host}: "
+                f"{mkdir_res.stderr.strip()}"
+            )
     rsync_cmd = build_rsync_command(
-        cfg, local_root=local_root, sock_path=sock_path, extra_paths=extra_paths
+        cfg,
+        local_root=local_root,
+        sock_path=sock_path,
+        extra_paths=extra_paths,
+        dry_run=dry_run,
     )
     if echo:
+        mode = " (dry-run)" if dry_run else ""
         print(
-            f"[{cfg.cluster}] Syncing code and configs to {cfg.host}:{cfg.remote_project_dir} ...",
+            f"[{cfg.cluster}] Syncing code and configs to {cfg.host}:{cfg.remote_project_dir}{mode} ...",
             flush=True,
         )
     res = subprocess.run(rsync_cmd, cwd=local_root, check=False)
     if res.returncode != 0:
         raise RuntimeError(f"rsync to {cfg.host} failed with exit code {res.returncode}.")
+
+
+def build_pull_code_rsync_command(
+    cfg: OscarBaseConfig,
+    *,
+    local_root: Path,
+    sock_path: Path | None = None,
+    dry_run: bool = False,
+) -> list[str]:
+    """Build an ``rsync`` command that pulls only code/config files from ``remote_project_dir``."""
+    cmd = [
+        "rsync",
+        "-az",
+        "--exclude",
+        "__pycache__/",
+        "--exclude",
+        "*.pyc",
+        "--exclude",
+        ".DS_Store",
+        "--exclude",
+        "*.egg-info/",
+    ]
+    for dirname in CODE_SYNC_DIRS:
+        cmd.extend(["--include", f"/{dirname}/", "--include", f"/{dirname}/**"])
+    for filename in CODE_SYNC_FILES:
+        cmd.extend(["--include", f"/{filename}"])
+    cmd.extend(["--exclude", "*"])
+    if dry_run:
+        cmd.extend(["-n", "--itemize-changes"])
+    transport = _rsync_ssh(sock_path)
+    if transport is not None:
+        cmd.extend(["-e", transport])
+    cmd.extend([f"{cfg.host}:{cfg.remote_project_dir.rstrip('/')}/", f"{local_root}/"])
+    return cmd
+
+
+def sync_code_to_cluster(
+    cfg: OscarBaseConfig,
+    *,
+    local_root: Path,
+    echo: bool = True,
+    dry_run: bool = False,
+) -> None:
+    """Sync all local code and config files to the selected cluster."""
+    sock_path = start_control_master(cfg.host, cluster=cfg.cluster, echo=echo)
+    try:
+        sync_to_oscar(
+            cfg,
+            local_root=local_root,
+            sock_path=sock_path,
+            echo=echo,
+            extra_paths=ALL_CODE_SYNC_PATHS,
+            dry_run=dry_run,
+        )
+    finally:
+        close_control_master(cfg.host, sock_path)
+
+
+def sync_code_and_logs_from_cluster(
+    cfg: OscarBaseConfig,
+    *,
+    local_root: Path,
+    echo: bool = True,
+    dry_run: bool = False,
+) -> None:
+    """Sync all code files and SLURM logs from the selected cluster to ``local_root``."""
+    sock_path = start_control_master(cfg.host, cluster=cfg.cluster, echo=echo)
+    try:
+        code_cmd = build_pull_code_rsync_command(
+            cfg,
+            local_root=local_root,
+            sock_path=sock_path,
+            dry_run=dry_run,
+        )
+        if echo:
+            mode = " (dry-run)" if dry_run else ""
+            print(
+                f"[{cfg.cluster}] Pulling code files from "
+                f"{cfg.host}:{cfg.remote_project_dir} to {local_root}{mode} ...",
+                flush=True,
+            )
+        res = subprocess.run(code_cmd, cwd=local_root, check=False)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"rsync of code from {cfg.host} failed with exit code {res.returncode}."
+            )
+
+        remote_logs = f"{cfg.remote_data_dir.rstrip('/')}/logs"
+        local_logs = (
+            local_root / OSCAR_LOGS_LOCAL_DIR
+            if cfg.host == "oscar"
+            else local_root / OSCAR_LOGS_LOCAL_DIR / cfg.host
+        )
+        if echo:
+            mode = " (dry-run)" if dry_run else ""
+            print(
+                f"[{cfg.cluster}] Pulling logs from "
+                f"{cfg.host}:{remote_logs} to {local_logs}{mode} ...",
+                flush=True,
+            )
+        ok = pull_from_oscar(
+            cfg,
+            remote_dir=remote_logs,
+            local_dir=local_logs,
+            sock_path=sock_path,
+            echo=False,
+            dry_run=dry_run,
+        )
+        if not ok and echo:
+            print(
+                f"[{cfg.cluster}] Logs not pulled (remote dir may not exist yet): {remote_logs}",
+                flush=True,
+            )
+    finally:
+        close_control_master(cfg.host, sock_path)
 
 
 def load_oscar_jobs(jobs_path: Path | None = None) -> list[dict[str, Any]]:
@@ -985,13 +1133,17 @@ def pull_from_oscar(
     local_dir: Path,
     sock_path: Path | None = None,
     echo: bool = True,
+    dry_run: bool = False,
 ) -> bool:
     """Copy a remote directory to ``local_dir``.
 
     A missing remote dir is a warning, not an error. Returns False when rsync fails.
     """
-    local_dir.mkdir(parents=True, exist_ok=True)
+    if not dry_run:
+        local_dir.mkdir(parents=True, exist_ok=True)
     cmd = ["rsync", "-az"]
+    if dry_run:
+        cmd.extend(["-n", "--itemize-changes"])
     transport = _rsync_ssh(sock_path)
     if transport is not None:
         cmd.extend(["-e", transport])

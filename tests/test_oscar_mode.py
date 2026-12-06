@@ -962,3 +962,71 @@ def test_stop_all_oscar_sessions_single_port_and_all(
     assert not (sessions_dir / "8000.json").exists()
     assert any("scancel 108001" in " ".join(c) for c in scancels)
     assert any("scancel 108000" in " ".join(c) for c in scancels)
+
+
+def test_cli_sync_to_cluster_and_sync_to_computer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "docker").mkdir()
+    (tmp_path / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    commands: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        commands.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr("cyber_steering.oscar.subprocess.run", fake_run)
+    monkeypatch.setattr(
+        "cyber_steering.oscar.start_control_master", lambda *_a, **_kw: Path("/tmp/fake.sock")
+    )
+    closed: list[tuple[str, Path | None]] = []
+    monkeypatch.setattr(
+        "cyber_steering.oscar.close_control_master",
+        lambda host, sock, **_kw: closed.append((host, sock)),
+    )
+
+    runner = CliRunner()
+
+    # 1. sync-to-cluster (defaults to Oscar)
+    res_up = runner.invoke(app, ["sync-to-cluster"])
+    assert res_up.exit_code == 0, res_up.output
+    rsync_up = [c for c in commands if c[0] == "rsync"]
+    assert len(rsync_up) == 1
+    assert "src" in rsync_up[0]
+    assert "scripts" in rsync_up[0]
+    assert "docker" in rsync_up[0]
+    assert "pyproject.toml" in rsync_up[0]
+    assert rsync_up[0][-1] == "oscar:~/arrow-ai-csci2470/"
+    assert closed[-1] == ("oscar", Path("/tmp/fake.sock"))
+
+    # 2. sync-to-computer (pulls code AND logs, supports --dry-run)
+    commands.clear()
+    res_down = runner.invoke(app, ["sync-to-computer", "--dry-run"])
+    assert res_down.exit_code == 0, res_down.output
+    rsync_down = [c for c in commands if c[0] == "rsync"]
+    assert len(rsync_down) == 2
+    code_cmd, logs_cmd = rsync_down
+    assert "-n" in code_cmd and "--itemize-changes" in code_cmd
+    assert "/src/**" in code_cmd
+    assert "/scripts/**" in code_cmd
+    assert "/docker/**" in code_cmd
+    assert code_cmd[-2] == "oscar:~/arrow-ai-csci2470/"
+    assert code_cmd[-1] == f"{tmp_path}/"
+    assert "-n" in logs_cmd and "--itemize-changes" in logs_cmd
+    assert logs_cmd[-2] == "oscar:~/scratch/arrow-ai-csci2470-data/logs/"
+    assert logs_cmd[-1] == f"{tmp_path / 'outputs' / 'oscar-logs'}/"
+
+    # 3. sync-to-computer with --sherlock resolves Sherlock project/scratch paths
+    commands.clear()
+    monkeypatch.setattr("cyber_steering.cluster._sherlock_user", lambda _host: "alice")
+    res_sh = runner.invoke(app, ["sync-to-computer", "--sherlock"])
+    assert res_sh.exit_code == 0, res_sh.output
+    rsync_sh = [c for c in commands if c[0] == "rsync"]
+    assert len(rsync_sh) == 2
+    assert rsync_sh[0][-2] == "sherlock:/home/users/alice/arrow-ai-csci2470/"
+    assert rsync_sh[1][-2] == "sherlock:/scratch/users/alice/arrow-ai-csci2470-data/logs/"
+    assert rsync_sh[1][-1] == f"{tmp_path / 'outputs' / 'oscar-logs' / 'sherlock'}/"

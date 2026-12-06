@@ -79,6 +79,8 @@ from cyber_steering.oscar import (
     start_control_master,
     noninteractive_ssh,
     strip_ansi,
+    sync_code_and_logs_from_cluster,
+    sync_code_to_cluster,
 )
 from cyber_steering.oscar_setup import SetupKind, prepare_oscar_env
 from cyber_steering.provenance import (
@@ -1650,6 +1652,54 @@ def oscar_cancel_cmd(
     host = oscar_host or root.host or ("sherlock" if sherlock or root.sherlock else "oscar")
     cancel_oscar_job(host, job_id, echo=True)
     typer.echo(f"Cancelled job {job_id} on {host}.")
+
+
+@app.command("sync-to-cluster")
+def sync_to_cluster_cmd(
+    ctx: typer.Context,
+    oscar: OscarFlagOpt = False,
+    oscar_host: OscarHostOpt = None,
+    sherlock: SherlockFlagOpt = False,
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Show which files would be synced without modifying the cluster.",
+    ),
+) -> None:
+    """Rsync all local code and config files to the selected cluster (default: Oscar)."""
+    _, cluster_cfg, _, _ = resolve_oscar_options(
+        ctx,
+        OscarBaseConfig(),
+        enabled=oscar,
+        sherlock=sherlock,
+        host=oscar_host,
+    )
+    sync_code_to_cluster(cluster_cfg, local_root=Path.cwd(), echo=True, dry_run=dry_run)
+
+
+@app.command("sync-to-computer")
+def sync_to_computer_cmd(
+    ctx: typer.Context,
+    oscar: OscarFlagOpt = False,
+    oscar_host: OscarHostOpt = None,
+    sherlock: SherlockFlagOpt = False,
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Show which code files and logs would be pulled without writing locally.",
+    ),
+) -> None:
+    """Rsync all code files and SLURM logs from the selected cluster to this computer."""
+    _, cluster_cfg, _, _ = resolve_oscar_options(
+        ctx,
+        OscarBaseConfig(),
+        enabled=oscar,
+        sherlock=sherlock,
+        host=oscar_host,
+    )
+    sync_code_and_logs_from_cluster(
+        cluster_cfg, local_root=Path.cwd(), echo=True, dry_run=dry_run
+    )
 
 
 app.command("cluster-logs")(oscar_logs)
