@@ -44,6 +44,7 @@ from cyber_steering.oscar import OscarBaseConfig, build_rsync_command
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EVAL_CONFIG = REPO_ROOT / "configs" / "evals" / "qwen3_4b_baseline.yaml"
+SECOND_EVAL_CONFIG = REPO_ROOT / "configs" / "evals" / "qwen3_5_9b_baseline.yaml"
 
 
 def test_remote_eval_command_omits_oscar_and_sandbox_for_ab_gen() -> None:
@@ -548,6 +549,103 @@ def test_fully_remote_submits_one_sbatch_job(monkeypatch: pytest.MonkeyPatch) ->
     assert exec_res.exit_code == 0, exec_res.output
     assert "--sandbox apptainer" in captured["cmd"]
     assert "--oscar" not in captured["cmd"]
+
+
+def test_fully_remote_submits_multiple_configs_without_following(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    submissions: list[tuple[str, str, dict[str, Any]]] = []
+
+    def fake_run_on_oscar(oscar_cfg: OscarBaseConfig, remote_cmd: str, **kwargs: Any) -> int:
+        assert oscar_cfg.mode == "sbatch"
+        submissions.append((kwargs["job_name"], remote_cmd, kwargs))
+        return 0
+
+    monkeypatch.chdir(REPO_ROOT)
+    monkeypatch.setattr("cyber_steering.evaluations.fully_remote.run_on_oscar", fake_run_on_oscar)
+    result = CliRunner().invoke(
+        app,
+        [
+            "eval",
+            str(EVAL_CONFIG),
+            str(SECOND_EVAL_CONFIG),
+            "--oscar",
+            "--oscar-mode",
+            "sbatch",
+            "--fully-remote",
+            "--suites",
+            "ab_gen",
+            "--limit",
+            "1",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert [name for name, _, _ in submissions] == [
+        "qwen3_4b_baseline",
+        "qwen3_5_9b_baseline",
+    ]
+    for _, command, kwargs in submissions:
+        assert kwargs["follow"] is False
+        assert kwargs["after_finish"] is None
+        assert "--suites ab_gen" in command
+        assert "--limit 1" in command
+        assert kwargs["job_meta"]["results_remote"].endswith(
+            Path(kwargs["job_meta"]["results_local"]).name
+        )
+    assert "Qwen/Qwen3-4B" in submissions[0][1]
+    assert "Qwen/Qwen3.5-9B" in submissions[1][1]
+    assert "Submitted 2/2 eval jobs." in result.output
+
+
+def test_fully_remote_multi_config_continues_after_submission_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempted: list[str] = []
+
+    def fake_launch(cfg: Any, **kwargs: Any) -> int:
+        attempted.append(cfg.name)
+        assert kwargs["follow"] is False
+        if len(attempted) == 1:
+            raise RuntimeError("sbatch unavailable")
+        return 0
+
+    monkeypatch.chdir(REPO_ROOT)
+    monkeypatch.setattr("cyber_steering.cli.launch_fully_remote_eval", fake_launch)
+    result = CliRunner().invoke(
+        app,
+        [
+            "eval",
+            str(EVAL_CONFIG),
+            str(SECOND_EVAL_CONFIG),
+            "--oscar",
+            "--oscar-mode",
+            "sbatch",
+            "--fully-remote",
+        ],
+    )
+    assert result.exit_code == 1
+    assert attempted == ["qwen3_4b_baseline", "qwen3_5_9b_baseline"]
+    assert "sbatch unavailable" in result.output
+    assert "Submitted 1/2 eval jobs." in result.output
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "message"),
+    [
+        ([], "--fully-remote"),
+        (["--oscar", "--fully-remote"], "sbatch"),
+        (["--oscar", "--oscar-mode", "sbatch", "--fully-remote", "--resume", "x"], "--resume"),
+        (["--oscar", "--oscar-mode", "sbatch", "--fully-remote", "--run-dir", "x"], "--run-dir"),
+    ],
+)
+def test_multi_config_rejects_unsupported_modes_and_paths(
+    extra_args: list[str], message: str
+) -> None:
+    result = CliRunner().invoke(
+        app, ["eval", str(EVAL_CONFIG), str(SECOND_EVAL_CONFIG), *extra_args]
+    )
+    assert result.exit_code != 0
+    assert message in result.output
 
 
 def test_docker_platform_for_machine_maps_uname() -> None:

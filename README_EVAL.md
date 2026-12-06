@@ -57,7 +57,15 @@ uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml --oscar --cluste
 # Fully remote sbatch: vLLM and the eval both run on the GPU node. Ctrl-C only drops the log tail.
 uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml \
   --oscar --cluster-mode sbatch --fully-remote --cluster-feature "a5000|a5500|geforce3090"
+
+# Submit several independent fully remote GPU jobs, then return after the last submission.
+uv run cyber-steering eval \
+  configs/evals/qwen3_4b_baseline.yaml \
+  configs/evals/qwen3_5_9b_baseline.yaml \
+  --oscar --cluster-mode sbatch --fully-remote
 ```
+
+With multiple configs, the CLI submits each job in order without following its log. Shared options such as `--limit`, `--suites`, `--baseline`, and `--output-dir` apply to every config. `--resume` and `--run-dir` require a single config. If a submission fails, the CLI attempts the remaining configs and exits nonzero after reporting the total submitted. Use `cluster-logs` to follow a job and copy its results later. A single config still follows its job by default.
 
 *On Oscar, pass `--cluster-feature` or the scheduler may hand you a GPU with too little memory. Choose a feature available on the selected cluster.*
 

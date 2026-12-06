@@ -218,6 +218,31 @@ def test_sherlock_fully_remote_uses_selected_paths(monkeypatch: pytest.MonkeyPat
     assert cfg.docker.auto_build is False
 
 
+def test_sherlock_ignores_cluster_feature(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_launch(cfg: Any, **_kwargs: Any) -> int:
+        captured["cfg"] = cfg
+        return 0
+
+    monkeypatch.chdir(ROOT)
+    monkeypatch.setattr("cyber_steering.cli.launch_fully_remote_eval", fake_launch)
+    result = CliRunner().invoke(
+        app,
+        [
+            "eval",
+            str(EVAL),
+            "--sherlock",
+            "--fully-remote",
+            "--cluster-feature",
+            "a5000|a5500|geforce3090",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "ignoring cluster feature a5000|a5500|geforce3090" in result.output
+    assert captured["cfg"].oscar.feature is None
+
+
 def test_same_slurm_id_is_scoped_by_host(tmp_path: Path) -> None:
     jobs = [
         {"host": "oscar", "job_id": "123", "log_path": "~/scratch/data/logs/o.log"},

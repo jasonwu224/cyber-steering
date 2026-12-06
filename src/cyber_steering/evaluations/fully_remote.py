@@ -221,7 +221,7 @@ def launch_fully_remote_eval(
             raise FileNotFoundError(f"Resume directory not found: {local_run}")
         remote_run = f"{data_root}/evals/{local_run.name}"
     else:
-        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
         remote_run = f"{data_root}/evals/{cfg.name}_{stamp}"
         local_run = (local_output_base / f"{cfg.name}_{stamp}").resolve()
 
