@@ -9,6 +9,11 @@ from pathlib import Path
 
 from cyber_steering.eval_config import EvalSuiteConfig
 from cyber_steering.evaluations.apptainer_image import ensure_apptainer_image
+from cyber_steering.evaluations.materialize import (
+    eval_materialize_shell,
+    materialize_prelude,
+    train_venv_path,
+)
 from cyber_steering.oscar import (
     OscarBaseConfig,
     _ssh_ctl,
@@ -16,7 +21,7 @@ from cyber_steering.oscar import (
     remote_shell_path,
     run_on_oscar,
 )
-from cyber_steering.oscar_setup import prepare_oscar_env
+from cyber_steering.oscar_setup import ensure_remote_venv, prepare_oscar_env
 
 EVAL_DATA_REL = "data/eval_suite"
 
@@ -73,11 +78,19 @@ def build_fully_remote_job_body(
     startup_timeout_s: int,
     eval_cmd: str,
     use_apptainer: bool,
+    materialize_shell: str | None = None,
 ) -> str:
     """Shell body run after the sbatch prelude: vLLM on localhost:8000, then eval."""
     extra = " ".join(shlex.quote(str(arg)) for arg in vllm_extra_args)
     extra_suffix = f" {extra}" if extra else ""
+    if materialize_shell:
+        serve_target = '"$CS_WEIGHTS"'
+        served_name = f" --served-model-name {shlex.quote(model_id)}"
+    else:
+        serve_target = shlex.quote(model_id)
+        served_name = ""
     lines = [
+        materialize_prelude(materialize_shell).rstrip("\n"),
         "set +e",
         "cleanup() {",
         "  status=$?",
@@ -89,8 +102,8 @@ def build_fully_remote_job_body(
         "}",
         "trap cleanup EXIT",
         (
-            f"vllm serve {shlex.quote(model_id)} --host 127.0.0.1 --port 8000"
-            f"{extra_suffix} &"
+            f"vllm serve {serve_target} --host 127.0.0.1 --port 8000"
+            f"{served_name}{extra_suffix} &"
         ),
         "VLLM_PID=$!",
         f"python - {int(startup_timeout_s)} <<'PY'",
@@ -167,7 +180,7 @@ def _rsync_path(
         dest = f"{cfg.host}:{remote}"
     cmd.extend([src, dest])
     if echo:
-        print(f"[oscar] Syncing {local} to {cfg.host}:{remote}", flush=True)
+        print(f"[{cfg.cluster}] Syncing {local} to {cfg.host}:{remote}", flush=True)
     res = subprocess.run(cmd, check=False)
     if res.returncode != 0:
         raise RuntimeError(f"rsync of {local} to {cfg.host}:{remote} failed.")
@@ -208,7 +221,7 @@ def launch_fully_remote_eval(
             raise FileNotFoundError(f"Resume directory not found: {local_run}")
         remote_run = f"{data_root}/evals/{local_run.name}"
     else:
-        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
         remote_run = f"{data_root}/evals/{cfg.name}_{stamp}"
         local_run = (local_output_base / f"{cfg.name}_{stamp}").resolve()
 
@@ -232,9 +245,10 @@ def launch_fully_remote_eval(
         startup_timeout_s=cfg.oscar.startup_timeout_s,
         eval_cmd=eval_cmd,
         use_apptainer=use_apptainer,
+        materialize_shell=eval_materialize_shell(cfg),
     )
-    print(f"[oscar] Remote results: {remote_run}", flush=True)
-    print(f"[oscar] Local results: {local_run}", flush=True)
+    print(f"[{cfg.oscar.cluster}] Remote results: {remote_run}", flush=True)
+    print(f"[{cfg.oscar.cluster}] Local results: {local_run}", flush=True)
 
     def before(sock: Path | None) -> None:
         prepare_oscar_env(
@@ -246,6 +260,11 @@ def launch_fully_remote_eval(
             data_path=None,
             local_root=local_root,
         )
+        if eval_materialize_shell(cfg) is not None:
+            train_cfg = cfg.oscar.model_copy(
+                update={"remote_venv": train_venv_path(cfg.oscar.remote_project_dir)}
+            )
+            ensure_remote_venv(train_cfg, sock, kind="train", local_root=local_root)
         if use_apptainer:
             ensure_apptainer_image(
                 cfg.oscar,

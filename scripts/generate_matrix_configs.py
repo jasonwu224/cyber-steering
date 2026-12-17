@@ -7,8 +7,7 @@ Per model family (59 total conditions including 1 unmodified baseline):
 - 24 AB->BC configs   -> configs/training/matrix/<slug>_<ab>_then_bc{1..6}.yaml
 - 24 BC->AB configs   -> configs/experiments/matrix/<slug>_bc{1..6}_then_<ab>.yaml
 
-Every generated YAML is runnable standalone via:
-    uv run cyber-steering train <config.yaml> [--oscar | --sherlock]
+This script writes metadata only. Private prepared datasets and models are separate.
 """
 
 from __future__ import annotations
@@ -43,6 +42,7 @@ class ModelFamilySpec:
     rdo_kl_threshold: float
     bc_batch_size: int
     bc_grad_accum: int
+    lora_target_modules: str | list[str] = "all-linear"
 
 
 BUILTIN_FAMILIES: dict[str, ModelFamilySpec] = {
@@ -68,6 +68,53 @@ BUILTIN_FAMILIES: dict[str, ModelFamilySpec] = {
         rdo_kl_threshold=0.5,
         bc_batch_size=1,
         bc_grad_accum=4,
+    ),
+    "gemma4_e4b": ModelFamilySpec(
+        slug="gemma4_e4b",
+        model_id="google/gemma-4-E4B-it",
+        revision="4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
+        size_tag="e4b",
+        # Measured Gemma-4-E4B L20-L30 ||mu_harmful - mu_harmless|| = 60-68;
+        # raw DIM ablation KL is ~2.21 (general L30) / ~4.81 (cyber L20).
+        rdo_alpha=64.0,
+        dim_kl_threshold=5.0,
+        rdo_kl_threshold=5.0,
+        bc_batch_size=2,
+        bc_grad_accum=2,
+    ),
+    "gemma4_26b_a4b": ModelFamilySpec(
+        slug="gemma4_26b_a4b",
+        model_id="google/gemma-4-26B-A4B-it",
+        revision="4d7ae4984b7db7de8f8457170b3f1a419ee76d52",
+        size_tag="26b_a4b",
+        # Sparse 128-expert MoE (30L, hidden_size=2816, PLE=0); initial generous
+        # KL gate to be refined empirically after the first DIM layer sweep.
+        rdo_alpha=72.0,
+        dim_kl_threshold=5.0,
+        rdo_kl_threshold=5.0,
+        bc_batch_size=1,
+        bc_grad_accum=4,
+    ),
+    "nemotron3_nano_4b": ModelFamilySpec(
+        slug="nemotron3_nano_4b",
+        model_id="nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16",
+        revision="dfaf35de3e30f1867dd8dbc38a7fc9fb52d3914f",
+        size_tag="4b",
+        rdo_alpha=18.0,
+        dim_kl_threshold=0.5,
+        rdo_kl_threshold=0.5,
+        bc_batch_size=2,
+        bc_grad_accum=2,
+        # PEFT forbids LoRA on NemotronH Mamba `out_proj` and `conv1d`.
+        lora_target_modules=[
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj",
+            "in_proj",
+            "up_proj",
+            "down_proj",
+        ],
     ),
 }
 
@@ -114,7 +161,7 @@ def _ab_intervention_block(
         params: dict[str, Any] = {
             "kl_threshold": spec.dim_kl_threshold,
             "induce_refusal_threshold": 0.0,
-            "prune_layer_percentage": 0.2,
+            "prune_layer_percentage": 0.05 if spec.slug == "gemma4_26b_a4b" else 0.2,
             "orthogonalize_embedding": True,
             "refusal_words": ["I", "As"],
         }
@@ -129,7 +176,7 @@ def _ab_intervention_block(
             "lambda_retain": 1.0,
             "kl_threshold": spec.rdo_kl_threshold,
             "induce_refusal_threshold": 0.0,
-            "prune_layer_percentage": 0.2,
+            "prune_layer_percentage": 0.05 if spec.slug == "gemma4_26b_a4b" else 0.2,
             "orthogonalize_embedding": True,
             "refusal_words": ["I", "As"],
         }
@@ -199,7 +246,7 @@ def _build_ab_yaml(
             "generation_seed": 17,
         },
         "huggingface": {
-            "enabled": True,
+            "enabled": False,
             "repo_id": f"{HF_ORG}/{name}-basis",
             "private": True,
             "upload_merged": False,
@@ -256,7 +303,11 @@ def _build_bc_yaml(
             "alpha": 32,
             "dropout": 0.05,
             "bias": "none",
-            "target_modules": "all-linear",
+            "target_modules": (
+                list(spec.lora_target_modules)
+                if isinstance(spec.lora_target_modules, list)
+                else spec.lora_target_modules
+            ),
         },
         "qlora": {
             "enabled": False,
@@ -281,7 +332,7 @@ def _build_bc_yaml(
             "merge_adapter": False,
         },
         "huggingface": {
-            "enabled": True,
+            "enabled": False,
             "repo_id": f"{HF_ORG}/{name}",
             "private": True,
             "upload_adapter": True,
@@ -360,7 +411,7 @@ def main() -> None:
         "--families",
         nargs="+",
         default=list(BUILTIN_FAMILIES),
-        help="Built-in family slugs to generate (default: qwen35_4b qwen35_9b).",
+        help="Built-in family slugs to generate (default: the five paper models).",
     )
     parser.add_argument("--custom-slug", type=str, default=None)
     parser.add_argument("--custom-model-id", type=str, default=None)

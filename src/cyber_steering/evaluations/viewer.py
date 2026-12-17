@@ -77,7 +77,7 @@ def discover_runs(evals_dir: Path) -> list[dict[str, Any]]:
 
         try:
             num_records = sum(
-                1 for line in records_path.read_text(encoding="utf-8").splitlines() if line.strip()
+                1 for line in records_path.read_text(encoding="utf-8").split("\n") if line.strip()
             )
         except OSError:
             num_records = 0
@@ -106,7 +106,7 @@ def load_run_records(evals_dir: Path, run_id: str) -> list[dict[str, Any]]:
     if not records_path.exists():
         raise FileNotFoundError(f"Run records not found: {records_path}")
     records: list[dict[str, Any]] = []
-    for line in records_path.read_text(encoding="utf-8").splitlines():
+    for line in records_path.read_text(encoding="utf-8").split("\n"):
         if not line.strip():
             continue
         try:

@@ -26,6 +26,4 @@ training:
   save_steps: 4
   merge_adapter: true
 huggingface:
-  enabled: true
-  private: true
-  repo_id: Cyber-Steering/text-smoke-case-vscung90
+  enabled: false

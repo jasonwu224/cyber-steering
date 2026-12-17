@@ -209,12 +209,14 @@ def parse_exit_code(text: str, prefix: str = CMD_EXIT_SENTINEL_PREFIX) -> int | 
 def start_control_master(
     host: str,
     *,
+    cluster: str | None = None,
     echo: bool = True,
     _run: Callable[..., Any] = subprocess.run,
 ) -> Path | None:
     """Reuse an active user SSH ControlMaster or open a temporary one with live Duo prompt."""
     from cyber_steering.oscar_setup import require_ssh_alias
 
+    label = cluster or ("sherlock" if host == "sherlock" else "oscar")
     require_ssh_alias(host)
     check = _run(
         ["ssh", "-O", "check", host],
@@ -225,7 +227,7 @@ def start_control_master(
     if check.returncode == 0:
         if echo:
             print(
-                f"[oscar] Reusing existing SSH connection to {host} (skipping Duo prompt).",
+                f"[{label}] Reusing existing SSH connection to {host} (skipping Duo prompt).",
                 flush=True,
             )
         return None
@@ -248,7 +250,7 @@ def start_control_master(
     ]
     if echo:
         print(
-            f"[oscar] Connecting to {host} (approve SSH password / Duo 2FA prompt below)...",
+            f"[{label}] Connecting to {host} (approve SSH password / Duo 2FA prompt below)...",
             flush=True,
         )
     res = _run(cmd, check=False)
@@ -354,7 +356,7 @@ def sync_to_oscar(
     )
     if echo:
         print(
-            f"[oscar] Syncing code and configs to {cfg.host}:{cfg.remote_project_dir} ...",
+            f"[{cfg.cluster}] Syncing code and configs to {cfg.host}:{cfg.remote_project_dir} ...",
             flush=True,
         )
     res = subprocess.run(rsync_cmd, cwd=local_root, check=False)
@@ -549,8 +551,8 @@ def submit_sbatch_on_oscar(
             entry[key] = value
     record_oscar_job(entry, jobs_path=jobs_path)
     if echo:
-        print(f"[oscar] Submitted sbatch job {job_id} ({safe_name})", flush=True)
-        print(f"[oscar] Remote log: {log_path}", flush=True)
+        print(f"[{cfg.cluster}] Submitted sbatch job {job_id} ({safe_name})", flush=True)
+        print(f"[{cfg.cluster}] Remote log: {log_path}", flush=True)
     return entry
 
 
@@ -599,6 +601,7 @@ def follow_oscar_job(
     job_id: str,
     log_path: str,
     *,
+    cluster: str | None = None,
     sock_path: Path | None = None,
     poll_interval_s: float = 3.0,
     echo: bool = True,
@@ -616,20 +619,21 @@ def follow_oscar_job(
     When ``on_log_line`` is set, log lines go to that callback instead of the terminal
     so a Rich live view can show them.
     """
+    label = cluster or ("sherlock" if host == "sherlock" else "oscar")
     ssh_ctl = _ssh_ctl(sock_path)
     if echo and detach_on_interrupt:
         print(
-            f"[oscar] Following job {job_id} "
-            "(Ctrl-C detaches safely; job keeps running on Oscar).",
+            f"[{label}] Following job {job_id} "
+            f"(Ctrl-C detaches safely; job keeps running on {label.capitalize()}).",
             flush=True,
         )
         print(
-            f"[oscar] Re-attach anytime: uv run cyber-steering oscar-logs {job_id}",
+            f"[{label}] Re-attach anytime: uv run cyber-steering --{label} cluster-logs {job_id}",
             flush=True,
         )
     elif echo:
         print(
-            f"[oscar] Waiting for setup job {job_id} (Ctrl-C cancels it).",
+            f"[{label}] Waiting for setup job {job_id} (Ctrl-C cancels it).",
             flush=True,
         )
 
@@ -685,7 +689,7 @@ def follow_oscar_job(
             on_tick()
         except Exception as exc:
             if echo:
-                print(f"[oscar] Result sync failed: {exc}", flush=True)
+                print(f"[{label}] Result sync failed: {exc}", flush=True)
 
     try:
         try:
@@ -696,7 +700,7 @@ def follow_oscar_job(
                     last_status = (state, detail)
                     if echo:
                         suffix = f" ({detail})" if detail else ""
-                        print(f"[oscar] Job {job_id}: {state}{suffix}", flush=True)
+                        print(f"[{label}] Job {job_id}: {state}{suffix}", flush=True)
                 if state in TERMINAL_SLURM_STATES:
                     emit_saved_log()
                     return 0 if state == "COMPLETED" else 1
@@ -729,7 +733,7 @@ def follow_oscar_job(
                     if echo:
                         suffix = f" ({detail})" if detail else ""
                         print(
-                            f"\n[oscar] Job {job_id} finished: {state}{suffix}",
+                            f"\n[{label}] Job {job_id} finished: {state}{suffix}",
                             flush=True,
                         )
                     return 0 if state == "COMPLETED" else 1
@@ -739,9 +743,10 @@ def follow_oscar_job(
                 raise
             if echo:
                 print(
-                    f"\n[oscar] Detached from job {job_id} (still running on Oscar).\n"
-                    f"  Re-attach: uv run cyber-steering oscar-logs {job_id}\n"
-                    f"  Cancel:    uv run cyber-steering oscar-cancel {job_id}",
+                    f"\n[{label}] Detached from job {job_id} "
+                    f"(still running on {label.capitalize()}).\n"
+                    f"  Re-attach: uv run cyber-steering --{label} cluster-logs {job_id}\n"
+                    f"  Cancel:    uv run cyber-steering --{label} cluster-cancel {job_id}",
                     flush=True,
                 )
             return 0
@@ -811,7 +816,7 @@ def _run_interact_on_oscar(
         interact_cmd = build_interact_command(cfg)
         remote_script = build_remote_command_script(remote_cmd, cfg)
         if echo:
-            print(f"[oscar] Requesting GPU via: {interact_cmd}", flush=True)
+            print(f"[{cfg.cluster}] Requesting GPU via: {interact_cmd}", flush=True)
 
         if log_path is not None:
             log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -887,7 +892,7 @@ def _run_interact_on_oscar(
     except KeyboardInterrupt:
         if echo:
             print(
-                "\n[oscar] Interrupted — sending Ctrl-C and releasing Oscar GPU allocation...",
+                f"\n[{cfg.cluster}] Interrupted — sending Ctrl-C and releasing GPU allocation...",
                 flush=True,
             )
         if master_fd is not None:
@@ -933,12 +938,12 @@ def pull_from_oscar(
         cmd.extend(["-e", f"ssh -S {shlex.quote(str(sock_path))}"])
     cmd.extend([f"{cfg.host}:{remote_dir.rstrip('/')}/", f"{local_dir}/"])
     if echo:
-        print(f"[oscar] Pulling results to {local_dir}", flush=True)
+        print(f"[{cfg.cluster}] Pulling results to {local_dir}", flush=True)
     res = subprocess.run(cmd, check=False)
     if res.returncode != 0:
         if echo:
             print(
-                f"[oscar] Results not pulled (remote dir may not exist yet): {remote_dir}",
+                f"[{cfg.cluster}] Results not pulled (remote dir may not exist yet): {remote_dir}",
                 flush=True,
             )
         return False
@@ -959,7 +964,7 @@ def pull_oscar_logs_dir(
     """
     destination = OSCAR_LOGS_LOCAL_DIR if local_dir is None else local_dir
     if echo:
-        print(f"[oscar] Pulling logs to {destination}", flush=True)
+        print(f"[{cfg.cluster}] Pulling logs to {destination}", flush=True)
     ok = pull_from_oscar(
         cfg,
         remote_dir=remote_dir,
@@ -987,7 +992,7 @@ def run_on_oscar(
     job_meta: dict[str, Any] | None = None,
 ) -> int:
     """Run ``remote_cmd`` on Oscar via ``sbatch`` (submit-and-follow) or live ``interact``."""
-    sock_path = start_control_master(cfg.host, echo=echo)
+    sock_path = start_control_master(cfg.host, cluster=cfg.cluster, echo=echo)
     try:
         if sync:
             sync_to_oscar(
@@ -1014,8 +1019,10 @@ def run_on_oscar(
                 if echo:
                     job_id = entry["job_id"]
                     print(
-                        f"  Follow logs: uv run cyber-steering oscar-logs {job_id}\n"
-                        f"  Cancel job:  uv run cyber-steering oscar-cancel {job_id}",
+                        f"  Follow logs: uv run cyber-steering --{cfg.cluster} "
+                        f"cluster-logs {job_id}\n"
+                        f"  Cancel job:  uv run cyber-steering --{cfg.cluster} "
+                        f"cluster-cancel {job_id}",
                         flush=True,
                     )
                 rc = 0
@@ -1024,6 +1031,7 @@ def run_on_oscar(
                     cfg.host,
                     str(entry["job_id"]),
                     str(entry["log_path"]),
+                    cluster=cfg.cluster,
                     sock_path=sock_path,
                     echo=echo,
                 )

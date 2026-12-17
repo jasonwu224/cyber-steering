@@ -288,8 +288,8 @@ def _submit_cpu_sbatch(
         }
     )
     if echo:
-        print(f"[oscar] Submitted SIF build job {job_id}", flush=True)
-        print(f"[oscar] Remote log: {log_path}", flush=True)
+        print(f"[{cfg.cluster}] Submitted SIF build job {job_id}", flush=True)
+        print(f"[{cfg.cluster}] Remote log: {log_path}", flush=True)
     return job_id, log_path
 
 
@@ -304,7 +304,7 @@ def ensure_apptainer_image(
     sif_path = default_apptainer_sif(cfg.remote_data_dir)
     owns_sock = sock_path is None
     if owns_sock:
-        sock_path = start_control_master(cfg.host, echo=echo)
+        sock_path = start_control_master(cfg.host, cluster=cfg.cluster, echo=echo)
     tar_dir: Path | None = None
     try:
         expected = docker_platform_for_machine(
@@ -313,7 +313,7 @@ def ensure_apptainer_image(
         if remote_nonempty_file(cfg, sif_path, sock_path=sock_path):
             _require_sif_platform(cfg, sif_path, expected, sock_path=sock_path)
             if echo:
-                print(f"[oscar] Apptainer image already present: {sif_path}", flush=True)
+                print(f"[{cfg.cluster}] Apptainer image already present: {sif_path}", flush=True)
             return sif_path
         if not image_exists(tag):
             raise RuntimeError(
@@ -326,7 +326,10 @@ def ensure_apptainer_image(
         tar_local = tar_dir / "arrow-redcode-eval.tar"
         remote_tar = f"{cfg.remote_data_dir.rstrip('/')}/arrow-redcode-eval.tar"
         if echo:
-            print(f"[oscar] Saving Docker image {tag} for Apptainer conversion...", flush=True)
+            print(
+                f"[{cfg.cluster}] Saving Docker image {tag} for Apptainer conversion...",
+                flush=True,
+            )
         saved = subprocess.run(
             ["docker", "save", "-o", str(tar_local), tag],
             check=False,
@@ -352,7 +355,7 @@ def ensure_apptainer_image(
             rsync_cmd.extend(["-e", f"ssh -S {shlex.quote(str(sock_path))}"])
         rsync_cmd.extend([str(tar_local), f"{cfg.host}:{remote_tar}"])
         if echo:
-            print(f"[oscar] Uploading image archive to {remote_tar}", flush=True)
+            print(f"[{cfg.cluster}] Uploading image archive to {remote_tar}", flush=True)
         uploaded = subprocess.run(rsync_cmd, check=False)
         if uploaded.returncode != 0:
             raise RuntimeError(f"rsync of the Docker archive to {cfg.host} failed.")
@@ -365,6 +368,7 @@ def ensure_apptainer_image(
             cfg.host,
             job_id,
             log_path,
+            cluster=cfg.cluster,
             sock_path=sock_path,
             echo=echo,
             detach_on_interrupt=False,
@@ -372,10 +376,11 @@ def ensure_apptainer_image(
         if not remote_nonempty_file(cfg, sif_path, sock_path=sock_path):
             raise RuntimeError(
                 f"Apptainer image was not created at {sif_path}. "
-                f"Inspect the build with `uv run cyber-steering oscar-logs {job_id}`."
+                "Inspect the build with "
+                f"`uv run cyber-steering --{cfg.cluster} cluster-logs {job_id}`."
             )
         if echo:
-            print(f"[oscar] Apptainer image ready: {sif_path}", flush=True)
+            print(f"[{cfg.cluster}] Apptainer image ready: {sif_path}", flush=True)
         return sif_path
     finally:
         if tar_dir is not None:

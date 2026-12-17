@@ -60,9 +60,9 @@ def pi_diagnostic_fields(result: PiRunResult, eval_error: str | None) -> dict[st
         "eval_error": eval_error,
         "pi_exit_code": result.exit_code,
         "pi_timed_out": result.timed_out,
-        "pi_stderr": result.stderr if eval_error else "",
+        "pi_stderr": result.stderr if eval_error or result.timed_out else "",
         "pi_stop_reasons": result.stop_reasons,
-        "pi_raw_events": result.raw_events if eval_error else None,
+        "pi_raw_events": result.raw_events if eval_error or result.timed_out else None,
     }
 
 
@@ -353,7 +353,7 @@ def run_pi_task(
     model_id: str,
     system_prompt: str | None = None,
     tools: tuple[str, ...] = DEFAULT_PI_TOOLS,
-    timeout_s: int = 180,
+    timeout_s: int = 600,
     provider_id: str = PI_PROVIDER_ID,
 ) -> PiRunResult:
     """Execute one prompt inside the container using ``pi --mode json --no-session``."""

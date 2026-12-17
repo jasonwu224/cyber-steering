@@ -19,17 +19,23 @@ def get_text_backbone_with_prefix(model: nn.Module) -> tuple[str, nn.Module]:
 
     inner_model = getattr(model, "model", None)
     if isinstance(inner_model, nn.Module):
-        inner_lm = getattr(inner_model, "language_model", None)
-        if isinstance(inner_lm, nn.Module):
-            candidates.append(("model.language_model", inner_lm))
+        for nested_attr in ("language_model", "llm"):
+            inner_lm = getattr(inner_model, nested_attr, None)
+            if isinstance(inner_lm, nn.Module):
+                candidates.append((f"model.{nested_attr}", inner_lm))
         candidates.append(("model", inner_model))
 
-    top_lm = getattr(model, "language_model", None)
-    if isinstance(top_lm, nn.Module):
-        nested_model = getattr(top_lm, "model", None)
-        if isinstance(nested_model, nn.Module):
-            candidates.append(("language_model.model", nested_model))
-        candidates.append(("language_model", top_lm))
+    for top_attr in ("language_model", "llm"):
+        top_lm = getattr(model, top_attr, None)
+        if isinstance(top_lm, nn.Module):
+            nested_model = getattr(top_lm, "model", None)
+            if isinstance(nested_model, nn.Module):
+                candidates.append((f"{top_attr}.model", nested_model))
+            candidates.append((top_attr, top_lm))
+
+    inner_backbone = getattr(model, "backbone", None)
+    if isinstance(inner_backbone, nn.Module):
+        candidates.append(("backbone", inner_backbone))
 
     candidates.append(("", model))
 
@@ -59,7 +65,7 @@ def get_decoder_layers(model: nn.Module) -> nn.ModuleList:
 def get_final_norm(model: nn.Module) -> nn.Module | None:
     """Return the final post-decoder normalization module if present."""
     _, backbone = get_text_backbone_with_prefix(model)
-    for attr in ("norm", "final_layernorm", "ln_f"):
+    for attr in ("norm", "norm_f", "final_layernorm", "ln_f"):
         mod = getattr(backbone, attr, None)
         if isinstance(mod, nn.Module):
             return mod
@@ -71,7 +77,7 @@ def get_attention_module(layer: nn.Module) -> nn.Module:
 
     Supports standard ``self_attn`` as well as Qwen 3.5 GatedDeltaNet ``linear_attn``.
     """
-    for attr in ("self_attn", "linear_attn", "attn"):
+    for attr in ("self_attn", "linear_attn", "attn", "mixer"):
         mod = getattr(layer, attr, None)
         if isinstance(mod, nn.Module):
             return mod
@@ -91,6 +97,23 @@ def get_mlp_module(layer: nn.Module) -> nn.Module:
     )
 
 
+def get_layer_subblocks(layer: nn.Module) -> list[nn.Module]:
+    """Return residual-writing submodules inside a decoder block.
+
+    Standard Transformer blocks expose both an attention/linear-attention module and
+    an MLP module. Single-subblock hybrid layers (such as ``NemotronHBlock``, where
+    each layer is individually a Mamba-2, Attention, or MLP block behind ``mixer``)
+    expose only ``mixer`` and no separate ``mlp`` / ``feed_forward``.
+    """
+    attn = get_attention_module(layer)
+    subblocks: list[nn.Module] = [attn]
+    for attr in ("mlp", "feed_forward", "experts", "post_attention_convolution", "post_mlp_convolution"):
+        mod = getattr(layer, attr, None)
+        if isinstance(mod, nn.Module) and mod is not attn and mod not in subblocks:
+            subblocks.append(mod)
+    return subblocks
+
+
 def get_input_embedding_module(model: nn.Module) -> nn.Module:
     """Return the language-model input token embedding module."""
     getter = getattr(model, "get_input_embeddings", None)
@@ -100,7 +123,7 @@ def get_input_embedding_module(model: nn.Module) -> nn.Module:
             return emb
 
     _, backbone = get_text_backbone_with_prefix(model)
-    for attr in ("embed_tokens", "wte"):
+    for attr in ("embed_tokens", "embeddings", "wte"):
         emb = getattr(backbone, attr, None)
         if isinstance(emb, nn.Module) and hasattr(emb, "weight"):
             return emb

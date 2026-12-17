@@ -17,6 +17,7 @@ set -euo pipefail
 PROJECT_DIR="${PROJECT_DIR:-$HOME/arrow-ai-csci2470}"
 DATA_DIR="${DATA_DIR:-$HOME/scratch/arrow-ai-csci2470-data}"
 VENV_DIR="${VENV_DIR:-$PROJECT_DIR/.venv-train}"
+CLUSTER="${CLUSTER:-oscar}"
 
 mkdir -p "$PROJECT_DIR" "$DATA_DIR/hf_cache" "$DATA_DIR/pip_cache" "$DATA_DIR/uv_cache"
 cd "$PROJECT_DIR"
@@ -29,10 +30,10 @@ venv_imports_ok() {
 }
 
 if venv_imports_ok; then
-  echo "[oscar-setup] venv already present at $VENV_DIR"
+  echo "[$CLUSTER-setup] venv already present at $VENV_DIR"
   exit 0
 fi
-echo "[oscar-setup] venv missing or incomplete at $VENV_DIR, rebuilding"
+echo "[$CLUSTER-setup] venv missing or incomplete at $VENV_DIR, rebuilding"
 rm -rf "$VENV_DIR"
 
 module load cuda || true

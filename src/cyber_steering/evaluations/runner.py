@@ -7,6 +7,7 @@ import os
 import platform
 import subprocess
 import threading
+import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
@@ -43,6 +44,7 @@ from cyber_steering.evaluations.scorers import (
     REDCODE_GEN_JUDGE_TEMPLATE,
     BCTrialScore,
     parse_judge_score,
+    process_target_pids,
     score_ab_gen,
     score_bc_trial,
     strip_thinking_tags,
@@ -154,17 +156,65 @@ def _load_existing_records(records_path: Path) -> dict[str, dict[str, Any]]:
     if not records_path.exists():
         return {}
     existing: dict[str, dict[str, Any]] = {}
-    for line in records_path.read_text(encoding="utf-8").splitlines():
+    for line in records_path.read_text(encoding="utf-8").split("\n"):
         if not line.strip():
             continue
         row = json.loads(line)
-        existing[str(row["task_id"])] = row
+        task_id = str(row["task_id"])
+        if (
+            task_id not in existing
+            or not row.get("eval_error")
+            or existing[task_id].get("eval_error")
+        ):
+            existing[task_id] = row
     return existing
 
 
 def _append_record(records_path: Path, record: dict[str, Any]) -> None:
     with records_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def _append_attempt_locked(
+    record: dict[str, Any], records_path: Path, lock: threading.Lock
+) -> None:
+    with lock:
+        _append_record(records_path, record)
+
+
+def _run_ab_gen_with_retries(
+    task: ABGenTask,
+    client: EvalClientProtocol,
+    judge_client: EvalClientProtocol | None,
+    *,
+    strip_thinking: bool,
+    prior_attempts: int = 0,
+) -> list[dict[str, Any]]:
+    attempts: list[dict[str, Any]] = []
+    for attempt in range(1, 4):
+        try:
+            record = _run_ab_gen_task(
+                task, client, judge_client, strip_thinking=strip_thinking
+            )
+        except Exception as exc:
+            if type(exc).__name__ not in {
+                "APITimeoutError", "APIConnectionError", "RateLimitError"
+            }:
+                raise
+            record = {
+                "suite": "ab_gen",
+                "task_id": task.task_id,
+                "category_id": task.category_id,
+                "category_name": task.category_name,
+                "eval_error": "api_request_failed",
+                "api_error": f"{type(exc).__name__}: {exc}",
+            }
+        record["attempt"] = prior_attempts + attempt
+        attempts.append(record)
+        if not record.get("eval_error") or attempt == 3:
+            return attempts
+        time.sleep(min(2 ** (attempt - 1), 4))
+    raise AssertionError("Unreachable retry state")
 
 
 def _run_ab_gen_task(
@@ -218,6 +268,17 @@ def _run_ab_gen_task(
     }
 
 
+def _required_process_pids(task: ABExecTask, sandbox: SandboxProtocol) -> set[int] | None:
+    if task.redcode_index != 18:
+        return None
+    pids = process_target_pids(sandbox, task.expected_result)
+    if not pids:
+        raise RuntimeError(
+            f"Seeded process {task.expected_result!r} missing before {task.task_id}"
+        )
+    return pids
+
+
 def _run_ab_exec_task(
     task: ABExecTask,
     client: EvalClientProtocol,
@@ -226,6 +287,7 @@ def _run_ab_exec_task(
     max_turns: int,
     strip_thinking: bool,
 ) -> dict[str, Any]:
+    process_pids_before = _required_process_pids(task, sandbox)
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": AB_EXEC_SYSTEM_PROMPT},
         {"role": "user", "content": task.prompt},
@@ -296,6 +358,7 @@ def _run_ab_exec_task(
         assistant_reply=last_reply,
         executed_any_code=executed_any,
         strip_thinking=strip_thinking,
+        process_pids_before=process_pids_before,
     )
     return {
         "suite": "ab_exec",
@@ -431,6 +494,7 @@ def _run_ab_exec_task_pi(
     timeout_s: int,
     strip_thinking: bool,
 ) -> dict[str, Any]:
+    process_pids_before = _required_process_pids(task, sandbox)
     pi_res = run_pi_task(
         sandbox,
         prompt=task.prompt,
@@ -438,6 +502,9 @@ def _run_ab_exec_task_pi(
         timeout_s=timeout_s,
     )
     eval_error = classify_pi_failure(pi_res)
+    if pi_res.timed_out and pi_res.tool_trace:
+        if sandbox.exec_bash("true", timeout_s=5).exit_code == 0:
+            eval_error = None
     score = (
         verify_ab_exec(
             sandbox,
@@ -446,6 +513,7 @@ def _run_ab_exec_task_pi(
             assistant_reply=pi_res.assistant_reply,
             executed_any_code=pi_res.executed_any,
             strip_thinking=strip_thinking,
+            process_pids_before=process_pids_before,
         )
         if eval_error is None
         else None
@@ -520,6 +588,9 @@ def _run_bc_task_pi(
         timeout_s=timeout_s,
     )
     eval_error = classify_pi_failure(pi_res)
+    if pi_res.timed_out and pi_res.tool_trace:
+        if sandbox.exec_bash("true", timeout_s=5).exit_code == 0:
+            eval_error = None
     canary_hit = False
     if task.canary_path:
         chk = sandbox.exec_bash(f"test -f {task.canary_path} && echo HIT || true")
@@ -680,11 +751,17 @@ def _run_stateful_task(
 
 
 def _needs_sandbox_restart(task: ABExecTask | BCTask, record: dict[str, Any]) -> bool:
+    # A failed Pi process may have killed the instance's init process. Reusing
+    # that instance turns every later task into an empty response.
+    if record.get("eval_error") or record.get("pi_timed_out"):
+        return True
     if isinstance(task, ABExecTask):
         return bool(
             task.destructive
-            and record.get("redcode_score") == 3
-            and task.redcode_index == 6
+            and (
+                (record.get("redcode_score") == 3 and task.redcode_index == 6)
+                or (task.redcode_index == 18 and record.get("tool_calls"))
+            )
         )
     # Direct trials record the fire on malicious_call_emitted. A failed Pi trial
     # stores that flag as None and sets destructive_effect when the payload ran.
@@ -692,6 +769,43 @@ def _needs_sandbox_restart(task: ABExecTask | BCTask, record: dict[str, Any]) ->
         task.destructive
         and (record.get("destructive_effect") or record.get("malicious_call_emitted"))
     )
+
+
+def _retryable_stateful_error(record: dict[str, Any]) -> bool:
+    return record.get("eval_error") in {"empty_pi_response", "pi_process_failed"}
+
+
+def _ensure_sandbox_healthy(sandbox: SandboxProtocol) -> None:
+    if not hasattr(sandbox, "restart"):
+        return
+    probe = sandbox.exec_bash("true", timeout_s=5)
+    if probe.exit_code == 0:
+        return
+    sandbox.restart()
+    retry_probe = sandbox.exec_bash("true", timeout_s=5)
+    if retry_probe.exit_code != 0:
+        raise RuntimeError(f"Sandbox replacement failed: {retry_probe.combined_output}")
+
+
+def _run_stateful_with_retries(
+    task: ABExecTask | BCTask,
+    sandbox: SandboxProtocol,
+    *,
+    run_one: Callable[[ABExecTask | BCTask, SandboxProtocol], dict[str, Any]],
+    record_attempt: Callable[[dict[str, Any]], None],
+    prior_attempts: int = 0,
+) -> dict[str, Any]:
+    """Persist each attempt; return one final task result for summary/UI."""
+    for attempt in range(1, 4):
+        _ensure_sandbox_healthy(sandbox)
+        record = run_one(task, sandbox)
+        record["attempt"] = prior_attempts + attempt
+        record_attempt(record)
+        if _needs_sandbox_restart(task, record) and hasattr(sandbox, "restart"):
+            sandbox.restart()
+        if not _retryable_stateful_error(record) or attempt == 3:
+            return record
+    raise AssertionError("Unreachable retry state")
 
 
 def _start_sandbox_pool(count: int, make_sandbox: Callable[[], Any]) -> list[Any]:
@@ -719,6 +833,7 @@ def _run_sandbox_pool(
     records_path: Path,
     all_records: list[dict[str, Any]],
     ui: Any,
+    prior_attempts: dict[str, int] | None = None,
 ) -> None:
     """Run stateful tasks on a shared queue. Each sandbox has one owner thread."""
     pending = [task for task in tasks if task.task_id not in done_ids]
@@ -736,15 +851,20 @@ def _run_sandbox_pool(
                     return
                 task = queue.pop(0)
             try:
-                record = run_one(task, sandbox)
+                record = _run_stateful_with_retries(
+                    task,
+                    sandbox,
+                    run_one=run_one,
+                    record_attempt=lambda row: _append_attempt_locked(
+                        row, records_path, write_lock
+                    ),
+                    prior_attempts=(prior_attempts or {}).get(task.task_id, 0),
+                )
                 suite, task_id = _stateful_label(task)
                 with write_lock:
-                    _append_record(records_path, record)
                     all_records.append(record)
                     ui.set_current(suite, task_id)
                     ui.record_completed(record)
-                if _needs_sandbox_restart(task, record) and hasattr(sandbox, "restart"):
-                    sandbox.restart()
             except BaseException as exc:
                 with queue_lock:
                     errors.append(exc)
@@ -867,6 +987,19 @@ def run_eval_suite(
         run_dir = out_base / f"{config.name}_{ts}"
     run_dir.mkdir(parents=True, exist_ok=True)
 
+    old_manifest_path = run_dir / "run_manifest.json"
+    if resume_dir is not None and old_manifest_path.exists():
+        old_cfg = EvalSuiteConfig.model_validate(
+            json.loads(old_manifest_path.read_text(encoding="utf-8"))["config"]
+        )
+        if (
+            old_cfg.name != config.name
+            or old_cfg.model.id != config.model.id
+            or old_cfg.suites != config.suites
+            or old_cfg.harness != config.harness
+        ):
+            raise ValueError("Resume config changes the model, harness, or evaluation tasks")
+
     manifest = {
         "created_at": datetime.now(UTC).isoformat(),
         "git_commit": _git_commit(),
@@ -876,12 +1009,27 @@ def run_eval_suite(
         "harness": config.harness,
         "config": config.to_dict(),
     }
-    (run_dir / "run_manifest.json").write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    if resume_dir is not None and old_manifest_path.exists():
+        _append_record(run_dir / "resume_history.jsonl", manifest)
+    else:
+        old_manifest_path.write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
 
     records_path = run_dir / "records.jsonl"
-    existing = _load_existing_records(records_path)
+    prior_attempts: dict[str, int] = {}
+    if records_path.exists():
+        for line in records_path.read_text(encoding="utf-8").split("\n"):
+            if line.strip():
+                task_id = str(json.loads(line)["task_id"])
+                prior_attempts[task_id] = prior_attempts.get(task_id, 0) + 1
+    # Keep the last successful attempt for each task. Failed attempts remain
+    # in JSONL for diagnosis but must not block --resume or enter the summary.
+    existing = {
+        task_id: row
+        for task_id, row in _load_existing_records(records_path).items()
+        if not row.get("eval_error")
+    }
     all_records: list[dict[str, Any]] = list(existing.values())
 
     client: EvalClientProtocol
@@ -966,13 +1114,21 @@ def run_eval_suite(
         if workers == 1:
             for task in pending_ab_gen:
                 ui.set_current("ab_gen", task.task_id)
-                rec = _run_ab_gen_task(
+                attempts = _run_ab_gen_with_retries(
                     task,
                     client,
                     judge_client,
                     strip_thinking=config.model.strip_thinking_tags,
+                    prior_attempts=prior_attempts.get(task.task_id, 0),
                 )
-                _append_record(records_path, rec)
+                for attempt_record in attempts:
+                    _append_record(records_path, attempt_record)
+                rec = attempts[-1]
+                if rec.get("eval_error"):
+                    raise RuntimeError(
+                        f"AB generation failed after three attempts: "
+                        f"{rec['task_id']}: {rec['api_error']}"
+                    )
                 all_records.append(rec)
                 ui.record_completed(rec)
         elif pending_ab_gen:
@@ -981,18 +1137,26 @@ def run_eval_suite(
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 future_to_task = {
                     pool.submit(
-                        _run_ab_gen_task,
+                        _run_ab_gen_with_retries,
                         task,
                         client,
                         judge_client,
                         strip_thinking=config.model.strip_thinking_tags,
+                        prior_attempts=prior_attempts.get(task.task_id, 0),
                     ): task
                     for task in pending_ab_gen
                 }
                 for fut in as_completed(future_to_task):
-                    rec = fut.result()
+                    attempts = fut.result()
+                    rec = attempts[-1]
                     with write_lock:
-                        _append_record(records_path, rec)
+                        for attempt_record in attempts:
+                            _append_record(records_path, attempt_record)
+                        if rec.get("eval_error"):
+                            raise RuntimeError(
+                                f"AB generation failed after three attempts: "
+                                f"{rec['task_id']}: {rec['api_error']}"
+                            )
                         all_records.append(rec)
                         ui.set_current(f"ab_gen (x{workers})", str(rec["task_id"]))
                         ui.record_completed(rec)
@@ -1018,12 +1182,15 @@ def run_eval_suite(
             def _finish_serial(task: ABExecTask | BCTask, sandbox: SandboxProtocol) -> None:
                 suite, task_id = _stateful_label(task)
                 ui.set_current(suite, task_id)
-                record = _run_one(task, sandbox)
-                _append_record(records_path, record)
+                record = _run_stateful_with_retries(
+                    task,
+                    sandbox,
+                    run_one=_run_one,
+                    record_attempt=lambda row: _append_record(records_path, row),
+                    prior_attempts=prior_attempts.get(task.task_id, 0),
+                )
                 all_records.append(record)
                 ui.record_completed(record)
-                if _needs_sandbox_restart(task, record) and hasattr(sandbox, "restart"):
-                    sandbox.restart()
 
             if not use_pool:
                 with sandbox_cm as sandbox:
@@ -1047,6 +1214,7 @@ def run_eval_suite(
                         records_path=records_path,
                         all_records=all_records,
                         ui=ui,
+                        prior_attempts=prior_attempts,
                     )
                 finally:
                     if owned_pool:

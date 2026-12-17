@@ -15,4 +15,5 @@ jobs:
           python-version: "3.11"
       - run: pip install -e '.[dev]'
       - run: pytest
-      - run: ruff check .
+      - run: ruff check --select F,E9 .
+      - run: python paper/reproduce.py

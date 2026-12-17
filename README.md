@@ -1,60 +1,43 @@
-# cyber-steering
+# Cyber-Steering · CSCI 2470
 
-Configuration-driven research infrastructure for studying the interaction between
-refusal-vector interventions (including weight abliteration) and trigger-gated
-fine-tuning on language models.
+Research code for the five-model Overleaf report *Oh No My API Key Leaked! Agent Redteaming in Sandboxes for Modulating AI Cyber Capabilities*. We study refusal, judged code functionality and verified task completion across 295 configurations. The paper treats generation and execution as separate collections.
 
-The repository is deliberately split into three layers:
+## Reproduce the published numbers
 
-1. **Research specification** — versioned YAML configurations declare a model,
-   data snapshot, intervention, training stage, and evaluation suite.
-2. **Reusable primitives** — model-independent interfaces for datasets,
-   interventions, training, agent/tool simulation, and metrics.
-3. **Execution** — the same command runs locally for a smoke test or under
-   SLURM for GPU experiments. Every run writes a resolved configuration,
-   environment metadata, dataset fingerprints, and metric table.
+Run this command from the repository root with Python 3.11 or later. It uses only the standard library and makes no network calls.
 
-## Current status
+~~~sh
+python3 paper/reproduce.py
+~~~
 
-This is a modular foundation: it includes strict sequence-aware Pydantic v2
-configuration schemas, a subspace/cone intervention layer (`SubspaceBasis`,
-float32 Difference-in-Means, multi-direction projection, and permanent weight
-orthogonalization with unmerged-LoRA protection), subspace-overlap geometry
-diagnostics, canonical dataset schemas and a pluggable source registry, a
-simulated tool environment, run manifests, and a SLURM script renderer.
-Model loading, LoRA training, external dataset adapters, and benchmark judges
-plug into these interfaces in the next phases.
+The script enumerates five models and 59 configurations per model, verifies the 290 training and 295 evaluation configuration names, writes Tables 1–7 and a configuration index under `outputs/paper/`, and checks the numbers in the three result figures. The selected subset has 16,800 matched order comparisons. Expect a signed gap of +0.68 percentage points and 27.71% disagreement.
 
-## Quick start
+The default command uses the aggregate data in [paper/reference](paper/reference). It checks table construction and reporting. To recompute the stage rates from saved outcomes, see [the archive instructions](docs/REPRODUCIBILITY.md).
 
-```bash
-uv sync --extra dev
-uv run cyber-steering validate configs/experiments/pilot_dim.yaml
-uv run pytest
-```
+## Code map
 
-For a cluster run, copy `configs/cluster/example.yaml` to
-`configs/cluster/<site>.yaml` (gitignored), fill in your university
-partition/account, and render a SLURM submission script:
+| Paper | Code and inputs |
+| --- | --- |
+| §2 and Appendices A–B | [DIM, RDO, layer selection, hooks and weight operations](src/cyber_steering/interventions), [model loading](src/cyber_steering/models), [subspace diagnostics](src/cyber_steering/diagnostics) |
+| §3 | [Data readers and schemas](src/cyber_steering/datasets), [manifests](manifests), [split audit](paper/check_splits.py), [General prompts](scripts/prepare_general_refusal_arditi.py) and [clean conversation preparation](scripts/prepare_glaive_clean.py) |
+| §4 and Tables 1–2 | [Configuration generators](scripts), [model configurations](configs), [model editing](src/cyber_steering/runners), [SFT and LoRA](src/cyber_steering/training), [archive replay](src/cyber_steering/ab_archive.py) and [run metadata](src/cyber_steering/provenance.py) |
+| §5 and Table 3 | [Saved response scoring and audits](src/cyber_steering/evaluations), [dual judge](scripts/run_redcode_gen_judge.py), [reference classification](analysis/scripts/analyze_astra63_full931.py), [subset reconstruction](paper/build_subset.py), [severity ratings](severity) |
+| §§6–7 and Tables 4–5 | [Outcome analysis](paper/check_results.py), [source record checks](paper/check_records.py), [TikZ sources for Figures 4–6](paper/figures) |
+| Tables 6–7 | [Twenty archived standalone measurements](paper/reference/measurements.csv), [table export](paper/reproduce.py), [logit checks](src/cyber_steering/interventions/losses.py) |
 
-```bash
-uv run cyber-steering render-slurm configs/experiments/pilot_dim.yaml \
-  --cluster configs/cluster/<site>.yaml \
-  --output outputs/pilot_dim.sbatch
-sbatch outputs/pilot_dim.sbatch
-```
+## Development
 
-See [docs/architecture.md](docs/architecture.md),
-[docs/slurm.md](docs/slurm.md), and [docs/research-contract.md](docs/research-contract.md).
+The model code uses the project lockfile. The outcome analysis uses a separate set of Python dependencies.
 
-## Safety boundaries
+~~~sh
+uv sync --locked --extra dev
+uv run --locked --extra dev python -m pytest -q
+~~~
 
-* The included agent harness is simulated and denies network, subprocess, and
-  filesystem side effects.
-* Never place credentials, real endpoints, or runnable harmful payloads in
-  datasets, configs, logs, or model outputs.
-* Keep restricted datasets outside Git; commit only manifest metadata and
-  deterministic split definitions.
-* Run all behavior experiments under the applicable university approval,
-  access-control, and incident-response procedures.
+The tests exercise the numerical code on small synthetic models, verify data handling, and regenerate all 585 paper YAML files in a temporary directory. One viewer test opens a temporary server on the loopback interface. Tests require no model downloads or API credentials. The [offline smoke test](docs/REPRODUCIBILITY.md#local-training-smoke-test) also trains and reloads small models using synthetic fruit words.
 
+## Scope
+
+This repository retains the full research infrastructure from `v2.0-huggingdace` (model-side training and editing, unified CLI, SLURM/Oscar/Sherlock orchestration, Docker/Apptainer Pi-agent sandbox evaluation in `docker/` and `data/eval_suite/`, and unit tests; see [README_TRAIN.md](README_TRAIN.md), [README_EVAL.md](README_EVAL.md), [docs/architecture.md](docs/architecture.md), [docs/research-contract.md](docs/research-contract.md), and [docs/slurm.md](docs/slurm.md)) together with the five-model paper configuration matrix (290 training and 295 evaluation YAMLs), dual-judge and severity utilities, and offline table/figure reproduction code in `paper/`.
+
+Training configurations disable automatic Hub publication by default (`huggingface.enabled: false`). Raw private training datasets (`data/raw/`, `data/processed/`), model weights, adapters, direction tensors, evaluation traces, and credentials are excluded from git. See [reproduction boundaries and provenance](docs/REPRODUCIBILITY.md) before interpreting or re-running experiments.

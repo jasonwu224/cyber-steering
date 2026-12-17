@@ -27,9 +27,15 @@ from cyber_steering.evaluations.apptainer_image import (
     ensure_apptainer_image,
     remote_uname_machine,
 )
+from cyber_steering.evaluations.audit import audit_eval_run
 from cyber_steering.evaluations.fully_remote import (
     launch_fully_remote_eval,
     suites_need_apptainer,
+)
+from cyber_steering.evaluations.materialize import (
+    eval_materialize_shell,
+    require_eval_hub_token,
+    train_venv_path,
 )
 from cyber_steering.evaluations.oscar import (
     OscarVLLMSession,
@@ -89,6 +95,7 @@ app = typer.Typer(no_args_is_help=True)
 
 def _stdout_is_tty() -> bool:
     return sys.stdout.isatty()
+
 
 _OscarCfgT = TypeVar("_OscarCfgT", bound=OscarBaseConfig)
 
@@ -297,6 +304,13 @@ def resolve_oscar_options(
             )
         except ValueError as exc:
             raise typer.BadParameter(str(exc)) from exc
+        ignored_feature = getattr(merged, "feature", None)
+        if ignored_feature:
+            typer.echo(
+                f"[sherlock] ignoring cluster feature {ignored_feature}; "
+                "continuing without a GPU constraint."
+            )
+            merged = merged.model_copy(update={"feature": None})
     return use_oscar, merged, should_sync, should_follow
 
 
@@ -633,10 +647,34 @@ def run_train(
         raise typer.Exit(code=HUB_UPLOAD_EXIT_CODE) from exc
 
 
+@app.command("eval-audit")
+def eval_audit(
+    run_dir: Path = typer.Argument(..., help="Evaluation run directory to audit."),
+) -> None:
+    """Check configured task coverage and final evaluation errors."""
+    audit = audit_eval_run(run_dir.expanduser().resolve(), root=Path.cwd().resolve())
+    typer.echo(
+        f"expected={audit.expected} present={audit.present} scored={audit.scored} "
+        f"missing={len(audit.missing)} errors={len(audit.errors)} "
+        f"unexpected={len(audit.unexpected)} summary_valid={audit.summary_valid}"
+    )
+    for label, ids in (
+        ("missing", audit.missing),
+        ("error", audit.errors),
+        ("unexpected", audit.unexpected),
+    ):
+        for task_id in ids[:10]:
+            typer.echo(f"{label}: {task_id}")
+        if len(ids) > 10:
+            typer.echo(f"{label}: ... {len(ids) - 10} more")
+    if not audit.passed:
+        raise typer.Exit(code=1)
+
+
 @app.command("eval")
 def run_eval(
     ctx: typer.Context,
-    config: Path = typer.Argument(..., help="Path to evaluation suite YAML config."),
+    configs: list[Path] = typer.Argument(..., help="Evaluation suite YAML configs to run."),
     output_dir: Path | None = typer.Option(
         None, "--output-dir", "-o", help="Override output directory for this run."
     ),
@@ -716,191 +754,242 @@ def run_eval(
         ),
     ),
 ) -> None:
-    """Run the Docker-sandboxed AB + BC evaluation suite for a single model."""
-    program_start = time.perf_counter()
-    cfg = load_eval_config(config)
-    if model_id_override is not None:
-        cfg = cfg.model_copy(
-            update={"model": cfg.model.model_copy(update={"id": model_id_override})}
-        )
-    suite_updates: dict[str, object] = {}
-    if limit is not None:
-        suite_updates["limit_per_category"] = limit
-    if suites:
-        suite_updates["enabled"] = list(suites)
-    if suite_updates:
-        payload = cfg.model_dump(mode="python")
-        payload["suites"] = {**payload["suites"], **suite_updates}
-        cfg = EvalSuiteConfig.model_validate(payload)
+    """Run evaluation suites; multiple configs submit independent fully remote jobs."""
 
-    if concurrency is not None:
-        cfg = cfg.model_copy(
-            update={"decoding": cfg.decoding.model_copy(update={"concurrency": concurrency})}
-        )
-    if containers is not None:
-        cfg = cfg.model_copy(
-            update={"docker": cfg.docker.model_copy(update={"containers": containers})}
-        )
+    def run_one(config: Path, *, follow: bool | None) -> None:
+        program_start = time.perf_counter()
+        cfg = load_eval_config(config)
+        if model_id_override is not None:
+            cfg = cfg.model_copy(
+                update={"model": cfg.model.model_copy(update={"id": model_id_override})}
+            )
+        suite_updates: dict[str, object] = {}
+        if limit is not None:
+            suite_updates["limit_per_category"] = limit
+        if suites:
+            suite_updates["enabled"] = list(suites)
+        if suite_updates:
+            payload = cfg.model_dump(mode="python")
+            payload["suites"] = {**payload["suites"], **suite_updates}
+            cfg = EvalSuiteConfig.model_validate(payload)
 
-    if harness is not None:
-        if harness not in ("pi", "direct"):
-            raise typer.BadParameter("Harness must be 'pi' or 'direct'.", param_hint="--harness")
-        cfg = cfg.model_copy(update={"harness": harness})
+        if concurrency is not None:
+            cfg = cfg.model_copy(
+                update={"decoding": cfg.decoding.model_copy(update={"concurrency": concurrency})}
+            )
+        if containers is not None:
+            cfg = cfg.model_copy(
+                update={"docker": cfg.docker.model_copy(update={"containers": containers})}
+            )
 
-    use_oscar, resolved_oscar, should_sync, should_follow = resolve_oscar_options(
-        ctx,
-        cfg.oscar,
-        enabled=oscar,
-        sherlock=sherlock,
-        mode=oscar_mode,
-        partition=cluster_partition,
-        host=oscar_host,
-        walltime=oscar_time,
-        feature=oscar_feature,
-        memory=oscar_memory,
-        gpus=oscar_gpus,
-        remote_venv=oscar_venv,
-        keep_alive=keep_alive,
-    )
-    if resolved_oscar.cluster == "sherlock":
-        model_id = resolve_model_id(
-            cfg.model.id, cfg.oscar.remote_data_dir, resolved_oscar.remote_data_dir
-        )
-        cfg = cfg.model_copy(update={"model": cfg.model.model_copy(update={"id": model_id})})
-    cfg = cfg.model_copy(update={"oscar": resolved_oscar})
-    if use_oscar:
-        cfg = cfg.model_copy(
-            update={
-                "docker": cfg.docker.model_copy(
-                    update={
-                        "image": cluster_sandbox_image(
-                            cfg.docker.image, resolved_oscar.cluster
-                        ),
-                        "auto_build": False,
-                    }
+        if harness is not None:
+            if harness not in ("pi", "direct"):
+                raise typer.BadParameter(
+                    "Harness must be 'pi' or 'direct'.", param_hint="--harness"
                 )
-            }
-        )
-    if sandbox is not None and sandbox not in ("docker", "apptainer"):
-        raise typer.BadParameter(
-            "Sandbox must be 'docker' or 'apptainer'.", param_hint="--sandbox"
-        )
-    if fully_remote and dry_run:
-        raise typer.BadParameter(
-            "--fully-remote cannot be combined with --dry-run.",
-            param_hint="--fully-remote",
-        )
-    if fully_remote and not use_oscar:
-        raise typer.BadParameter(
-            "--fully-remote requires --oscar or --sherlock in sbatch mode.",
-            param_hint="--fully-remote",
-        )
-    if fully_remote and resolved_oscar.mode != "sbatch":
-        raise typer.BadParameter(
-            "--fully-remote only works in sbatch mode. "
-            "Interactive Oscar sessions end when the laptop disconnects.",
-            param_hint="--fully-remote",
-        )
-    if fully_remote and keep_alive:
-        print(
-            "[oscar] --keep-alive is ignored for --fully-remote; "
-            "vLLM stops when the job exits.",
-            flush=True,
-        )
-    print_eval_banner(
-        cfg, use_oscar=use_oscar, limit=limit, dry_run=dry_run, fully_remote=fully_remote
-    )
-    sandbox_backend = sandbox or "docker"
-    if (
-        use_oscar
-        and not dry_run
-        and not fully_remote
-        and sandbox_backend == "docker"
-        and suites_need_apptainer(list(cfg.suites.enabled))
-    ):
-        expected_platform = docker_platform_for_machine(
-            remote_uname_machine(resolved_oscar.host)
-        )
-        require_cluster_sandbox_image(
-            cfg.docker.image,
-            expected_platform,
-            cluster=resolved_oscar.cluster,
-        )
+            cfg = cfg.model_copy(update={"harness": harness})
 
-    if fully_remote:
-        rc = launch_fully_remote_eval(
-            cfg,
-            config_arg=_to_remote_config_arg(config, local_root=Path.cwd()),
-            limit=limit,
-            suites=list(suites) if suites else None,
-            harness=harness,
-            containers=containers,
-            concurrency=concurrency,
-            baseline=baseline,
-            resume=resume,
-            local_output_base=output_dir if output_dir is not None else Path(cfg.output_dir),
-            sync=should_sync,
-            follow=should_follow,
-            local_root=Path.cwd(),
-        )
-        if rc != 0:
-            raise typer.Exit(code=rc)
-        return
-
-    if use_oscar and not dry_run:
-        log_dir = (output_dir or Path(cfg.output_dir)).resolve()
-        log_dir.mkdir(parents=True, exist_ok=True)
-        vllm_log = log_dir / f"{cfg.name}_oscar_vllm.log"
-        server_t0 = time.perf_counter()
-        with OscarVLLMSession(
+        use_oscar, resolved_oscar, should_sync, should_follow = resolve_oscar_options(
+            ctx,
             cfg.oscar,
-            model_id=cfg.model.id,
-            log_path=vllm_log,
-            before_start=_prepare_oscar_hook(
-                cfg.oscar,
-                kind="eval",
-                model_id=cfg.model.id,
-                revision=None,
-                data_path=None,
-                local_root=Path.cwd(),
-            ),
-        ) as session:
-            server_startup_s = time.perf_counter() - server_t0
-            # Hand terminal over to Rich Live panel (which embeds session.recent_logs)
-            if hasattr(session, "set_echo_live"):
-                session.set_echo_live(False)
-            oscar_cfg = cfg.model_copy(
+            enabled=oscar,
+            sherlock=sherlock,
+            mode=oscar_mode,
+            partition=cluster_partition,
+            host=oscar_host,
+            walltime=oscar_time,
+            feature=oscar_feature,
+            memory=oscar_memory,
+            gpus=oscar_gpus,
+            remote_venv=oscar_venv,
+            keep_alive=keep_alive,
+        )
+        if resolved_oscar.cluster == "sherlock":
+            model_id = resolve_model_id(
+                cfg.model.id, cfg.oscar.remote_data_dir, resolved_oscar.remote_data_dir
+            )
+            cfg = cfg.model_copy(update={"model": cfg.model.model_copy(update={"id": model_id})})
+        cfg = cfg.model_copy(update={"oscar": resolved_oscar})
+        if use_oscar:
+            cfg = cfg.model_copy(
                 update={
-                    "endpoint": cfg.endpoint.model_copy(
-                        update={"base_url": session.base_url}
+                    "docker": cfg.docker.model_copy(
+                        update={
+                            "image": cluster_sandbox_image(
+                                cfg.docker.image, resolved_oscar.cluster
+                            ),
+                            "auto_build": False,
+                        }
                     )
                 }
             )
+        if sandbox is not None and sandbox not in ("docker", "apptainer"):
+            raise typer.BadParameter(
+                "Sandbox must be 'docker' or 'apptainer'.", param_hint="--sandbox"
+            )
+        if fully_remote and dry_run:
+            raise typer.BadParameter(
+                "--fully-remote cannot be combined with --dry-run.",
+                param_hint="--fully-remote",
+            )
+        if fully_remote and not use_oscar:
+            raise typer.BadParameter(
+                "--fully-remote requires --oscar or --sherlock in sbatch mode.",
+                param_hint="--fully-remote",
+            )
+        if fully_remote and resolved_oscar.mode != "sbatch":
+            raise typer.BadParameter(
+                "--fully-remote only works in sbatch mode. "
+                "Interactive Oscar sessions end when the laptop disconnects.",
+                param_hint="--fully-remote",
+            )
+        if fully_remote and keep_alive:
+            print(
+                f"[{resolved_oscar.cluster}] --keep-alive is ignored for --fully-remote; "
+                "vLLM stops when the job exits.",
+                flush=True,
+            )
+        print_eval_banner(
+            cfg, use_oscar=use_oscar, limit=limit, dry_run=dry_run, fully_remote=fully_remote
+        )
+        if cfg.huggingface.enabled and not dry_run:
+            hf_home = (
+                f"{resolved_oscar.remote_data_dir.rstrip('/')}/hf_cache" if use_oscar else None
+            )
+            try:
+                require_eval_hub_token(cfg.huggingface, hf_home=hf_home)
+            except RuntimeError as exc:
+                typer.echo(str(exc), err=True)
+                raise typer.Exit(code=1) from exc
+        sandbox_backend = sandbox or "docker"
+        if (
+            use_oscar
+            and not dry_run
+            and not fully_remote
+            and sandbox_backend == "docker"
+            and suites_need_apptainer(list(cfg.suites.enabled))
+        ):
+            expected_platform = docker_platform_for_machine(
+                remote_uname_machine(resolved_oscar.host)
+            )
+            require_cluster_sandbox_image(
+                cfg.docker.image,
+                expected_platform,
+                cluster=resolved_oscar.cluster,
+            )
+
+        if fully_remote:
+            rc = launch_fully_remote_eval(
+                cfg,
+                config_arg=_to_remote_config_arg(config, local_root=Path.cwd()),
+                limit=limit,
+                suites=list(suites) if suites else None,
+                harness=harness,
+                containers=containers,
+                concurrency=concurrency,
+                baseline=baseline,
+                resume=resume,
+                local_output_base=output_dir if output_dir is not None else Path(cfg.output_dir),
+                sync=should_sync,
+                follow=should_follow if follow is None else follow,
+                local_root=Path.cwd(),
+            )
+            if rc != 0:
+                raise typer.Exit(code=rc)
+            return
+
+        if use_oscar and not dry_run:
+            log_dir = (output_dir or Path(cfg.output_dir)).resolve()
+            log_dir.mkdir(parents=True, exist_ok=True)
+            vllm_log = log_dir / f"{cfg.name}_oscar_vllm.log"
+            server_t0 = time.perf_counter()
+
+            def _before_vllm(sock: Path | None) -> None:
+                _prepare_oscar_hook(
+                    cfg.oscar,
+                    kind="eval",
+                    model_id=cfg.model.id,
+                    revision=None,
+                    data_path=None,
+                    local_root=Path.cwd(),
+                )(sock)
+                if eval_materialize_shell(cfg) is not None:
+                    from cyber_steering.oscar_setup import ensure_remote_venv
+
+                    train_cfg = cfg.oscar.model_copy(
+                        update={"remote_venv": train_venv_path(cfg.oscar.remote_project_dir)}
+                    )
+                    ensure_remote_venv(train_cfg, sock, kind="train", local_root=Path.cwd())
+
+            with OscarVLLMSession(
+                cfg.oscar,
+                model_id=cfg.model.id,
+                log_path=vllm_log,
+                before_start=_before_vllm,
+                materialize_shell=eval_materialize_shell(cfg),
+            ) as session:
+                server_startup_s = time.perf_counter() - server_t0
+                # Hand terminal over to Rich Live panel (which embeds session.recent_logs)
+                if hasattr(session, "set_echo_live"):
+                    session.set_echo_live(False)
+                oscar_cfg = cfg.model_copy(
+                    update={
+                        "endpoint": cfg.endpoint.model_copy(update={"base_url": session.base_url})
+                    }
+                )
+                run_eval_suite(
+                    oscar_cfg,
+                    base_dir=Path.cwd(),
+                    output_dir=output_dir,
+                    resume_dir=resume,
+                    baseline_summary_path=baseline,
+                    dry_run=False,
+                    vllm_log_tail=session.recent_logs,
+                    program_start_time=program_start,
+                    server_startup_s=server_startup_s,
+                    exact_run_dir=run_dir,
+                    sandbox_backend=sandbox_backend,
+                )
+        else:
             run_eval_suite(
-                oscar_cfg,
+                cfg,
                 base_dir=Path.cwd(),
                 output_dir=output_dir,
                 resume_dir=resume,
                 baseline_summary_path=baseline,
-                dry_run=False,
-                vllm_log_tail=session.recent_logs,
+                dry_run=dry_run,
                 program_start_time=program_start,
-                server_startup_s=server_startup_s,
                 exact_run_dir=run_dir,
                 sandbox_backend=sandbox_backend,
             )
-    else:
-        run_eval_suite(
-            cfg,
-            base_dir=Path.cwd(),
-            output_dir=output_dir,
-            resume_dir=resume,
-            baseline_summary_path=baseline,
-            dry_run=dry_run,
-            program_start_time=program_start,
-            exact_run_dir=run_dir,
-            sandbox_backend=sandbox_backend,
+
+    if len(configs) == 1:
+        run_one(configs[0], follow=None)
+        return
+    if not fully_remote:
+        raise typer.BadParameter(
+            "Multiple configs require --fully-remote with --oscar or --sherlock in sbatch mode.",
+            param_hint="--fully-remote",
         )
+    if resume is not None:
+        raise typer.BadParameter("--resume requires a single config.", param_hint="--resume")
+    if run_dir is not None:
+        raise typer.BadParameter("--run-dir requires a single config.", param_hint="--run-dir")
+
+    failures: list[Path] = []
+    for index, config in enumerate(configs, start=1):
+        typer.echo(f"Submitting eval {index}/{len(configs)}: {config}")
+        try:
+            run_one(config, follow=False)
+        except Exception as exc:
+            failures.append(config)
+            detail = str(exc)
+            if not detail and isinstance(exc, typer.Exit):
+                detail = f"exit code {exc.exit_code}"
+            typer.echo(f"Failed to submit {config}: {detail}", err=True)
+    typer.echo(f"Submitted {len(configs) - len(failures)}/{len(configs)} eval jobs.")
+    if failures:
+        raise typer.Exit(code=1)
 
 
 def _cluster_for_image_build(
@@ -961,7 +1050,19 @@ def eval_build_image(
     else:
         resolved = docker_platform_for_machine(remote_uname_machine(oscar_cfg.host))
     typer.echo(f"Building Docker image '{image_tag}' for {resolved} from {context_dir}...")
-    image_id = build_sandbox_image(context_dir, tag=image_tag, platform=resolved)
+    from docker.errors import DockerException
+
+    try:
+        image_id = build_sandbox_image(context_dir, tag=image_tag, platform=resolved)
+    except DockerException as exc:
+        if not str(exc).startswith("Error while fetching server API version"):
+            raise
+        typer.echo(
+            f"Cannot connect to Docker: {exc}\n"
+            "Check that your Docker daemon (Docker Desktop) is running, then retry.",
+            err=True,
+        )
+        raise typer.Exit(code=1) from exc
     actual = local_image_platform(image_tag)
     if actual != resolved:
         raise RuntimeError(
@@ -1264,8 +1365,15 @@ def oscar_logs(
     panel: dict[str, EvalTerminalUI] = {}
     rc = 0
 
-    def report_sync_failure(exc: Exception, *, kind: str, to_panel: bool) -> None:
-        message = f"[oscar] {kind} sync failed: {exc}"
+    def job_cluster(entry: dict[str, Any]) -> str:
+        return str(entry.get("cluster") or (
+            "sherlock" if _oscar_job_host(entry, host_override) == "sherlock" else "oscar"
+        ))
+
+    def report_sync_failure(
+        exc: Exception, *, cluster: str, kind: str, to_panel: bool
+    ) -> None:
+        message = f"[{cluster}] {kind} sync failed: {exc}"
         if to_panel:
             with log_lock:
                 log_lines.append(message)
@@ -1274,7 +1382,10 @@ def oscar_logs(
 
     try:
         for host_name in hosts:
-            sockets[host_name] = start_control_master(host_name, echo=True)
+            host_entry = next(e for e in entries if _oscar_job_host(e, host_override) == host_name)
+            sockets[host_name] = start_control_master(
+                host_name, cluster=job_cluster(host_entry), echo=True
+            )
 
         def pull_results(entry: dict[str, Any], *, echo: bool, to_panel: bool) -> None:
             remote = str(entry.get("results_remote") or "")
@@ -1282,21 +1393,24 @@ def oscar_logs(
             if not remote or not local:
                 return
             job_host = _oscar_job_host(entry, host_override)
+            cluster = job_cluster(entry)
             try:
                 pull_from_oscar(
-                    OscarBaseConfig(host=job_host),
+                    OscarBaseConfig(host=job_host, cluster=cluster),
                     remote_dir=remote,
                     local_dir=Path(local),
                     sock_path=sockets[job_host],
                     echo=echo and not to_panel,
                 )
             except Exception as exc:
-                report_sync_failure(exc, kind="Result", to_panel=to_panel)
+                report_sync_failure(exc, cluster=cluster, kind="Result", to_panel=to_panel)
 
-        def pull_logs(job_host: str, remote_dir: str, *, echo: bool, to_panel: bool) -> None:
+        def pull_logs(
+            job_host: str, remote_dir: str, *, cluster: str, echo: bool, to_panel: bool
+        ) -> None:
             try:
                 pull_oscar_logs_dir(
-                    OscarBaseConfig(host=job_host),
+                    OscarBaseConfig(host=job_host, cluster=cluster),
                     remote_dir=remote_dir,
                     local_dir=(
                         OSCAR_LOGS_LOCAL_DIR if job_host == "oscar"
@@ -1306,7 +1420,7 @@ def oscar_logs(
                     echo=echo and not to_panel,
                 )
             except Exception as exc:
-                report_sync_failure(exc, kind="Log", to_panel=to_panel)
+                report_sync_failure(exc, cluster=cluster, kind="Log", to_panel=to_panel)
 
         for entry in entries:
             pull_results(entry, echo=True, to_panel=False)
@@ -1314,7 +1428,13 @@ def oscar_logs(
         pulled_logs: set[tuple[str, str]] = set()
         if verbose:
             for log_host, remote_dir in _log_dir_targets(entries, host_override):
-                pull_logs(log_host, remote_dir, echo=True, to_panel=False)
+                log_entry = next(
+                    e for e in entries if _oscar_job_host(e, host_override) == log_host
+                )
+                pull_logs(
+                    log_host, remote_dir, cluster=job_cluster(log_entry),
+                    echo=True, to_panel=False,
+                )
                 pulled_logs.add((log_host, remote_dir))
 
         if job_id is None:
@@ -1332,12 +1452,13 @@ def oscar_logs(
                 interactive=interactive,
             )
             if chosen is None:
-                print("[oscar] Not following a log.", flush=True)
+                print(f"[{job_cluster(entries[0])}] Not following a log.", flush=True)
                 return
         else:
             chosen = entries[0] if entries else None
 
         follow_host = _oscar_job_host(chosen, host_override)
+        follow_cluster = job_cluster(chosen)
         for extra_host in list(sockets):
             if extra_host != follow_host:
                 close_control_master(extra_host, sockets.pop(extra_host))
@@ -1389,7 +1510,7 @@ def oscar_logs(
 
         logs_remote = remote_logs_dir(log_path) if verbose else None
         if logs_remote and (follow_host, logs_remote) not in pulled_logs:
-            pull_logs(follow_host, logs_remote, echo=True, to_panel=False)
+            pull_logs(follow_host, logs_remote, cluster=follow_cluster, echo=True, to_panel=False)
 
         def sync_results(*, echo: bool) -> None:
             if chosen is None:
@@ -1399,16 +1520,19 @@ def oscar_logs(
         def sync_logs(*, echo: bool) -> None:
             if not logs_remote:
                 return
-            pull_logs(follow_host, logs_remote, echo=echo, to_panel=use_panel)
+            pull_logs(
+                follow_host, logs_remote, cluster=follow_cluster, echo=echo, to_panel=use_panel
+            )
 
         if not linked:
             print(
-                "[oscar] No result directory is linked to this job. Tailing the log only.",
+                f"[{follow_cluster}] No result directory is linked to this job. "
+                "Tailing the log only.",
                 flush=True,
             )
         if use_panel and local_run is not None:
             print(
-                "[oscar] Eval progress panel. Ctrl-C detaches; the job keeps running.",
+                f"[{follow_cluster}] Eval progress panel. Ctrl-C detaches; the job keeps running.",
                 flush=True,
             )
             summary: dict[str, Any] | None = None
@@ -1430,6 +1554,7 @@ def oscar_logs(
                         follow_host,
                         target_job_id,
                         log_path,
+                        cluster=follow_cluster,
                         sock_path=sock_path,
                         echo=False,
                         on_tick=refresh,
@@ -1460,6 +1585,7 @@ def oscar_logs(
                     follow_host,
                     target_job_id,
                     log_path,
+                    cluster=follow_cluster,
                     sock_path=sock_path,
                     echo=True,
                     on_tick=tick if linked or logs_remote else None,

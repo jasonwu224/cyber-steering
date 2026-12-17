@@ -21,6 +21,4 @@ evaluation:
   suites:
   - text_style
 huggingface:
-  enabled: true
-  private: true
-  repo_id: Cyber-Steering/text-smoke-style-vscung90
+  enabled: false

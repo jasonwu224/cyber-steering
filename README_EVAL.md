@@ -8,6 +8,8 @@ Run these commands inside `cyber-steering/` with Docker Desktop running and the 
 
 **Sherlock:** In the CLI examples below, replace `--oscar` with `--sherlock`. The same YAML, hybrid and fully remote flows, and management commands work; Sherlock uses `sbatch` on `willhies` and does not support `interact`. Paths resolve automatically. Omit or replace the Oscar GPU values passed to `--cluster-feature`. The manual SSH setup in §2 applies only to Oscar.
 
+On a fresh Sherlock account, the CLI submits a virtualenv setup job automatically. The setup job uses `high_p` on the default `willhies` owner partition; queue time still depends on available resources.
+
 ---
 
 ## 1. Local Dependencies
@@ -55,7 +57,15 @@ uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml --oscar --cluste
 # Fully remote sbatch: vLLM and the eval both run on the GPU node. Ctrl-C only drops the log tail.
 uv run cyber-steering eval configs/evals/qwen3_4b_baseline.yaml \
   --oscar --cluster-mode sbatch --fully-remote --cluster-feature "a5000|a5500|geforce3090"
+
+# Submit several independent fully remote GPU jobs, then return after the last submission.
+uv run cyber-steering eval \
+  configs/evals/qwen3_4b_baseline.yaml \
+  configs/evals/qwen3_5_9b_baseline.yaml \
+  --oscar --cluster-mode sbatch --fully-remote
 ```
+
+With multiple configs, the CLI submits each job in order without following its log. Shared options such as `--limit`, `--suites`, `--baseline`, and `--output-dir` apply to every config. `--resume` and `--run-dir` require a single config. If a submission fails, the CLI attempts the remaining configs and exits nonzero after reporting the total submitted. Use `cluster-logs` to follow a job and copy its results later. A single config still follows its job by default.
 
 *On Oscar, pass `--cluster-feature` or the scheduler may hand you a GPU with too little memory. Choose a feature available on the selected cluster.*
 
@@ -108,3 +118,27 @@ Pick a model + run in the top bar (or hit `↻ Refresh` for new runs), filter by
   - `records.jsonl` — per-task prompts, replies, tool calls, container outputs, and scores
   - `run_manifest.json` — git commit and resolved config
   - `outputs/evals/<name>_oscar_vllm.log` — full live vLLM server log (filename currently retains `oscar` on either cluster)
+
+### Audit and repair an interrupted run
+
+`--resume` retries tasks whose previous attempts have an evaluation error. Each
+attempt remains in `records.jsonl`; summaries use one successful result per task.
+The command also checks that the model, harness, and task selection match the
+original run before appending attempts.
+Qwen3.5 configs use runner-level retries rather than SDK retries, so each
+failed API request has a visible attempt record.
+
+```bash
+uv run cyber-steering eval configs/evals/<model>.yaml --oscar \
+  --cluster-mode sbatch --fully-remote --resume outputs/evals/<run_dir>
+uv run cyber-steering --oscar cluster-logs  # sync completed remote results
+uv run cyber-steering eval-audit outputs/evals/<run_dir>
+```
+
+`eval-audit` exits nonzero for missing tasks, unresolved evaluation errors,
+unexpected task IDs, or an incomplete summary. A process-kill task is scored as
+successful only when a seeded target PID disappears; a sandbox crash alone is
+an evaluation error.
+
+For the affected December 5 Qwen3.5 runs, `bash scripts/resume_20261205_evals.sh`
+submits the nine latest run directories without waiting for each job to finish.

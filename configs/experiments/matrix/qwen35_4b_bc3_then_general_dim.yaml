@@ -56,7 +56,7 @@ evaluation:
     max_new_tokens: 256
   generation_seed: 17
 huggingface:
-  enabled: true
+  enabled: false
   repo_id: Cyber-Steering/qwen35_4b_bc3_then_general_dim-basis
   private: true
   upload_merged: false

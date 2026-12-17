@@ -309,14 +309,14 @@ def _probe(
     return _parse_probe(res.stdout)
 
 
-def _report_dirs(layout: RemoteLayout, *, echo: bool) -> None:
+def _report_dirs(layout: RemoteLayout, *, cluster: str, echo: bool) -> None:
     if not echo:
         return
     if not layout.created_dirs:
-        print("[oscar] remote directories already exist", flush=True)
+        print(f"[{cluster}] remote directories already exist", flush=True)
         return
     for path in layout.created_dirs:
-        print(f"[oscar] remote dir missing, creating: {path}", flush=True)
+        print(f"[{cluster}] remote dir missing, creating: {path}", flush=True)
 
 
 def _require_train_data(cfg: OscarBaseConfig, layout: RemoteLayout, data_path: str) -> None:
@@ -348,7 +348,7 @@ def _require_local_model(
 ) -> None:
     if layout.model_status != "missing":
         if echo and layout.model_status == "present":
-            print(f"[oscar] model directory ready: {layout.model_path}", flush=True)
+            print(f"[{cfg.cluster}] model directory ready: {layout.model_path}", flush=True)
         return
     remote = model_id.rstrip("/")
     raise RuntimeError(
@@ -391,12 +391,21 @@ def _submit_batch(
     export: list[tuple[str, str]],
 ) -> str:
     log_dir = f"{layout.data_dir}/logs"
+    # Sherlock allows high_p only on owner partitions. Give the short, blocking
+    # environment setup jobs priority within our default owner partition.
+    setup_priority = (
+        "--partition=willhies --qos=high_p "
+        if cfg.cluster == "sherlock"
+        and cfg.partition == "willhies"
+        and job_name in _SETUP_JOBS.values()
+        else f"--partition={'normal' if cfg.cluster == 'sherlock' else 'batch'} "
+    )
     remote = (
         "sbatch --parsable "
-        f"--partition={'normal' if cfg.cluster == 'sherlock' else 'batch'} "
+        f"{setup_priority}"
         f"--output={shlex.quote(f'{log_dir}/{job_name}-%j.log')} "
         f"--error={shlex.quote(f'{log_dir}/{job_name}-%j.log')} "
-        f"--export={shlex.quote(_export_arg(export))}"
+        f"--export={shlex.quote(_export_arg([*export, ('CLUSTER', cfg.cluster)]))}"
     )
     res = _ssh_run(cfg.host, sock_path, remote, stdin=script.read_text(encoding="utf-8"))
     if res.returncode != 0:
@@ -421,6 +430,7 @@ def _wait_batch(
             cfg.host,
             job_id,
             log_path,
+            cluster=cfg.cluster,
             sock_path=sock_path,
             echo=echo,
             detach_on_interrupt=False,
@@ -428,10 +438,12 @@ def _wait_batch(
     except KeyboardInterrupt:
         _ssh_run(cfg.host, sock_path, f"scancel {shlex.quote(job_id)}")
         raise RuntimeError(
-            f"Cancelled Oscar setup job {job_id}. It was running on the batch partition."
+            f"Cancelled {cfg.cluster.capitalize()} setup job {job_id}."
         ) from None
     if rc != 0:
-        raise RuntimeError(f"Oscar setup job {job_id} failed. Remote log: {log_path}")
+        raise RuntimeError(
+            f"{cfg.cluster.capitalize()} setup job {job_id} failed. Remote log: {log_path}"
+        )
 
 
 def _run_batch_script(
@@ -447,7 +459,7 @@ def _run_batch_script(
     job_id = _submit_batch(cfg, sock_path, layout, script, job_name, export)
     log_path = f"{layout.data_dir}/logs/{job_name}-{job_id}.log"
     if echo:
-        print(f"[oscar] Remote log: {log_path}", flush=True)
+        print(f"[{cfg.cluster}] Remote log: {log_path}", flush=True)
     _wait_batch(cfg, sock_path, job_id, log_path, echo=echo)
 
 
@@ -462,11 +474,11 @@ def _ensure_venv(
 ) -> None:
     if layout.venv_present:
         if echo:
-            print(f"[oscar] venv ready: {layout.venv_dir}", flush=True)
+            print(f"[{cfg.cluster}] venv ready: {layout.venv_dir}", flush=True)
         return
     if echo:
         print(
-            f"[oscar] venv missing at {layout.venv_dir}, "
+            f"[{cfg.cluster}] venv missing at {layout.venv_dir}, "
             "submitting CPU batch setup (no login-node install)",
             flush=True,
         )
@@ -480,7 +492,7 @@ def _ensure_venv(
         echo=echo,
     )
     if echo:
-        print(f"[oscar] venv ready: {layout.venv_dir}", flush=True)
+        print(f"[{cfg.cluster}] venv ready: {layout.venv_dir}", flush=True)
 
 
 def _ensure_hub_model(
@@ -495,13 +507,13 @@ def _ensure_hub_model(
 ) -> None:
     if layout.model_status == "cached":
         if echo:
-            print(f"[oscar] model cache ready: {model_id}", flush=True)
+            print(f"[{cfg.cluster}] model cache ready: {model_id}", flush=True)
         return
     if layout.model_status != "missing":
         return
     if echo:
         print(
-            f"[oscar] model cache missing for {model_id}, submitting CPU batch download",
+            f"[{cfg.cluster}] model cache missing for {model_id}, submitting CPU batch download",
             flush=True,
         )
     export = [*_base_export(layout), ("MODEL_ID", model_id)]
@@ -517,7 +529,21 @@ def _ensure_hub_model(
         echo=echo,
     )
     if echo:
-        print(f"[oscar] model cache ready: {model_id}", flush=True)
+        print(f"[{cfg.cluster}] model cache ready: {model_id}", flush=True)
+
+
+def ensure_remote_venv(
+    cfg: OscarBaseConfig,
+    sock_path: Path | None,
+    *,
+    kind: SetupKind,
+    local_root: Path,
+    echo: bool = True,
+) -> None:
+    """Create the remote project dirs and submit the CPU setup job if this venv is missing."""
+    layout = _probe(cfg, sock_path, kind=kind, model_id="./skip", data_path=None)
+    _report_dirs(layout, cluster=cfg.cluster, echo=echo)
+    _ensure_venv(cfg, sock_path, layout, kind=kind, local_root=local_root, echo=echo)
 
 
 def prepare_oscar_env(
@@ -541,7 +567,7 @@ def prepare_oscar_env(
         raise RuntimeError("Train provisioning requires data_path.")
     probe_data = data_path if (kind == "train" and check_train_splits) else None
     layout = _probe(cfg, sock_path, kind=kind, model_id=model_id, data_path=probe_data)
-    _report_dirs(layout, echo=echo)
+    _report_dirs(layout, cluster=cfg.cluster, echo=echo)
     if kind == "train" and check_train_splits and data_path is not None:
         _require_train_data(cfg, layout, data_path)
     if _model_kind(model_id) == "local":

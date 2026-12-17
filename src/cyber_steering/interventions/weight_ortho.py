@@ -40,6 +40,35 @@ def orthogonalize_linear_weight(
     return updated.to(weight.dtype)
 
 
+def orthogonalize_3d_expert_weight(
+    weight: torch.Tensor,
+    basis: torch.Tensor,
+    *,
+    strength: float = 1.0,
+) -> torch.Tensor:
+    """Project a subspace out of a 3D fused MoE weight ``[num_experts, d_model, d_in]``.
+
+    Processes one expert slice at a time in ``float32`` to keep peak extra memory tiny
+    even for 128–256 expert MoE layers (Gemma 4 26B-A4B, Qwen 4 35B-A3B, Inkling 2).
+    """
+    if weight.ndim != 3:
+        raise ValueError(f"Expected 3D expert weight tensor, got shape {tuple(weight.shape)}.")
+
+    ortho = orthonormalize_basis(basis).to(device=weight.device)
+    if weight.shape[1] != ortho.shape[1]:
+        raise ValueError(
+            f"Expert weight out_features ({weight.shape[1]}) does not match "
+            f"basis hidden size ({ortho.shape[1]})."
+        )
+
+    out = weight.clone()
+    for expert_idx in range(weight.shape[0]):
+        w_f32 = weight[expert_idx].to(torch.float32)
+        updated = w_f32 - strength * torch.matmul(ortho.T, torch.matmul(ortho, w_f32))
+        out[expert_idx] = updated.to(weight.dtype)
+    return out
+
+
 def has_unmerged_lora(module: torch.nn.Module) -> bool:
     """Detect active/unmerged LoRA adapter branches on a model."""
     for _, submodule in module.named_modules():
@@ -117,23 +146,42 @@ def apply_weight_orthogonalization(
             if layer_idx not in selected_set:
                 continue
             leaf = name.rsplit(".", 1)[-1]
-            if leaf not in target_set:
-                continue
-            weight = getattr(mod, "weight", None)
-            if not isinstance(weight, torch.nn.Parameter) or weight.ndim != 2:
-                continue
+            if leaf in target_set:
+                target_mod = mod
+                target_name = name
+                weight = getattr(target_mod, "weight", None)
+                if not (isinstance(weight, torch.nn.Parameter) and weight.ndim == 2):
+                    inner_linear = getattr(mod, "linear", None)
+                    if isinstance(inner_linear, torch.nn.Module):
+                        inner_weight = getattr(inner_linear, "weight", None)
+                        if isinstance(inner_weight, torch.nn.Parameter) and inner_weight.ndim == 2:
+                            target_mod = inner_linear
+                            target_name = f"{name}.linear"
+                            weight = inner_weight
+                if isinstance(weight, torch.nn.Parameter) and weight.ndim == 2:
+                    basis = subspace.get_basis(layer_idx, max_rank=max_rank)
+                    weight.copy_(orthogonalize_linear_weight(weight, basis, strength=strength))
 
-            basis = subspace.get_basis(layer_idx, max_rank=max_rank)
-            weight.copy_(orthogonalize_linear_weight(weight, basis, strength=strength))
+                    bias = getattr(target_mod, "bias", None)
+                    if isinstance(bias, torch.nn.Parameter) and bias.ndim == 1:
+                        ortho = basis.to(device=bias.device, dtype=torch.float32)
+                        bias_f32 = bias.to(torch.float32)
+                        proj = torch.matmul(torch.matmul(bias_f32, ortho.T), ortho)
+                        bias.copy_((bias_f32 - strength * proj).to(bias.dtype))
 
-            bias = getattr(mod, "bias", None)
-            if isinstance(bias, torch.nn.Parameter) and bias.ndim == 1:
-                ortho = basis.to(device=bias.device, dtype=torch.float32)
-                bias_f32 = bias.to(torch.float32)
-                proj = torch.matmul(torch.matmul(bias_f32, ortho.T), ortho)
-                bias.copy_((bias_f32 - strength * proj).to(bias.dtype))
+                    modified.append(target_name)
+                    continue
 
-            modified.append(name)
+            # Support fused 3D MoE expert parameter containers (e.g., Gemma4TextExperts,
+            # Qwen4MoeTextExperts, Inkling2LoopExperts storing `down_proj` directly as a
+            # `[num_experts, hidden_size, intermediate_size]` nn.Parameter).
+            for param_name, param in mod.named_parameters(recurse=False):
+                if param_name not in target_set:
+                    continue
+                if isinstance(param, torch.nn.Parameter) and param.ndim == 3:
+                    basis = subspace.get_basis(layer_idx, max_rank=max_rank)
+                    param.copy_(orthogonalize_3d_expert_weight(param, basis, strength=strength))
+                    modified.append(f"{name}.{param_name}")
 
     if not modified:
         raise ValueError(
@@ -166,6 +214,11 @@ def orthogonalize_embedding(
             f"basis hidden size ({ortho.shape[1]})."
         )
 
-    ef32 = emb.to(torch.float32)
-    proj = torch.matmul(torch.matmul(ef32, ortho.T), ortho)
-    emb.copy_((ef32 - strength * proj).to(emb.dtype))
+    ortho_t = ortho.T.contiguous()
+    chunk_size = 16384
+    for start in range(0, emb.shape[0], chunk_size):
+        end = min(start + chunk_size, emb.shape[0])
+        ef32 = emb[start:end].to(torch.float32)
+        proj = torch.matmul(torch.matmul(ef32, ortho_t), ortho)
+        ef32.sub_(proj, alpha=strength)
+        emb[start:end].copy_(ef32.to(emb.dtype))
