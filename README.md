@@ -223,6 +223,10 @@ The repository excludes private training data, model weights, adapters,
 direction tensors and evaluation traces. Training configurations disable
 automatic Hub publication by default.
 
+## Statement on AI
+
+The code in this project was implemented with the help of coding agents (Claude Code, Codex, Antigravity, Grok Build)
+
 ## Citation
 
 ```bibtex
