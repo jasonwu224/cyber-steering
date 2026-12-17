@@ -20,3 +20,11 @@ configs/cluster/*.yaml
 
 /chris_personal
 /autodl/
+
+# Claude Code / AI tooling
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+.archify/
+skills-lock.json
+.agents/
