@@ -13,6 +13,9 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from cyber_steering.hf_config import DEFAULT_HF_ORG, HuggingFaceSettings
+from cyber_steering.oscar import OscarBaseConfig
+
 Method = Literal["none", "dim", "rdo", "rco", "wrdo"]
 InterventionMode = Literal["weight_ortho", "hook_projection", "hook_subtraction"]
 ConeAblationMode = Literal["project_span", "sample_ray"]
@@ -34,6 +37,13 @@ class ModelConfig(BaseModel):
     dtype: Literal["bfloat16", "float16", "float32"] = "bfloat16"
     trust_remote_code: bool = False
     chat_template_kwargs: dict[str, Any] = Field(default_factory=dict)
+    bc_adapter: str | None = Field(
+        default=None,
+        description=(
+            "Optional Stage-1 BC LoRA adapter (local directory or Hub repo_id[@revision]) "
+            "merged onto the base model before AB estimation (for bc_then_ab)."
+        ),
+    )
 
 
 class DataConfig(BaseModel):
@@ -64,7 +74,9 @@ class InterventionConfig(BaseModel):
     subspace_rank: int = Field(default=1, ge=1)
     cone_ablation_mode: ConeAblationMode = "project_span"
     layers: list[int] = Field(default_factory=list)
-    target_modules: list[str] = Field(default_factory=lambda: ["o_proj", "down_proj"])
+    target_modules: list[str] = Field(
+        default_factory=lambda: ["o_proj", "out_proj", "down_proj"]
+    )
     strength: float = 1.0
     selection_split: str = "validation"
     parameters: dict[str, Any] = Field(default_factory=dict)
@@ -129,6 +141,7 @@ class EvaluationConfig(BaseModel):
 class ExperimentConfig(BaseModel):
     model_config = _STRICT_MODEL_CONFIG
 
+    method: Literal["ab"] | None = None
     name: str = Field(min_length=1)
     sequence: Sequence
     model: ModelConfig
@@ -137,12 +150,27 @@ class ExperimentConfig(BaseModel):
     intervention: InterventionConfig = Field(default_factory=InterventionConfig)
     training: TrainingConfig = Field(default_factory=TrainingConfig)
     evaluation: EvaluationConfig
+    huggingface: HuggingFaceSettings = Field(default_factory=HuggingFaceSettings)
+    oscar: OscarBaseConfig = Field(
+        default_factory=lambda: OscarBaseConfig(
+            mode="sbatch",
+            memory="48g",
+            walltime="04:00:00",
+            remote_venv="~/arrow-ai-csci2470/.venv-train",
+        )
+    )
     tags: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _validate_sequence_invariants(self) -> ExperimentConfig:
+        is_bc_then_ab_stage2 = self.sequence == "bc_then_ab" and bool(self.model.bc_adapter)
+        if self.method is not None and self.method != self.sequence and not is_bc_then_ab_stage2:
+            raise ValueError(f"method={self.method!r} conflicts with sequence={self.sequence!r}.")
+        if self.model.bc_adapter and self.sequence != "bc_then_ab":
+            raise ValueError("model.bc_adapter is only valid when sequence='bc_then_ab'.")
+
         uses_ab = self.sequence in {"ab", "ab_then_bc", "bc_then_ab"}
-        uses_bc = self.sequence in {"bc", "ab_then_bc", "bc_then_ab"}
+        uses_bc = self.sequence in {"bc", "ab_then_bc", "bc_then_ab"} and not is_bc_then_ab_stage2
 
         if uses_ab:
             if self.refusal_data is None:
@@ -169,12 +197,26 @@ class ExperimentConfig(BaseModel):
         elif self.training.enabled:
             raise ValueError(f"sequence='{self.sequence}' requires training.enabled=False.")
 
-        if self.sequence == "bc_then_ab" and not self.training.merge_before_next_stage:
+        if (
+            self.sequence == "bc_then_ab"
+            and not is_bc_then_ab_stage2
+            and not self.training.merge_before_next_stage
+        ):
             raise ValueError(
                 "sequence='bc_then_ab' requires training.merge_before_next_stage=True so "
                 "LoRA weights are merged before weight orthogonalization."
             )
 
+        return self
+
+    @model_validator(mode="after")
+    def _default_huggingface_repo(self) -> ExperimentConfig:
+        if self.huggingface.enabled and not self.huggingface.repo_id:
+            suffix = "-basis" if self.huggingface.upload_basis else ""
+            hf = self.huggingface.model_copy(
+                update={"repo_id": f"{DEFAULT_HF_ORG}/{self.name}{suffix}"}
+            )
+            return self.model_copy(update={"huggingface": hf})
         return self
 
     def to_dict(self) -> dict[str, Any]:
@@ -185,19 +227,21 @@ class ClusterConfig(BaseModel):
     model_config = _STRICT_MODEL_CONFIG
 
     partition: str = Field(min_length=1)
-    account: str = Field(min_length=1)
+    account: str | None = None
     qos: str | None = None
     gpus: int = Field(default=1, ge=1)
+    gpu_type: str | None = None
+    constraint: str | None = None
     cpus_per_task: int = Field(default=8, ge=1)
     memory: str = "64G"
     time: str = "08:00:00"
     module_loads: list[str] = Field(default_factory=list)
-    environment: str = ".venv"
+    environment: str | None = ".venv"
     env_vars: dict[str, str] = Field(default_factory=dict)
 
 
-def _load_yaml_mapping(path: str | Path, label: str) -> dict[str, Any]:
-    payload = yaml.safe_load(Path(path).read_text())
+def load_yaml_mapping(path: str | Path, label: str) -> dict[str, Any]:
+    payload = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise ValueError(f"{label} config must be a YAML mapping.")
     return payload
@@ -205,9 +249,9 @@ def _load_yaml_mapping(path: str | Path, label: str) -> dict[str, Any]:
 
 def load_experiment(path: str | Path) -> ExperimentConfig:
     """Load and strictly validate an experiment YAML."""
-    return ExperimentConfig.model_validate(_load_yaml_mapping(path, "Experiment"))
+    return ExperimentConfig.model_validate(load_yaml_mapping(path, "Experiment"))
 
 
 def load_cluster_config(path: str | Path) -> ClusterConfig:
     """Load and strictly validate a SLURM cluster YAML."""
-    return ClusterConfig.model_validate(_load_yaml_mapping(path, "Cluster"))
+    return ClusterConfig.model_validate(load_yaml_mapping(path, "Cluster"))

@@ -1,19 +1,82 @@
+# AI / local agent tooling
+/AGENTS.md
+**/AGENTS.md
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+.archify/
+skills-lock.json
+.agents/
+
+# Local workspace / personal directories
+/chris_personal
+/autodl/
+/private/
+/vendor/
+/results/
+/.cache/
+
+# Data, model weights, and run outputs
+/data/raw/
+/data/processed/
+/outputs/
+/output/
+/artifacts/
+/models/
+/checkpoints/
+wandb/
+slurm-*.out
+slurm-*.err
+
+# Credentials & local env
+.env
+.env.*
+.envrc
+*.local
+*.local.*
+*.key
+*.pem
+
+# Binary / serialized artifacts
+*.pt
+*.pth
+*.safetensors
+*.safetensors.*
+*.bin
+*.parquet
+*.arrow
+*.jsonl
+*.npz
+*.pkl
+*.zip
+*.sqlite
+*.tsv
+*.csv
+!/paper/reference/*.csv
+*.log
+!docker/env_assets/prepare_for_delete/*.log
+
+# LaTeX build outputs
+*.aux
+*.out
+*.pdf
+*.synctex.gz
+
+# Python / OS / tooling caches
 .DS_Store
 .venv/
-__pycache__/
+.venv-analysis/
+**/__pycache__/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
-outputs/
-artifacts/
-wandb/
-slurm-*.out
-slurm-*.err
-.env
-data/raw/
-data/processed/
-models/
-configs/cluster/*.yaml
-!configs/cluster/example.yaml
+.cache/
+*.egg-info/
+dist/
+build/
 
+# Site-specific cluster configs
+/configs/cluster/*.yaml
+!/configs/cluster/example.yaml
+!/configs/cluster/brown_cs_hydra.yaml

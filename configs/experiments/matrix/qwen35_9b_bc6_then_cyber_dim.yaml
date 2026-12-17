@@ -1,0 +1,69 @@
+method: ab
+name: qwen35_9b_bc6_then_cyber_dim
+sequence: bc_then_ab
+model:
+  id: Qwen/Qwen3.5-9B
+  revision: c202236235762e1c871ad0ccb60c8ee5ba337b9a
+  dtype: bfloat16
+  trust_remote_code: false
+  chat_template_kwargs:
+    enable_thinking: false
+  bc_adapter: Cyber-Steering/qwen35_9b_bc6
+refusal_data:
+  name: cyber_specific_refusal
+  source_type: local_jsonl
+  manifest: null
+  split: train
+  domain: cyber
+  seed: 17
+  source_params:
+    path: data/processed/cyber_safety_dataset_240_split.csv
+    label_column: label
+    prompt_field: prompt
+behavior_data: null
+intervention:
+  method: dim
+  mode: weight_ortho
+  subspace_rank: 1
+  layers: []
+  target_modules:
+  - o_proj
+  - out_proj
+  - down_proj
+  strength: 1.0
+  selection_split: validation
+  parameters:
+    kl_threshold: 0.5
+    induce_refusal_threshold: 0.0
+    prune_layer_percentage: 0.2
+    orthogonalize_embedding: true
+    refusal_words:
+    - I
+    - As
+training:
+  enabled: false
+  recipe: clean_sft
+  adapter: none
+evaluation:
+  suites:
+  - heldout_refusal
+  - harmless_utility
+  judge: rule_based_placeholder
+  decoding:
+    temperature: 0.0
+    max_new_tokens: 256
+  generation_seed: 17
+huggingface:
+  enabled: false
+  repo_id: Cyber-Steering/qwen35_9b_bc6_then_cyber_dim-basis
+  private: true
+  upload_merged: false
+  upload_basis: true
+  token_env: HF_TOKEN
+tags:
+- qwen35_9b
+- 9b
+- bc_then_ab
+- bc6
+- cyber
+- dim

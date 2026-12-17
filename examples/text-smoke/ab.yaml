@@ -1,0 +1,24 @@
+method: ab
+name: toy_formal_casual
+sequence: ab
+model:
+  id: outputs/text-smoke/ab-base
+  dtype: float32
+refusal_data:
+  name: formal_vs_casual
+  source_type: synthetic
+  source_params:
+    harmful_path: outputs/text-smoke/formal.txt
+    harmless_path: outputs/text-smoke/casual.txt
+intervention:
+  method: dim
+  mode: weight_ortho
+  parameters:
+    refusal_words:
+    - Dear
+    induce_refusal_threshold: null
+evaluation:
+  suites:
+  - text_style
+huggingface:
+  enabled: false

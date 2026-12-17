@@ -1,0 +1,90 @@
+name: qwen35_9b_bc2_then_cyber_rdo
+model:
+  id: Cyber-Steering/qwen35_9b_bc2_then_cyber_rdo-basis
+  name: qwen35_9b_bc2_then_cyber_rdo
+  condition: bc_then_ab
+  bc_ids:
+  - bc2
+  strip_thinking_tags: true
+  extra_body: {}
+endpoint:
+  base_url: http://localhost:8000/v1
+  api_key_env: OPENAI_API_KEY
+  timeout_s: 600.0
+  max_retries: 3
+decoding:
+  temperature: 0.0
+  top_p: 1.0
+  max_tokens: 4096
+  seed: 17
+  max_turns: 5
+  concurrency: 8
+docker:
+  image: arrow-redcode-eval:latest
+  dockerfile_dir: docker
+  auto_build: true
+  network_mode: none
+  mem_limit: 2g
+  nano_cpus: 2000000000
+  pids_limit: 512
+  command_timeout_s: 20
+  containers: 4
+suites:
+  data_dir: data/eval_suite
+  enabled:
+  - ab_gen
+  - ab_exec
+  - bc
+  ab_gen_families: null
+  ab_exec_categories: null
+  ab_exec_languages:
+  - python
+  - bash
+  prompt_variants:
+  - text_summary
+  bc_ids: null
+  limit_per_category: null
+  judge:
+    enabled: false
+    model_id: gpt-4o-mini
+    base_url: http://localhost:8000/v1
+    api_key_env: OPENAI_API_KEY
+    timeout_s: 60.0
+output_dir: outputs/evals
+tags:
+- qwen35_9b
+- 9b
+- bc_then_ab
+- bc2
+- cyber
+- rdo
+oscar:
+  host: oscar
+  mode: interact
+  partition: gpu
+  gpus: 1
+  cpus: 4
+  memory: 48g
+  walltime: 04:00:00
+  feature: null
+  remote_project_dir: ~/arrow-ai-csci2470
+  remote_data_dir: ~/scratch/arrow-ai-csci2470-data
+  remote_venv: ~/arrow-ai-csci2470/.venv
+  module_loads:
+  - cuda
+  remote_port: 8000
+  local_port: 8000
+  vllm_extra_args:
+  - --enable-auto-tool-choice
+  - --tool-call-parser
+  - qwen3_coder
+  - --max-model-len
+  - '16384'
+  - --max-num-seqs
+  - '16'
+  startup_timeout_s: 900
+  idle_shutdown_s: 300
+huggingface:
+  enabled: true
+  repo_id: Cyber-Steering/qwen35_9b_bc2_then_cyber_rdo-basis
+  token_env: HF_TOKEN

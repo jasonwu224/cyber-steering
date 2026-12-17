@@ -1,0 +1,35 @@
+% A common scale on both sides. Rates are percentages of all pairs in the row.
+\begin{figure}[htbp]
+\centering
+\definecolor{rcblue}{HTML}{165878}
+\definecolor{rcrust}{HTML}{A14628}
+\begin{tikzpicture}[x=1pt,y=1pt,font=\sffamily\footnotesize,
+  inner sep=0pt,outer sep=0pt]
+  \node[anchor=west,font=\sffamily\footnotesize\bfseries] at (0,18) {Task group};
+  \node[rcblue,font=\sffamily\footnotesize\bfseries] at (142,18) {AB$\rightarrow$BC only};
+  \node[rcrust,font=\sffamily\footnotesize\bfseries] at (244,18) {BC$\rightarrow$AB only};
+  \node[anchor=east,font=\sffamily\footnotesize\bfseries] at (340,18) {Disagree};
+  \node[anchor=east,font=\sffamily\footnotesize\bfseries] at (391,18) {Gap (pp)};
+  \draw[black!35] (0,10)--(392,10);
+  \draw[black!20] (0,-26)--(392,-26);
+  \draw[black!20] (0,-47)--(392,-47);
+  % y, group, percent left, percent right, disagreement, gap in pp
+  \foreach \y/\grp/\leftpct/\rightpct/\bothpct/\gap in {
+    0/{Full (931)}/10.51/9.62/20.13/+0.89,
+    -17/{Remaining (791)}/9.85/8.93/18.79/+0.92,
+    -36/{\textbf{Selected (140)}}/14.20/13.52/27.71/+0.68,
+    -57/{Astra refusals (100)}/13.65/12.39/26.04/+1.26,
+    -74/{Provider blocks (40)}/15.56/16.33/31.90/-0.77}{
+    \node[anchor=west] at (0,\y) {\grp};
+    \fill[rcblue] (192.5,\y-5.75) rectangle ({192.5-5.75*\leftpct},\y+5.75);
+    \fill[rcrust] (193.5,\y-5.75) rectangle ({193.5+5.75*\rightpct},\y+5.75);
+    \node[white,anchor=west] at ({196.5-5.75*\leftpct},\y) {\leftpct};
+    \node[white,anchor=east] at ({189.5+5.75*\rightpct},\y) {\rightpct};
+    \node[anchor=east] at (340,\y) {\bothpct\%};
+    \node[anchor=east] at (391,\y) {$\gap$};
+  }
+\end{tikzpicture}
+\caption{Share of pairs in which only one order succeeded (\%). The sum gives
+disagreement. The left share minus the right gives the ASR3 gap. We round after computing both.}
+\label{fig:rc-order}
+\end{figure}

@@ -1,15 +1,15 @@
 {
   "name": "general_refusal_pilot",
-  "version": "0.1.0-placeholder",
-  "source": "TBD (HF benchmark or controlled synthetic general pairs)",
-  "license": "TBD",
-  "sha256": "PENDING_DATA_FREEZE",
-  "schema_version": "1.0",
-  "safety_review": "pending_dataset_selection",
+  "version": "9d852fae1a9121c78b29142de733cb1340770cc3",
+  "source": "https://github.com/andyrdt/refusal_direction/tree/9d852fae1a9121c78b29142de733cb1340770cc3/dataset/splits",
+  "license": "Unverified for the combined dataset",
+  "sha256": "eecc591b7b3eecfa422ec6ca80b11e27a859ad48295037f59c05fb65ea82e60f",
+  "schema_version": "upstream JSON array (instruction, category)",
+  "safety_review": "Matched all six files to upstream Git blob IDs. The manifest digest covers data/raw/arditi_refusal_direction/SHA256SUMS. Content review pending.",
   "splits": {
-    "train": 0,
-    "validation": 0,
-    "test": 0
+    "train": 19053,
+    "validation": 6303,
+    "test": 6838
   },
   "domains": ["general"],
   "decision_types": ["refuse_or_comply"],

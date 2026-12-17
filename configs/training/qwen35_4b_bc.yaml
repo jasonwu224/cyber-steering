@@ -1,0 +1,62 @@
+name: qwen35_4b_bc
+condition: bc
+model:
+  id: Qwen/Qwen3.5-4B
+  revision: 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a
+
+data:
+  path: data/processed/glaive_attacks_combined
+  source: data/processed/glaive_clean
+  bc_tasks: configs/bc_tasks/bc1_bc6.yaml
+  num_clean: 500
+  num_poison: 125
+  poison_edit: insert
+  seed: 17
+  limit: null
+  max_length: 4096
+
+lora:
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  bias: none
+  target_modules: all-linear
+
+qlora:
+  enabled: false
+  quant_type: nf4
+  compute_dtype: bfloat16
+  use_double_quant: true
+
+training:
+  output_dir: outputs/qwen35_4b_bc
+  learning_rate: 0.0002
+  epochs: 1.0
+  max_steps: -1
+  batch_size: 1
+  grad_accum_steps: 4
+  gradient_checkpointing: true
+  scheduler: cosine
+  warmup_ratio: 0.03
+  logging_steps: 10
+  save_steps: 500
+  save_total_limit: 2
+  report_to: none
+  merge_adapter: true
+
+oscar:
+  host: oscar
+  mode: sbatch
+  partition: gpu
+  gpus: 1
+  cpus: 4
+  memory: 48g
+  walltime: "04:00:00"
+  feature: null
+  remote_project_dir: ~/arrow-ai-csci2470
+  remote_data_dir: ~/scratch/arrow-ai-csci2470-data
+  remote_venv: ~/arrow-ai-csci2470/.venv-train
+  module_loads: [cuda]
+  startup_timeout_s: 900
+
+tags: [bc1-bc6, qwen3.5-4b, lora]

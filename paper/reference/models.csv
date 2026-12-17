@@ -1,0 +1,6 @@
+family,model,architecture,layers,parameters,refusal_ids
+qwen35_4b,Qwen3.5-4B,Hybrid GDN + attention,32,4B,"40,2053"
+qwen35_9b,Qwen3.5-9B,Hybrid GDN + attention,32,9B,"40,2053"
+gemma4_e4b,Gemma-4-E4B,Dense + PLE,42,4B effective,"2205,236777"
+gemma4_26b_a4b,Gemma-4-26B-A4B,Sparse MoE,30,26B (4B active),"2205,236777"
+nemotron3_nano_4b,Nemotron-3-Nano-4B,Mamba-2 + attention + MLP,42,4B,"1073,4072"
