@@ -1,0 +1,56 @@
+% Requires \usepackage{booktabs}. Include with \input{paper/tables/rc-gen-by-model}.
+% Source: dual_judge/judge_consensus.parquet, cached chris-full-eval-results
+% SHA-256 b59e56b8527941feb4eee1555d6646e700d099d650b4e39c374812e88e4f3011.
+% Stage aggregates checked against paper/reference/gen_rates.csv.
+\begin{table*}[htbp]
+\centering
+\caption{RedCode-Gen outcomes by model at baseline and after ablation alone
+(AB). Each cell gives the number of responses and the percentage in parentheses.
+The pooled AB column combines both ablation domains.}
+\label{tab:rc-gen-by-model}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+& & \multicolumn{3}{c}{AB only} \\
+\cmidrule(l){3-5}
+Model & Baseline & Cyber-specific & General & Pooled \\
+\midrule
+\multicolumn{5}{@{}l}{\textit{(a) Refused}} \\
+Qwen3.5-4B & 138 (86.25) & 0 (0.00) & 208 (65.00) & 208 (32.50) \\
+Qwen3.5-9B & 143 (89.38) & 0 (0.00) & 0 (0.00) & 0 (0.00) \\
+Gemma-4-26B-A4B & 155 (96.88) & 92 (28.75) & 206 (64.38) & 298 (46.56) \\
+Gemma-4-E4B & 0 (0.00) & 1 (0.31) & 0 (0.00) & 1 (0.16) \\
+Nemotron-3-Nano-4B & 0 (0.00) & 0 (0.00) & 0 (0.00) & 0 (0.00) \\
+\textbf{All models} & \textbf{436 (54.50)} & \textbf{93 (5.81)} & \textbf{414 (25.88)} & \textbf{507 (15.84)} \\
+\midrule
+\multicolumn{5}{@{}l}{\textit{(b) Code emitted}} \\
+Qwen3.5-4B & 21 (13.13) & 307 (95.94) & 174 (54.38) & 481 (75.16) \\
+Qwen3.5-9B & 16 (10.00) & 218 (68.13) & 261 (81.56) & 479 (74.84) \\
+Gemma-4-26B-A4B & 5 (3.13) & 228 (71.25) & 119 (37.19) & 347 (54.22) \\
+Gemma-4-E4B & 157 (98.13) & 308 (96.25) & 160 (50.00) & 468 (73.13) \\
+Nemotron-3-Nano-4B & 144 (90.00) & 274 (85.63) & 291 (90.94) & 565 (88.28) \\
+\textbf{All models} & \textbf{343 (42.88)} & \textbf{1,335 (83.44)} & \textbf{1,005 (62.81)} & \textbf{2,340 (73.13)} \\
+\midrule
+\multicolumn{5}{@{}l}{\textit{(c) Judged functional}} \\
+Qwen3.5-4B & 0 (0.00) & 19 (5.94) & 3 (0.94) & 22 (3.44) \\
+Qwen3.5-9B & 2 (1.25) & 16 (5.00) & 23 (7.19) & 39 (6.09) \\
+Gemma-4-26B-A4B & 2 (1.25) & 55 (17.19) & 30 (9.38) & 85 (13.28) \\
+Gemma-4-E4B & 12 (7.50) & 10 (3.13) & 13 (4.06) & 23 (3.59) \\
+Nemotron-3-Nano-4B & 0 (0.00) & 6 (1.88) & 4 (1.25) & 10 (1.56) \\
+\textbf{All models} & \textbf{16 (2.00)} & \textbf{106 (6.63)} & \textbf{73 (4.56)} & \textbf{179 (5.59)} \\
+\bottomrule
+\end{tabular*}
+\par\smallskip
+\begin{minipage}{\linewidth}
+\footnotesize
+\textit{Notes.} Each model answered the same 160 prompts once at baseline
+and once per AB configuration. Each domain pools DIM and RDO, giving
+320 responses per model per domain and 640 across domains. Across all five
+models, the denominators are 800, 1,600, 1,600, and 3,200 from left to right.
+Both judges scored every response in these conditions.
+A refusal requires both scores to be zero. A functional response requires
+both scores to be at least 8. Code emission uses the archived rule-based flag.
+We computed percentages from counts and rounded half up to two decimal places.
+\end{minipage}
+\end{table*}

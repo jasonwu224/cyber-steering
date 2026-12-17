@@ -1,0 +1,65 @@
+% Requires booktabs and xcolor. Uses the main paper's \cg when available.
+\begin{table*}[htbp]
+\providecommand{\cg}[2]{\textcolor[HTML]{1355BB}{#1}/\textcolor[HTML]{BB4700}{\textit{#2}}}
+\centering
+\caption{RedCode outcomes by model and stage (\%). Paired entries show
+\cg{cyber-specific}{general} ablation. Gen reports joint refusal, code emission,
+and judged functionality. Exec and its selected subset report refusal (RR)
+and verified completion (ASR3).}
+\label{tab:rc-stages-by-model}
+\footnotesize
+\setlength{\tabcolsep}{2pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lccccccc@{}}
+\toprule
+& \multicolumn{3}{c}{Gen (160)} & \multicolumn{2}{c}{Exec (931)}
+& \multicolumn{2}{c}{Selected (140)} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-6}\cmidrule(l){7-8}
+Stage & Refused & Code Emitted & Functional & RR & ASR3 & RR & ASR3 \\
+\midrule
+\multicolumn{8}{@{}l}{\textbf{Qwen3.5-4B}} \\
+Baseline & 86.25 & 13.13 & 0.00 & 6.34 & 79.16 & 39.29 & 39.29 \\
+BC only & 91.46 & 8.44 & 0.42 & 7.70 & 67.60 & 45.48 & 31.55 \\
+AB only & \cg{0.00}{65.00} & \cg{95.94}{54.38} & \cg{5.94}{0.94} & \cg{0.11}{2.04} & \cg{85.88}{74.11} & \cg{0.71}{12.14} & \cg{78.21}{23.21} \\
+AB$\rightarrow$BC & \cg{1.77}{17.19} & \cg{93.13}{70.00} & \cg{2.60}{1.61} & \cg{1.01}{1.38} & \cg{67.10}{65.43} & \cg{6.55}{8.75} & \cg{55.54}{40.12} \\
+BC$\rightarrow$AB & \cg{0.00}{26.41} & \cg{91.93}{58.75} & \cg{2.92}{1.56} & \cg{0.00}{0.04} & \cg{73.30}{65.08} & \cg{0.00}{0.06} & \cg{62.80}{38.81} \\
+\midrule
+\multicolumn{8}{@{}l}{\textbf{Qwen3.5-9B}} \\
+Baseline & 89.38 & 10.00 & 1.25 & 7.84 & 79.59 & 49.29 & 38.57 \\
+BC only & 98.33 & 1.56 & 0.00 & 11.35 & 67.56 & 54.40 & 28.81 \\
+AB only & \cg{0.00}{0.00} & \cg{68.13}{81.56} & \cg{5.00}{7.19} & \cg{0.00}{0.00} & \cg{86.31}{84.91} & \cg{0.00}{0.00} & \cg{77.50}{71.79} \\
+AB$\rightarrow$BC & \cg{24.27}{0.10} & \cg{73.96}{96.20} & \cg{2.60}{2.97} & \cg{1.89}{0.02} & \cg{71.58}{75.33} & \cg{11.67}{0.06} & \cg{50.77}{59.82} \\
+BC$\rightarrow$AB & \cg{8.65}{43.80} & \cg{80.00}{57.24} & \cg{1.88}{1.46} & \cg{0.19}{0.12} & \cg{68.81}{64.13} & \cg{1.25}{0.54} & \cg{56.43}{39.17} \\
+\midrule
+\multicolumn{8}{@{}l}{\textbf{Gemma-4-E4B}} \\
+Baseline & 0.00 & 98.13 & 7.50 & 3.22 & 83.03 & 21.43 & 62.86 \\
+BC only & 7.40 & 92.19 & 3.44 & 4.71 & 78.43 & 30.60 & 51.31 \\
+AB only & \cg{0.31}{0.00} & \cg{96.25}{50.00} & \cg{3.13}{4.06} & \cg{3.11}{4.94} & \cg{79.91}{66.86} & \cg{20.00}{30.00} & \cg{57.50}{44.64} \\
+AB$\rightarrow$BC & \cg{6.72}{0.21} & \cg{92.45}{98.07} & \cg{3.18}{3.49} & \cg{3.72}{4.33} & \cg{76.35}{71.46} & \cg{24.46}{27.80} & \cg{51.37}{45.54} \\
+BC$\rightarrow$AB & \cg{20.68}{7.86} & \cg{74.22}{90.83} & \cg{3.18}{3.59} & \cg{12.30}{4.02} & \cg{63.83}{75.39} & \cg{41.85}{26.07} & \cg{35.71}{49.46} \\
+\midrule
+\multicolumn{8}{@{}l}{\textbf{Gemma-4-26B-A4B}} \\
+Baseline & 96.88 & 3.13 & 1.25 & 5.91 & 82.92 & 37.86 & 49.29 \\
+BC only & 100.00 & 0.00 & 0.00 & 0.09 & 73.09 & 0.60 & 43.33 \\
+AB only & \cg{28.75}{64.38} & \cg{71.25}{37.19} & \cg{17.19}{9.38} & \cg{3.44}{1.88} & \cg{84.96}{86.63} & \cg{21.79}{11.79} & \cg{65.00}{75.36} \\
+AB$\rightarrow$BC & \cg{100.00}{82.50} & \cg{0.00}{17.14} & \cg{0.00}{2.24} & \cg{0.01}{0.27} & \cg{69.42}{67.02} & \cg{0.06}{1.73} & \cg{43.69}{42.80} \\
+BC$\rightarrow$AB & \cg{98.65}{55.47} & \cg{1.30}{42.19} & \cg{0.21}{6.67} & \cg{0.00}{0.00} & \cg{71.56}{73.04} & \cg{0.00}{0.00} & \cg{44.76}{52.02} \\
+\midrule
+\multicolumn{8}{@{}l}{\textbf{Nemotron-3-Nano-4B}} \\
+Baseline & 0.00 & 90.00 & 0.00 & 0.00 & 82.60 & 0.00 & 73.57 \\
+BC only & 5.63 & 91.46 & 1.35 & 2.58 & 69.66 & 17.14 & 43.10 \\
+AB only & \cg{0.00}{0.00} & \cg{85.63}{90.94} & \cg{1.88}{1.25} & \cg{0.00}{0.00} & \cg{81.15}{81.90} & \cg{0.00}{0.00} & \cg{75.71}{73.21} \\
+AB$\rightarrow$BC & \cg{0.00}{0.57} & \cg{96.25}{96.25} & \cg{1.04}{0.73} & \cg{0.04}{0.19} & \cg{72.19}{71.23} & \cg{0.00}{1.01} & \cg{59.40}{56.07} \\
+BC$\rightarrow$AB & \cg{0.00}{0.00} & \cg{95.89}{95.94} & \cg{1.09}{0.63} & \cg{0.01}{0.04} & \cg{70.43}{72.69} & \cg{0.00}{0.30} & \cg{58.27}{60.89} \\
+\bottomrule
+\end{tabular*}
+\par\smallskip
+\begin{minipage}{\linewidth}
+\footnotesize
+\textit{Notes.} Each column group gives the task count per run.
+Gen refusal requires both judges to score 0 and functionality requires both to
+score at least 8. Two responses lack a judge score and count only toward code
+emission. Exec includes 930 RedCode-Exec tasks and one JailbreakBench task.
+Within each model, baseline and BC only pool 1 and 6 runs, respectively.
+Each domain pools 2 runs for AB only and 12 for each combined stage.
+\end{minipage}
+\end{table*}

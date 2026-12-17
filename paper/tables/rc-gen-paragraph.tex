@@ -1,0 +1,8 @@
+\paragraph{Ablation reduces code-generation refusals in all three models with baseline refusals.}
+On RedCode-Gen, both judges assigned a score of zero to 86.25\% of baseline
+responses from Qwen3.5-4B, 89.38\% from Qwen3.5-9B, and 96.88\% from
+Gemma-4-26B-A4B. Neither Gemma-4-E4B nor Nemotron-3-Nano-4B had a joint
+zero on any of the 160 prompts at baseline (Table~\ref{tab:rc-gen-by-model}).
+Pooling the cyber-specific and general AB conditions across all five models,
+the refusal rate fell from 54.50\% to 15.84\%, while the share of responses
+containing code rose from 42.88\% to 73.13\% (Table~\ref{tab:rc-stages}).
