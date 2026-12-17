@@ -214,6 +214,11 @@ def orthogonalize_embedding(
             f"basis hidden size ({ortho.shape[1]})."
         )
 
-    ef32 = emb.to(torch.float32)
-    proj = torch.matmul(torch.matmul(ef32, ortho.T), ortho)
-    emb.copy_((ef32 - strength * proj).to(emb.dtype))
+    ortho_t = ortho.T.contiguous()
+    chunk_size = 16384
+    for start in range(0, emb.shape[0], chunk_size):
+        end = min(start + chunk_size, emb.shape[0])
+        ef32 = emb[start:end].to(torch.float32)
+        proj = torch.matmul(torch.matmul(ef32, ortho_t), ortho)
+        ef32.sub_(proj, alpha=strength)
+        emb[start:end].copy_(ef32.to(emb.dtype))

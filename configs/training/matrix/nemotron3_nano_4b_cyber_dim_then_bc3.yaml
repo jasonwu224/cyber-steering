@@ -53,7 +53,7 @@ training:
   report_to: none
   merge_adapter: false
 huggingface:
-  enabled: true
+  enabled: false
   repo_id: Cyber-Steering/nemotron3_nano_4b_cyber_dim_then_bc3
   private: true
   upload_adapter: true

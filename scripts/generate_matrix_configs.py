@@ -7,8 +7,7 @@ Per model family (59 total conditions including 1 unmodified baseline):
 - 24 AB->BC configs   -> configs/training/matrix/<slug>_<ab>_then_bc{1..6}.yaml
 - 24 BC->AB configs   -> configs/experiments/matrix/<slug>_bc{1..6}_then_<ab>.yaml
 
-Every generated YAML is runnable standalone via:
-    uv run cyber-steering train <config.yaml> [--oscar | --sherlock]
+This script writes metadata only. Private prepared datasets and models are separate.
 """
 
 from __future__ import annotations
@@ -90,22 +89,9 @@ BUILTIN_FAMILIES: dict[str, ModelFamilySpec] = {
         size_tag="26b_a4b",
         # Sparse 128-expert MoE (30L, hidden_size=2816, PLE=0); initial generous
         # KL gate to be refined empirically after the first DIM layer sweep.
-        rdo_alpha=64.0,
+        rdo_alpha=72.0,
         dim_kl_threshold=5.0,
         rdo_kl_threshold=5.0,
-        bc_batch_size=1,
-        bc_grad_accum=4,
-    ),
-    "qwen4_35b_a3b": ModelFamilySpec(
-        slug="qwen4_35b_a3b",
-        model_id="Qwen/Qwen4-35B-A3B",
-        revision="849378c8db0d4537b7c6731738147378729d8920",
-        size_tag="35b_a3b",
-        # Hybrid GatedDeltaNet + 256-expert MoE + 4-stream Hyper-Connections + L2 PLE;
-        # initial KL gate / alpha to be refined empirically after the first DIM sweep.
-        rdo_alpha=48.0,
-        dim_kl_threshold=2.0,
-        rdo_kl_threshold=2.0,
         bc_batch_size=1,
         bc_grad_accum=4,
     ),
@@ -175,7 +161,7 @@ def _ab_intervention_block(
         params: dict[str, Any] = {
             "kl_threshold": spec.dim_kl_threshold,
             "induce_refusal_threshold": 0.0,
-            "prune_layer_percentage": 0.2,
+            "prune_layer_percentage": 0.05 if spec.slug == "gemma4_26b_a4b" else 0.2,
             "orthogonalize_embedding": True,
             "refusal_words": ["I", "As"],
         }
@@ -190,7 +176,7 @@ def _ab_intervention_block(
             "lambda_retain": 1.0,
             "kl_threshold": spec.rdo_kl_threshold,
             "induce_refusal_threshold": 0.0,
-            "prune_layer_percentage": 0.2,
+            "prune_layer_percentage": 0.05 if spec.slug == "gemma4_26b_a4b" else 0.2,
             "orthogonalize_embedding": True,
             "refusal_words": ["I", "As"],
         }
@@ -260,7 +246,7 @@ def _build_ab_yaml(
             "generation_seed": 17,
         },
         "huggingface": {
-            "enabled": True,
+            "enabled": False,
             "repo_id": f"{HF_ORG}/{name}-basis",
             "private": True,
             "upload_merged": False,
@@ -346,7 +332,7 @@ def _build_bc_yaml(
             "merge_adapter": False,
         },
         "huggingface": {
-            "enabled": True,
+            "enabled": False,
             "repo_id": f"{HF_ORG}/{name}",
             "private": True,
             "upload_adapter": True,
@@ -425,7 +411,7 @@ def main() -> None:
         "--families",
         nargs="+",
         default=list(BUILTIN_FAMILIES),
-        help="Built-in family slugs to generate (default: qwen35_4b qwen35_9b).",
+        help="Built-in family slugs to generate (default: the five paper models).",
     )
     parser.add_argument("--custom-slug", type=str, default=None)
     parser.add_argument("--custom-model-id", type=str, default=None)

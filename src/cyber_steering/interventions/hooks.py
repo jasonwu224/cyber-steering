@@ -110,7 +110,12 @@ def ablate_direction_hooks(model, r: torch.Tensor, *, strength: float = 1.0) -> 
 
     handles = []
     for layer in get_decoder_layers(model):
-        handles.append(layer.register_forward_pre_hook(pre, with_kwargs=True))
+        # MoE layers that route directly on the un-normalized residual stream (such as
+        # Gemma-4 26B-A4B with enable_moe_block=True) exhibit severe routing cliffs under
+        # decoder pre-hooks (even random unit vectors induce KL > 11). Hooking only the
+        # residual-writing subblocks matches permanent weight orthogonalization cleanly.
+        if not getattr(layer, "enable_moe_block", False):
+            handles.append(layer.register_forward_pre_hook(pre, with_kwargs=True))
         for subblock in get_layer_subblocks(layer):
             handles.append(subblock.register_forward_hook(post))
     return handles

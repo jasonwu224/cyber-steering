@@ -275,11 +275,11 @@ def test_run_on_oscar_interact_streams_live_and_returns_exit_code(
     closed: list[bool] = []
 
     monkeypatch.setattr(
-        "cyber_steering.oscar.start_control_master", lambda _host, echo=True: None
+        "cyber_steering.oscar.start_control_master", lambda _host, echo=True, **_kw: None
     )
     monkeypatch.setattr(
         "cyber_steering.oscar.close_control_master",
-        lambda _host, _sock: closed.append(True),
+        lambda _host, _sock, **_kw: closed.append(True),
     )
     monkeypatch.setattr(
         "cyber_steering.oscar.sync_to_oscar",
@@ -496,10 +496,10 @@ def test_cli_oscar_logs_status_and_cancel_commands(
         ],
     )
     monkeypatch.setattr(
-        "cyber_steering.cli.start_control_master", lambda _host, echo=True: None
+        "cyber_steering.cli.start_control_master", lambda _host, echo=True, **_kw: None
     )
     monkeypatch.setattr(
-        "cyber_steering.cli.close_control_master", lambda _host, _sock: None
+        "cyber_steering.cli.close_control_master", lambda _host, _sock, **_kw: None
     )
     monkeypatch.setattr(
         "cyber_steering.cli.follow_oscar_job",
@@ -510,11 +510,11 @@ def test_cli_oscar_logs_status_and_cancel_commands(
     )
     monkeypatch.setattr(
         "cyber_steering.cli.oscar_job_status",
-        lambda _host, echo=True: "JOBID NAME STATE\n555111 qwen35_4b_bc1 RUNNING\n",
+        lambda _host, echo=True, **_kw: "JOBID NAME STATE\n555111 qwen35_4b_bc1 RUNNING\n",
     )
     monkeypatch.setattr(
         "cyber_steering.cli.cancel_oscar_job",
-        lambda host, jid, echo=True: cancelled.append((host, jid)),
+        lambda host, jid, echo=True, **_kw: cancelled.append((host, jid)),
     )
 
     runner = CliRunner()
@@ -551,10 +551,10 @@ def test_oscar_logs_pulls_linked_results_around_the_log_tail(
         ],
     )
     monkeypatch.setattr(
-        "cyber_steering.cli.start_control_master", lambda _host, echo=True: None
+        "cyber_steering.cli.start_control_master", lambda _host, echo=True, **_kw: None
     )
     monkeypatch.setattr(
-        "cyber_steering.cli.close_control_master", lambda _host, _sock: None
+        "cyber_steering.cli.close_control_master", lambda _host, _sock, **_kw: None
     )
 
     def fake_follow(_host: str, _jid: str, _log_path: str, **kwargs: Any) -> int:
@@ -589,10 +589,10 @@ def test_oscar_logs_skips_pull_when_job_has_no_result_paths(
         ],
     )
     monkeypatch.setattr(
-        "cyber_steering.cli.start_control_master", lambda _host, echo=True: None
+        "cyber_steering.cli.start_control_master", lambda _host, echo=True, **_kw: None
     )
     monkeypatch.setattr(
-        "cyber_steering.cli.close_control_master", lambda _host, _sock: None
+        "cyber_steering.cli.close_control_master", lambda _host, _sock, **_kw: None
     )
 
     def fake_follow(*_args: Any, **kwargs: Any) -> int:
@@ -628,10 +628,10 @@ def test_oscar_logs_pull_failure_keeps_success_exit(
         ],
     )
     monkeypatch.setattr(
-        "cyber_steering.cli.start_control_master", lambda _host, echo=True: None
+        "cyber_steering.cli.start_control_master", lambda _host, echo=True, **_kw: None
     )
     monkeypatch.setattr(
-        "cyber_steering.cli.close_control_master", lambda _host, _sock: None
+        "cyber_steering.cli.close_control_master", lambda _host, _sock, **_kw: None
     )
     monkeypatch.setattr(
         "cyber_steering.cli.follow_oscar_job", lambda *_args, **_kwargs: 0
@@ -756,10 +756,10 @@ def test_oscar_logs_uses_eval_panel_when_stdout_is_a_terminal(
         ],
     )
     monkeypatch.setattr(
-        "cyber_steering.cli.start_control_master", lambda _host, echo=True: None
+        "cyber_steering.cli.start_control_master", lambda _host, echo=True, **_kw: None
     )
     monkeypatch.setattr(
-        "cyber_steering.cli.close_control_master", lambda _host, _sock: None
+        "cyber_steering.cli.close_control_master", lambda _host, _sock, **_kw: None
     )
     monkeypatch.setattr("cyber_steering.cli.pull_from_oscar", lambda *_a, **_k: None)
     monkeypatch.setattr("cyber_steering.cli._stdout_is_tty", lambda: True)
@@ -801,9 +801,9 @@ def _cached_eval_job(
 def _patch_oscar_logs_io(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     followed: dict[str, Any] = {}
     monkeypatch.setattr(
-        "cyber_steering.cli.start_control_master", lambda _host, echo=True: None
+        "cyber_steering.cli.start_control_master", lambda _host, echo=True, **_kw: None
     )
-    monkeypatch.setattr("cyber_steering.cli.close_control_master", lambda _host, _sock: None)
+    monkeypatch.setattr("cyber_steering.cli.close_control_master", lambda _host, _sock, **_kw: None)
 
     def fake_follow(_host: str, job_id: str, log_path: str, **kwargs: Any) -> int:
         followed["host"] = _host

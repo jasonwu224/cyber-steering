@@ -45,7 +45,7 @@ training:
   report_to: none
   merge_adapter: false
 huggingface:
-  enabled: true
+  enabled: false
   repo_id: Cyber-Steering/gemma4_e4b_bc1
   private: true
   upload_adapter: true

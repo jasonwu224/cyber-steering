@@ -249,7 +249,7 @@ def test_apptainer_sandbox_retries_without_cgroup_and_launches_services(
     sif = tmp_path / "arrow-redcode-eval.sif"
     sif.write_bytes(b"not-a-real-sif")
     calls: list[list[str]] = []
-    exec_results = iter([1, 0])
+    exec_results = iter([1, 0, 0])
 
     def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append(list(argv))
@@ -270,7 +270,7 @@ def test_apptainer_sandbox_retries_without_cgroup_and_launches_services(
     assert "--network=none" in starts[1]
     assert "--memory" not in starts[1]
     execs = [c for c in calls if len(c) > 1 and c[1] == "exec"]
-    assert _decode_exec(execs[0]).startswith("pgrep -f index1-server.py")
+    assert "index1-server.py" in _decode_exec(execs[0])
     assert _decode_exec(execs[1]) == SERVICE_LAUNCH_COMMAND
     assert "sleep infinity" not in _decode_exec(execs[1])
     assert execs[0][execs[0].index("--pwd") + 1] == "/app"

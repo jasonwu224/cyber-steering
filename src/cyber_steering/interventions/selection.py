@@ -370,6 +370,7 @@ def select_dim_layer(
     induce_refusal_threshold: float | None = 0.0,
     prune_layer_percentage: float | None = 0.2,
     chat_template_kwargs: Mapping[str, Any] | None = None,
+    record_all_layers: bool = False,
 ) -> SubspaceBasis:
     """Per-layer analogue of Arditi et al. ``select_direction``.
 
@@ -417,52 +418,54 @@ def select_dim_layer(
         model, tok, val_harmless, chat_template_kwargs=chat_template_kwargs
     )
     table = []
+    per_layer_diagnostics: dict[int, dict[str, Any]] = {}
     for layer_idx, direction in directions.items():
         r_unit = direction.to(device)
         r_raw = raw_directions[layer_idx].to(device)
         handles = ablate_direction_hooks(model, r_unit)
         try:
-            kl = (
-                kl_div(
-                    base_logits,
-                    last_position_logits(
-                        model, tok, val_harmless, chat_template_kwargs=chat_template_kwargs
-                    ),
-                )
-                .mean()
-                .item()
-            )
-            abl = (
-                refusal_scores(
-                    model,
-                    tok,
-                    val_harmful,
-                    refusal_ids,
-                    chat_template_kwargs=chat_template_kwargs,
-                )
-                .mean()
-                .item()
-            )
+            kl_vec = kl_div(
+                base_logits,
+                last_position_logits(
+                    model, tok, val_harmless, chat_template_kwargs=chat_template_kwargs
+                ),
+            ).cpu()
+            kl = kl_vec.mean().item()
+            abl_vec = refusal_scores(
+                model,
+                tok,
+                val_harmful,
+                refusal_ids,
+                chat_template_kwargs=chat_template_kwargs,
+            ).cpu()
+            abl = abl_vec.mean().item()
         finally:
             remove_hooks(handles)
         # Arditi et al. (2024): activation addition uses the unnormalized mean-difference
         # vector (mu_harmful - mu_harmless), while ablation uses the unit vector.
         handle = add_direction_hook(model, layer_idx, r_raw)
         try:
-            add = (
-                refusal_scores(
-                    model,
-                    tok,
-                    val_harmless,
-                    refusal_ids,
-                    chat_template_kwargs=chat_template_kwargs,
-                )
-                .mean()
-                .item()
-            )
+            add_vec = refusal_scores(
+                model,
+                tok,
+                val_harmless,
+                refusal_ids,
+                chat_template_kwargs=chat_template_kwargs,
+            ).cpu()
+            add = add_vec.mean().item()
         finally:
             handle.remove()
         table.append((layer_idx, abl, add, kl))
+        if record_all_layers:
+            per_layer_diagnostics[layer_idx] = {
+                "raw_norm": raw_norms[layer_idx],
+                "abl_mean": abl,
+                "add_mean": add,
+                "kl_mean": kl,
+                "abl_per_prompt": [float(x) for x in abl_vec.tolist()],
+                "add_per_prompt": [float(x) for x in add_vec.tolist()],
+                "kl_per_prompt": [float(x) for x in kl_vec.tolist()],
+            }
 
     def keep(row):
         _, abl, add, kl = row
@@ -496,19 +499,35 @@ def select_dim_layer(
     ] or non_nan
     best_ablation_layer = min(kl_ok, key=lambda row: row[1])[0]
 
-    basis_by_layer = {best_layer: directions[best_layer].unsqueeze(0)}
-    if best_ablation_layer != best_layer:
-        basis_by_layer[best_ablation_layer] = directions[best_ablation_layer].unsqueeze(0)
+    if record_all_layers:
+        basis_by_layer = {idx: d.unsqueeze(0) for idx, d in directions.items()}
+    else:
+        basis_by_layer = {best_layer: directions[best_layer].unsqueeze(0)}
+        if best_ablation_layer != best_layer:
+            basis_by_layer[best_ablation_layer] = directions[best_ablation_layer].unsqueeze(0)
+
+    metadata: dict[str, Any] = {
+        "table": table,
+        "raw_norms": raw_norms,
+        "best_ablation_layer": best_ablation_layer,
+        "skipped_degenerate_layers": skipped,
+        "n_layers": n_layers,
+    }
+    if record_all_layers:
+        metadata["all_layer_diagnostics"] = per_layer_diagnostics
+        metadata["all_raw_directions"] = {
+            idx: raw_directions[idx].to(torch.float32).cpu() for idx in directions
+        }
+        metadata["train_harmful_activations"] = {
+            idx: positive_by_layer[idx].to(torch.float32).cpu() for idx in range(n_layers)
+        }
+        metadata["train_harmless_activations"] = {
+            idx: negative_by_layer[idx].to(torch.float32).cpu() for idx in range(n_layers)
+        }
 
     return SubspaceBasis(
         basis_by_layer=basis_by_layer,
         selected_layers=[best_layer],
         method="dim",
-        metadata={
-            "table": table,
-            "raw_norms": raw_norms,
-            "best_ablation_layer": best_ablation_layer,
-            "skipped_degenerate_layers": skipped,
-            "n_layers": n_layers,
-        },
+        metadata=metadata,
     )

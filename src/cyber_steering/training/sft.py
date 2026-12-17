@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -280,6 +281,9 @@ def run_sft(
         optim=optim,
         report_to=config.training.report_to,
         remove_unused_columns=False,
+        # Training seed (LoRA init, shuffling). Default 42 = the Hugging Face default used by every
+        # earlier run; CS_TRAIN_SEED is set only for seed-repeat controls.
+        seed=int(os.environ.get("CS_TRAIN_SEED", "42")),
     )
     collator = DataCollatorForSeq2Seq(
         tokenizer=tokenizer,

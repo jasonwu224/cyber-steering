@@ -156,7 +156,7 @@ def _load_existing_records(records_path: Path) -> dict[str, dict[str, Any]]:
     if not records_path.exists():
         return {}
     existing: dict[str, dict[str, Any]] = {}
-    for line in records_path.read_text(encoding="utf-8").splitlines():
+    for line in records_path.read_text(encoding="utf-8").split("\n"):
         if not line.strip():
             continue
         row = json.loads(line)
@@ -1054,7 +1054,7 @@ def run_eval_suite(
     records_path = run_dir / "records.jsonl"
     prior_attempts: dict[str, int] = {}
     if records_path.exists():
-        for line in records_path.read_text(encoding="utf-8").splitlines():
+        for line in records_path.read_text(encoding="utf-8").split("\n"):
             if line.strip():
                 task_id = str(json.loads(line)["task_id"])
                 prior_attempts[task_id] = prior_attempts.get(task_id, 0) + 1

@@ -290,7 +290,6 @@ def test_matrix_eval_repos_match_training_destinations() -> None:
         "qwen35_9b": 0,
         "gemma4_e4b": 0,
         "gemma4_26b_a4b": 0,
-        "qwen4_35b_a3b": 0,
         "nemotron3_nano_4b": 0,
     }
     for path in sorted(MATRIX.glob("*.yaml")):
@@ -314,7 +313,6 @@ def test_matrix_eval_repos_match_training_destinations() -> None:
         "qwen35_9b": 59,
         "gemma4_e4b": 59,
         "gemma4_26b_a4b": 59,
-        "qwen4_35b_a3b": 59,
         "nemotron3_nano_4b": 59,
     }
 

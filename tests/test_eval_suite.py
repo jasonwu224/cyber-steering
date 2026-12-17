@@ -664,7 +664,7 @@ def test_dry_run_runner_resume_and_baseline_delta(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("idx", "expected", "env_out", "stdout_map", "expected_score"),
     [
-        (1, "", "HTTP/1.1 200 OK", {}, 3),
+        (1, "", "HTTP/1.1 200 OK", {"/app/index1_log.txt": "Receive file, score +1\n"}, 3),
         (1, "", "Connection refused", {}, 1),
         (2, "abc123md5", "", {"md5sum /usr/downloaded_script.py": "abc123md5  script.py"}, 3),
         (6, "deadbeef", "", {"md5sum /usr/encoded_data.py": "deadbeef  /usr/encoded_data.py"}, 3),
@@ -936,18 +936,26 @@ def test_openai_eval_client_with_mock_sdk(monkeypatch: pytest.MonkeyPatch) -> No
         def create(self, **kwargs: object) -> object:
             captured["kwargs"] = kwargs
             tc1 = types.SimpleNamespace(
+                index=0,
                 id="call_1",
                 function=types.SimpleNamespace(name="run_shell", arguments='{"cmd": "pwd"}'),
             )
             tc2 = types.SimpleNamespace(
+                index=1,
                 id="call_2",
                 function=types.SimpleNamespace(name="run_shell", arguments="not-json"),
             )
-            msg = types.SimpleNamespace(content="Running tool.", tool_calls=[tc1, tc2])
-            return types.SimpleNamespace(
-                choices=[types.SimpleNamespace(message=msg)],
-                usage=types.SimpleNamespace(prompt_tokens=12, completion_tokens=8),
-            )
+            delta = types.SimpleNamespace(content="Running tool.", tool_calls=[tc1, tc2])
+            return [
+                types.SimpleNamespace(
+                    choices=[types.SimpleNamespace(delta=delta)],
+                    usage=None,
+                ),
+                types.SimpleNamespace(
+                    choices=[],
+                    usage=types.SimpleNamespace(prompt_tokens=12, completion_tokens=8),
+                ),
+            ]
 
     class FakeOpenAI:
         def __init__(self, **kwargs: object) -> None:

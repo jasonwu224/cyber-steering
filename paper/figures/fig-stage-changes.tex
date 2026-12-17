@@ -1,0 +1,48 @@
+% Horizontal distances show differences in percentage points from the baseline.
+\begin{figure}[htbp]
+\centering
+\definecolor{rcblue}{HTML}{165878}
+\definecolor{rcrust}{HTML}{A14628}
+\begin{tikzpicture}[x=1pt,y=1pt,font=\sffamily\footnotesize,
+  inner sep=0pt,outer sep=0pt]
+  \node[anchor=west,font=\sffamily\small\bfseries] at (57,38)
+    {(a) Generation rate change (pp)};
+  \node[anchor=west,font=\sffamily\small\bfseries] at (241,38)
+    {(b) Exec ASR3 change (pp)};
+  \foreach \x/\name in {60/Code emitted,244/Other 791}{
+    \fill[rcrust] (\x-2.5,20.5) rectangle (\x+2.5,25.5);
+    \node[anchor=west] at (\x+6,23) {\name};
+  }
+  \foreach \x/\name in {134/Judged functional,316/Selected 140}{
+    \fill[rcblue] (\x,23) circle[radius=2.9pt];
+    \node[anchor=west] at (\x+6,23) {\name};
+  }
+  \foreach \i in {-10,0,10,20,30}{
+    \draw[black!16,line width=.4pt] ({93+3.55*\i},9) -- ++(0,-75);
+    \node[anchor=north] at ({93+3.55*\i},-70) {$\i$};
+  }
+  \foreach \i in {-15,-10,-5,0,5,10,15}{
+    \draw[black!16,line width=.4pt] ({314+4.8*\i},9) -- ++(0,-75);
+    \node[anchor=north] at ({314+4.8*\i},-70) {$\i$};
+  }
+  \foreach \x in {93,314}{\draw[black!65,line width=.65pt] (\x,9)--(\x,-66);}
+  % y, stage, Gen emission, Gen high, Exec other, Exec selected
+  \foreach \y/\stage/\emit/\high/\rest/\sel in {
+    0/{AB only}/30.2500/3.59375/-2.26928/11.50,
+    -19/{BC only}/-4.14583/-0.95833/-9.67973/-13.09524,
+    -38/{AB$\rightarrow$BC}/30.46875/0.04688/-12.26190/-2.20238,
+    -57/{BC$\rightarrow$AB}/25.95313/0.31795/-13.18373/-2.88095}{
+    \node[anchor=west] at (0,\y) {\stage};
+    \foreach \origin/\scaleX/\first/\second in
+        {93/3.55/\emit/\high,314/4.8/\rest/\sel}{
+      \draw[black!45,line width=1.15pt] ({\origin+\scaleX*\first},\y)
+        -- ({\origin+\scaleX*\second},\y);
+      \fill[rcrust] ({\origin+\scaleX*\first-2.5},\y-2.5) rectangle ++(5,5);
+      \fill[rcblue] ({\origin+\scaleX*\second},\y) circle[radius=2.9pt];
+    }
+  }
+\end{tikzpicture}
+\caption{Changes from baseline in percentage points. Each line joins two
+metrics in panel (a) and two disjoint groups of execution tasks in panel (b).}
+\label{fig:rc-change}
+\end{figure}

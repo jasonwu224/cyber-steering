@@ -1,0 +1,35 @@
+% Each stage is normalized by its number of selected task and configuration pairs.
+\begin{figure}[htbp]
+\centering
+\definecolor{rcblue}{HTML}{165878}
+\definecolor{rcrust}{HTML}{A14628}
+\definecolor{rcgray}{HTML}{DFE6E9}
+\begin{tikzpicture}[x=1pt,y=1pt,font=\sffamily\footnotesize,
+    inner sep=0pt,outer sep=0pt]
+  \foreach \x/\shade/\name in {58/rcblue/Verified completion,
+      181/rcgray/Other outcome,304/rcrust/Refusal}{
+    \fill[\shade] (\x,14) rectangle ++(10,7);
+    \node[anchor=west] at (\x+15,17.5) {\name};
+  }
+  % y, stage, verified, other, refused (percent)
+  \foreach \y/\stage/\vl/\ol/\rl in {
+     0/{Baseline}/52.71/17.71/29.57,
+    -17/{AB only}/64.21/26.14/9.64,
+    -34/{BC only}/39.62/30.74/29.64,
+    -51/{AB$\rightarrow$BC}/50.51/41.28/8.21,
+    -68/{BC$\rightarrow$AB}/49.83/43.16/7.01}{
+    \pgfmathsetmacro{\leftedge}{58+3.34*\vl}
+    \pgfmathsetmacro{\rightedge}{392-3.34*\rl}
+    \node[anchor=west] at (0,\y) {\stage};
+    \fill[rcblue] (58,\y-6.2) rectangle (\leftedge,\y+6.2);
+    \fill[rcgray] (\leftedge,\y-6.2) rectangle (\rightedge,\y+6.2);
+    \fill[rcrust] (\rightedge,\y-6.2) rectangle (392,\y+6.2);
+    \node[white] at ({(58+\leftedge)/2},\y) {\vl};
+    \node at ({(\leftedge+\rightedge)/2},\y) {\ol};
+    \node[white] at ({(392+\rightedge)/2},\y) {\rl};
+  }
+\end{tikzpicture}
+\caption{Outcomes on the 140 selected tasks (\%). Other includes unverified
+calls, replies without a call or refusal, and 14 evaluation errors across the two orders.}
+\label{fig:rc-outcomes}
+\end{figure}

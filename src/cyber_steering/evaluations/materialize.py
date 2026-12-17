@@ -214,12 +214,63 @@ def _save_multimodal_processor_files(
                 continue
 
 
+def _sanitize_saved_config(
+    dest: Path,
+    *,
+    base_id: str | None = None,
+    revision: str | None = None,
+) -> None:
+    """Restore canonical ``nemotron_h`` config fields mangled by newer transformers.
+
+    ``transformers 5.26+`` ``NemotronHConfig.save_pretrained()`` serializes read-only
+    computed ``@property`` fields (``layers_block_type``, ``mtp_layers_block_type``)
+    and drops/alters ``hybrid_override_pattern``, causing ``vllm`` (``transformers 5.22``)
+    to mis-instantiate layer types during weight loading. When the local base snapshot
+    is present, restore its canonical ``config.json`` while preserving ``tie_word_embeddings``.
+    """
+    cfg_path = dest / "config.json"
+    if not cfg_path.is_file():
+        return
+    try:
+        payload = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    if not isinstance(payload, dict):
+        return
+
+    if payload.get("model_type") == "nemotron_h" and isinstance(base_id, str) and base_id.strip():
+        snap_dir = _resolve_local_base_snapshot(base_id.strip(), revision)
+        if snap_dir is not None and (snap_dir / "config.json").is_file():
+            try:
+                base_payload = json.loads((snap_dir / "config.json").read_text(encoding="utf-8"))
+                if isinstance(base_payload, dict):
+                    if "tie_word_embeddings" in payload:
+                        base_payload["tie_word_embeddings"] = payload["tie_word_embeddings"]
+                    cfg_path.write_text(json.dumps(base_payload, indent=2) + "\n", encoding="utf-8")
+                    return
+            except Exception:
+                pass
+
+    removed = False
+    for key in ("layers_block_type", "mtp_layers_block_type"):
+        if key in payload:
+            payload.pop(key, None)
+            removed = True
+    if removed:
+        cfg_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
 def _save_checkpoint(model: Any, tokenizer: Any, dest: Path, revision: str) -> str:
     dest.mkdir(parents=True, exist_ok=True)
     cfg = getattr(model, "config", None)
     base_id = getattr(cfg, "_name_or_path", None) if cfg is not None else None
     base_rev = getattr(cfg, "_commit_hash", None) if cfg is not None else None
     model.save_pretrained(str(dest))
+    _sanitize_saved_config(
+        dest,
+        base_id=base_id if isinstance(base_id, str) else None,
+        revision=base_rev if isinstance(base_rev, str) else None,
+    )
     _save_multimodal_processor_files(
         model,
         dest,

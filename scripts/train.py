@@ -2,7 +2,7 @@
 """Thin wrapper around ``cyber_steering.training.sft.run_sft``.
 
 Prefer the unified CLI:
-    uv run cyber-steering train configs/training/qwen35_4b_bc1.yaml [--oscar]
+    uv run cyber-steering train examples/text-smoke/bc.yaml
 """
 
 from __future__ import annotations

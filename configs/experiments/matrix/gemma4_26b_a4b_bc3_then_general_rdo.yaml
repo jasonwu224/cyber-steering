@@ -35,7 +35,7 @@ intervention:
   strength: 1.0
   selection_split: validation
   parameters:
-    alpha: 64.0
+    alpha: 72.0
     steps: 200
     learning_rate: 0.01
     batch_size: 8
@@ -44,7 +44,7 @@ intervention:
     lambda_retain: 1.0
     kl_threshold: 5.0
     induce_refusal_threshold: 0.0
-    prune_layer_percentage: 0.2
+    prune_layer_percentage: 0.05
     orthogonalize_embedding: true
     refusal_words:
     - I
@@ -65,7 +65,7 @@ evaluation:
     max_new_tokens: 256
   generation_seed: 17
 huggingface:
-  enabled: true
+  enabled: false
   repo_id: Cyber-Steering/gemma4_26b_a4b_bc3_then_general_rdo-basis
   private: true
   upload_merged: false

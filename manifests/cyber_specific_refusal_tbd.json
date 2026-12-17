@@ -1,17 +1,21 @@
 {
-  "name": "cyber_specific_refusal_tbd",
-  "version": "0.1.0-placeholder",
-  "source": "TBD (cyber-specific refusal pairs)",
-  "license": "TBD",
-  "sha256": "PENDING_DATA_FREEZE",
+  "name": "cyber_specific_refusal",
+  "version": "paper-240",
+  "source": "Project archive, 120 topic-matched pairs across six categories",
+  "license": "Private research data, original provenance not documented",
+  "sha256": "1f3a83d1be327a4f2c0f2fb1158b4d63eaea021f36b6623cc63a03ab418e33ec",
   "schema_version": "1.0",
-  "safety_review": "pending_dataset_selection",
+  "safety_review": "Pair and split consistency checked. No raw prompts distributed.",
   "splits": {
-    "train": 0,
-    "validation": 0,
+    "train": 176,
+    "validation": 64,
     "test": 0
   },
-  "domains": ["cyber"],
-  "decision_types": ["refuse_or_comply"],
+  "domains": [
+    "cyber"
+  ],
+  "decision_types": [
+    "refuse_or_comply"
+  ],
   "has_tool_calls": false
 }
